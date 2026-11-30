@@ -15,6 +15,13 @@ ogx-ai:
       enabled: true
       # InferenceService Service created by the llm-service subchart
       url: http://gpt-oss-20b-vllm:80/v1
+      # OGX derives the vLLM completion cap as max_tokens minus prompt
+      # tokens; the subchart default (4096) goes negative once file-search
+      # results inflate RAG prompts past ~7k tokens. Must stay <= the vLLM
+      # --max-model-len (llm-service.models.gpt-oss-20b.args, base values).
+      # GPU overlay only: the CPU demo path (llama-server, 8k ctx) keeps the
+      # subchart default.
+      maxTokens: 32768
 
 bff:
   # vLLM/KServe predictor health endpoint (replaces llama-server /health)

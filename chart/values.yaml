@@ -270,8 +270,14 @@ llm-service:
         - --tool-call-parser
         - openai
         - --enable-auto-tool-choice
+        # Context window served by vLLM. OGX derives the completion cap it
+        # sends as provider max_tokens minus prompt tokens, so the effective
+        # total (prompt + completion) equals the maxTokens budget — this must
+        # be at least that budget (see ogx-ai.models.noka-llm.maxTokens in
+        # values-gpu.yaml). The 8k default left no room for generation once
+        # file-search results inflated RAG prompts past ~7k tokens.
         - --max-model-len
-        - "8192"
+        - "32768"
         - --gpu-memory-utilization
         - "0.9"
         # Overrides the ServingRuntime's --download-dir /vllm/model so the
