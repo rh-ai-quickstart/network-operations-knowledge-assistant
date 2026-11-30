@@ -47,7 +47,7 @@ describe("ServicesView", () => {
     )
     renderServicesView()
 
-    expect(await screen.findByText("BFF — chat API")).toBeInTheDocument()
+    await screen.findByText("BFF — chat API")
     expect(screen.getByText("OGX — RAG engine")).toBeInTheDocument()
     expect(screen.getByText("MLflow — model registry")).toBeInTheDocument()
     expect(screen.getByLabelText(/Architecture workflow/)).toBeInTheDocument()

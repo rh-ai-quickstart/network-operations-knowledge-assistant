@@ -51,7 +51,7 @@ describe("ChatView", () => {
     vi.stubGlobal("fetch", stubFetch([]))
     renderChatView()
 
-    expect(await screen.findByText("Alarm triage")).toBeInTheDocument()
+    await screen.findByText("Alarm triage")
     expect(screen.getByText("Runbook lookup")).toBeInTheDocument()
   })
 
@@ -74,7 +74,7 @@ describe("ChatView", () => {
     await user.type(screen.getByLabelText(MESSAGE_PLACEHOLDER), "BGP session is flapping")
     await user.click(screen.getByRole("button", { name: "Send" }))
 
-    expect(await screen.findByText("Check the transport path first.")).toBeInTheDocument()
+    await screen.findByText("Check the transport path first.")
     expect(screen.getByText("bgp-flap-recovery.md")).toBeInTheDocument()
     expect(screen.getByText("Backend: ready")).toBeInTheDocument()
   })
@@ -94,8 +94,8 @@ describe("ChatView", () => {
     await user.type(screen.getByLabelText(MESSAGE_PLACEHOLDER), "anything")
     await user.click(screen.getByRole("button", { name: "Send" }))
 
-    expect(await screen.findByText(/Degraded mode/)).toBeInTheDocument()
-    expect(await screen.findByText(/Unavailable: model/)).toBeInTheDocument()
+    await screen.findByText(/Degraded mode/)
+    await screen.findByText(/Unavailable: model/)
   })
 
   it("shows an error when the chat request fails", async () => {
@@ -114,7 +114,7 @@ describe("ChatView", () => {
     await user.type(screen.getByLabelText(MESSAGE_PLACEHOLDER), "anything")
     await user.click(screen.getByRole("button", { name: "Send" }))
 
-    expect(await screen.findByText(/Failed to reach the assistant/)).toBeInTheDocument()
+    await screen.findByText(/Failed to reach the assistant/)
   })
 
   it("unlocks the composer on the done event even if the connection stays open", async () => {
@@ -154,12 +154,12 @@ describe("ChatView", () => {
     await user.type(screen.getByLabelText(MESSAGE_PLACEHOLDER), "first question")
     await user.click(screen.getByRole("button", { name: "Send" }))
 
-    expect(await screen.findByText("full answer")).toBeInTheDocument()
+    await screen.findByText("full answer")
     // Composer must accept a follow-up: type and send again.
     await user.type(screen.getByLabelText(MESSAGE_PLACEHOLDER), "follow up")
     const sendButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement
     expect(sendButton).toBeEnabled()
     await user.click(sendButton)
-    expect(await screen.findByText("follow up")).toBeInTheDocument()
+    await screen.findByText("follow up")
   })
 })
