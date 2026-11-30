@@ -45,6 +45,11 @@ MCQ leg (against e.g. the llama-server container):
 ./run_lm_eval.sh http://localhost:8080 gpt-oss-20b
 ```
 
+The base URL is the bare host (a trailing `/` or `/v1` is stripped). lm-eval's
+raw output is timestamped and model-named; the script also places a normalized
+copy at `<OUTPUT_DIR>/results.json`, the path `evals-gate` / `evals-compare`
+read.
+
 RAGAS leg (against a running BFF + a judge LLM endpoint):
 
 ```bash
