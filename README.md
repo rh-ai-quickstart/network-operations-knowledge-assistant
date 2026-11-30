@@ -282,6 +282,8 @@ GPT-OSS 20B (MXFP4, ~13 GB weights, 8192-token context). On the GPU path it is s
 
 **CPU-path model source.** The GGUF is resolved through the platform MLflow model registry (registered model `gpt-oss-20b-gguf`, `serving.cpu.modelRegistry.modelName`): the bootstrap job looks up the highest registered version, takes its `s3://` source, and fetches the object onto the shared models volume — skipping the download entirely when the local file already matches (ETag check). On a fresh cluster with an empty registry, the first deploy self-stages once: the job downloads the GGUF from `serving.cpu.modelUrl`, uploads it to S4, and registers the version, so every later deploy resolves it from the registry. Set `serving.cpu.modelRegistry.enabled=false` for the plain S4/`modelUrl` path (the Kind CI overlay does — it has no platform MLflow).
 
+**Serving a different model.** `make deploy MODEL_URL=https://.../other.gguf` (or `MODEL_URL` in `.env`) switches the served GGUF: the shared-volume path, the S4 key, and the MLflow registry name all derive from the URL's filename, so the new model stages and registers under its own name (`other`) instead of mixing versions into the default `gpt-oss-20b-gguf` entry. `MODEL_NAME` overrides the derived registry name.
+
 ### Components
 
 | Component | Image | Role |
@@ -307,6 +309,8 @@ User-facing configuration lives in `.env` (see `.env.example`) and is picked up 
 | `NAMESPACE` | Makefile | Target namespace (default `noka-ofridman`) |
 | `SERVING_DEVICE` | Makefile | `cpu` or `gpu` — selects the serving path (`gpu` layers `chart/values-gpu.yaml`) |
 | `HF_TOKEN` | Makefile | Optional HuggingFace token, passed as `serving.hfToken` at deploy time; only needed for gated models |
+| `MODEL_URL` | Makefile | CPU path: GGUF to serve — path, S4 key, and MLflow registry name derive from the filename |
+| `MODEL_NAME` | Makefile | Optional override of the MLflow registered-model name derived from `MODEL_URL` |
 | `VITE_API_BASE_URL` | UI | BFF base URL for local dev; leave empty in-cluster (same-origin `/api`) |
 | `OGX_BASE_URL` | BFF | OGX orchestrator endpoint (set in-cluster by Helm) |
 | `OGX_MODEL` | BFF | Served model id registered in OGX |

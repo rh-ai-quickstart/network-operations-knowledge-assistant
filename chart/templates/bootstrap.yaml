@@ -41,6 +41,13 @@ spec:
             {{- if eq .Values.serving.device "cpu" }}
             - name: ARTIFACTS_DIR
               value: /artifacts
+            # Where the served GGUF lands on the shared volume (relative
+            # to /artifacts). Derived from modelPath so a changed model
+            # (serving.cpu.modelUrl + modelPath) relocates both the file
+            # and its S3 key/registry source; modelPath must stay under
+            # /artifacts — that is the only mounted volume.
+            - name: SERVED_MODEL_PATH
+              value: {{ trimPrefix "/artifacts/" .Values.serving.cpu.modelPath | quote }}
             {{- end }}
             {{- if include "noka.cpuModelRegistry" . }}
             # Registry resolution for the served GGUF (artifacts.py):

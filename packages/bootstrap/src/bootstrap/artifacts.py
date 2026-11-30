@@ -10,7 +10,9 @@ of a hardcoded S3 key: the registered version's ``s3://`` source is
 downloaded ETag-idempotently, so every deploy reuses the staged copy. A
 fresh cluster with an empty registry self-stages once — download from
 MODEL_URL, upload to S4, register the version — after which the registry
-is the single source of truth.
+is the single source of truth. The served model's local destination and
+S3 key follow serving.cpu.modelPath (SERVED_MODEL_PATH env, set by the
+chart), so serving a different GGUF never collides with the default one.
 """
 
 import logging
@@ -34,6 +36,10 @@ DEFAULT_ARTIFACTS = {
 # location comes from the registered version's source instead, and the
 # key doubles as the staging location on a fresh cluster.
 SERVED_MODEL_KEY = "models/gpt-oss-20b.gguf"
+# Where the served GGUF lands, relative to ARTIFACTS_DIR — the chart sets
+# this from serving.cpu.modelPath so a changed model (make deploy
+# MODEL_URL=.../other.gguf) relocates both the file and its S3 key.
+SERVED_MODEL_PATH_ENV = "SERVED_MODEL_PATH"
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 
 
@@ -67,17 +73,22 @@ def fetch_artifacts(
     version_registerer = version_registerer or register_model_version
 
     results: dict[str, str] = {}
-    # The served model is optional in the caller's map (None when absent);
-    # in registry mode it is fetched via the registry regardless, landing
-    # at its requested destination or the default key's path.
+    # The served model is optional in the caller's map (None when absent).
     model_destination = artifacts.pop(SERVED_MODEL_KEY, None)
     registry_name = os.environ.get("MLFLOW_MODEL_NAME", "")
     if registry_name:
-        destination = artifacts_dir / (model_destination or SERVED_MODEL_KEY)
+        # Registry mode: the destination follows the chart's
+        # serving.cpu.modelPath (SERVED_MODEL_PATH env) so a changed
+        # MODEL_URL lands the file where llama-server looks, and the
+        # staging S3 key follows the destination's filename.
+        destination_rel = _served_model_destination(model_destination)
+        model_key = _model_s3_key(destination_rel)
+        destination = artifacts_dir / destination_rel
         model_uri = _fetch_registered_model(
             settings,
             client,
             registry_name,
+            model_key,
             destination,
             version_resolver,
             url_downloader,
@@ -85,7 +96,8 @@ def fetch_artifacts(
         )
         results[model_uri] = str(destination)
     elif model_destination is not None:
-        # Legacy path: fetch the model from S4 only when asked to.
+        # Legacy path: the map's key IS the S3 source — fetch the model
+        # from S4 only when asked to, under the given key.
         artifacts[SERVED_MODEL_KEY] = model_destination
 
     for key, relative_path in sorted(artifacts.items()):
@@ -109,6 +121,7 @@ def _fetch_registered_model(
     settings: S4Settings,
     client,
     name: str,
+    model_key: str,
     destination: Path,
     version_resolver,
     url_downloader,
@@ -118,12 +131,13 @@ def _fetch_registered_model(
 
     Returns the model's s3:// URI. Resolution failure (empty registry,
     e.g. a fresh cluster) falls back to one-time staging: populate the
-    S4 object from MODEL_URL when missing, then register the version.
+    S4 object at model_key from MODEL_URL when missing, then register
+    the version.
     """
     version = version_resolver(name)
     if version is None:
         source = _stage_model_once(
-            settings, client, name, destination, url_downloader, version_registerer
+            settings, client, name, model_key, destination, url_downloader, version_registerer
         )
     else:
         source = version["source"]
@@ -137,27 +151,43 @@ def _stage_model_once(
     settings: S4Settings,
     client,
     name: str,
+    model_key: str,
     destination: Path,
     url_downloader,
     version_registerer,
 ) -> str:
     """Populate S4 and the registry for a not-yet-registered model."""
-    if remote_etag(client, settings.bucket, SERVED_MODEL_KEY) is None:
+    if remote_etag(client, settings.bucket, model_key) is None:
         url = os.environ.get("MODEL_URL", "")
         if not url:
             raise ArtifactError(
                 f"{name} is not registered in the MLflow registry, S4 has no "
-                f"{SERVED_MODEL_KEY}, and MODEL_URL is not set — cannot stage "
+                f"{model_key}, and MODEL_URL is not set — cannot stage "
                 "the served model"
             )
         logger.info("staging %s from MODEL_URL into S4 (one-time)", name)
         destination.parent.mkdir(parents=True, exist_ok=True)
         url_downloader(url, destination, os.environ.get("HF_TOKEN", ""))
-        client.upload_file(str(destination), settings.bucket, SERVED_MODEL_KEY)
-    source = f"s3://{settings.bucket}/{SERVED_MODEL_KEY}"
+        client.upload_file(str(destination), settings.bucket, model_key)
+    source = f"s3://{settings.bucket}/{model_key}"
     version_registerer(name=name, source=source)
     logger.info("registered MLflow model %s -> %s", name, source)
     return source
+
+
+def _served_model_destination(map_entry: str | None) -> str:
+    """Where the served GGUF lands, relative to ARTIFACTS_DIR.
+
+    Precedence: the SERVED_MODEL_PATH env (the chart sets it from
+    serving.cpu.modelPath, so a changed MODEL_URL relocates the file),
+    the caller's artifact-map entry, then the default key.
+    """
+    return os.environ.get(SERVED_MODEL_PATH_ENV) or map_entry or SERVED_MODEL_KEY
+
+
+def _model_s3_key(destination_rel: str) -> str:
+    """S3 key for the served GGUF — follows the destination's filename."""
+    return f"models/{Path(destination_rel).name}"
 
 
 def _fetch_s3_object(client, bucket: str, key: str, destination: Path) -> None:

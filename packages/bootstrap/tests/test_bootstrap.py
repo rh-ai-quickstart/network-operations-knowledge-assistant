@@ -180,6 +180,39 @@ def test_fetch_artifacts_staging_requires_model_url(tmp_path, monkeypatch):
         )
 
 
+def test_fetch_artifacts_model_key_follows_served_model_path(tmp_path, monkeypatch):
+    # A changed model (make deploy MODEL_URL=.../gemma.gguf): the chart
+    # points SERVED_MODEL_PATH at the derived modelPath, and the S3 key
+    # and registry source must follow — not clobber the default GGUF.
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "gemma")
+    monkeypatch.setenv("MODEL_URL", "https://example/gemma")
+    monkeypatch.setenv("SERVED_MODEL_PATH", "models/gemma.gguf")
+    client = FakeS3Client()
+    client._put(BUCKET, SERVED_MODEL_KEY, b"default-model-bytes")  # untouched
+    registrations = []
+
+    def fake_downloader(url, destination, token=""):
+        Path(destination).write_bytes(b"gemma-bytes")
+
+    results = fetch_artifacts(
+        settings=make_settings(tmp_path),
+        artifacts={},
+        artifacts_dir=tmp_path,
+        client=client,
+        version_resolver=lambda name: None,
+        url_downloader=fake_downloader,
+        version_registerer=lambda name, source: registrations.append((name, source)),
+    )
+
+    downloaded = tmp_path / "models" / "gemma.gguf"
+    assert downloaded.read_bytes() == b"gemma-bytes"
+    assert client.upload_calls == [(BUCKET, "models/gemma.gguf")]
+    assert registrations == [("gemma", f"s3://{BUCKET}/models/gemma.gguf")]
+    assert results[f"s3://{BUCKET}/models/gemma.gguf"] == str(downloaded)
+    # The default model's object was never downloaded or overwritten.
+    assert (BUCKET, SERVED_MODEL_KEY) not in client.download_calls
+
+
 def write_runbooks(tmp_path: Path) -> Path:
     corpus_dir = tmp_path / "runbooks"
     (corpus_dir / "ran").mkdir(parents=True)

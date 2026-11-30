@@ -26,6 +26,13 @@ VERSION ?= ci
 NAMESPACE ?= noka-ofridman
 HELM_RELEASE ?= noka
 SERVING_DEVICE ?= cpu # cpu | gpu (gpu adds -f chart/values-gpu.yaml)
+# CPU path: GGUF to serve. Setting MODEL_URL switches the served model —
+# the shared-volume path (serving.cpu.modelPath) and the MLflow registry
+# name both derive from the URL's filename, so a different model stages
+# and registers under its own name instead of mixing versions into the
+# default gpt-oss-20b-gguf entry. MODEL_NAME overrides the derived name.
+MODEL_URL ?=
+MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
 # Extra helm args appended to deploy (e.g. HELM_SET=--set foo=bar) and
 # the --create-namespace flag (nightly CI clears it: the pre-provisioned
 # ServiceAccount has no rights to query/create Namespace objects).
@@ -172,6 +179,8 @@ deploy: helm-dep
 		--set global.imageTag=$(IMAGE_TAG) \
 		$(GPU_VALUES) \
 		$(if $(HF_TOKEN),--set serving.hfToken=$${HF_TOKEN},) \
+		$(if $(MODEL_URL),--set serving.cpu.modelUrl=$(MODEL_URL) --set serving.cpu.modelPath=/artifacts/models/$(notdir $(MODEL_URL)),) \
+		$(if $(MODEL_NAME),--set serving.cpu.modelRegistry.modelName=$(MODEL_NAME),) \
 		$(HELM_SET)
 	@$(MAKE) --no-print-directory deploy-notes
 
