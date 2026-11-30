@@ -16,11 +16,18 @@ spec:
       image: registry.access.redhat.com/ubi9/ubi-minimal:latest
       # Satisfy PodSecurity "restricted:latest" (namespace enforce level):
       # the SCC would inject these, but explicit values avoid admission warnings.
+      # runAsUser is required on plain Kubernetes (Kind): ubi-minimal defaults
+      # to root, and runAsNonRoot without a numeric uid leaves the container
+      # in CreateContainerConfigError — the pod then hangs Pending forever
+      # (restartPolicy: Never) and helm test fails on its 5m timeout instead
+      # of running the checks. uid 1000 needs no passwd entry: runAsUser is a
+      # raw uid and the pod writes nothing.
       securityContext:
         allowPrivilegeEscalation: false
         capabilities:
           drop: ["ALL"]
         runAsNonRoot: true
+        runAsUser: 1000
         seccompProfile:
           type: RuntimeDefault
       command:
@@ -29,7 +36,16 @@ spec:
         - |
           set -e
           echo "Waiting for OGX..."
-          until curl -sf --max-time 5 http://ogx-ai:8321/v1/health; do sleep 5; done
+          # Bounded wait: fail with a message helm surfaces in its output
+          # instead of hanging until helm's own timeout.
+          deadline=$(( $(date +%s) + 240 ))
+          until curl -sf --max-time 5 http://ogx-ai:8321/v1/health; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "FAILED: OGX health endpoint not reachable within 240s."
+              exit 1
+            fi
+            sleep 5
+          done
           echo
           echo "Registered models:"
           curl -sf http://ogx-ai:8321/v1/models
