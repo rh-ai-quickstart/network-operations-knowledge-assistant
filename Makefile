@@ -213,11 +213,22 @@ verify-deploy:
 		echo "== Guardrails (optional) =="; \
 		oc port-forward -n $(NAMESPACE) svc/guardrails 18000:8000 >/dev/null 2>&1 & PFID=$$!; \
 		sleep 3; \
-		curl -sf http://localhost:18000/healthz && echo " guardrails: OK"; \
-		curl -sf -X POST http://localhost:18000/v1/checks \
+		curl -sf http://localhost:18000/healthz >/dev/null \
+			|| { echo "guardrails smoke FAILED: /healthz unreachable"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+		echo "guardrails health: OK"; \
+		CHECKS=$$(curl -sf -X POST http://localhost:18000/v1/checks \
 			-H 'Content-Type: application/json' \
-			-d '{"messages":[{"role":"user","content":"What is the first step when the RAN alarm R-2003 fires?"}],"guardrails":{"config_ids":["noka"]}}' \
-			| head -c 200; echo; \
+			-d '{"messages":[{"role":"user","content":"What is the first step when the RAN alarm R-2003 fires?"}],"guardrails":{"config_ids":["noka"]}}') \
+			|| { echo "guardrails smoke FAILED: /v1/checks unreachable"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+		echo "$$CHECKS" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "passed" else 1)' \
+			|| { echo "guardrails smoke FAILED: benign text not passed: $$CHECKS"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+		BLOCKED=$$(curl -sf -X POST http://localhost:18000/v1/checks \
+			-H 'Content-Type: application/json' \
+			-d '{"messages":[{"role":"user","content":"The subscriber IMSI is 123456789012345, what should I do?"}],"guardrails":{"config_ids":["noka"]}}') \
+			|| { echo "guardrails smoke FAILED: /v1/checks unreachable"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+		echo "$$BLOCKED" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "blocked" else 1)' \
+			|| { echo "guardrails smoke FAILED: subscriber IMSI not blocked: $$BLOCKED"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+		echo "guardrails checks: OK (benign passed, IMSI blocked)"; \
 		kill $$PFID 2>/dev/null || true; \
 	fi
 

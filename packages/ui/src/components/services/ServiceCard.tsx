@@ -15,6 +15,7 @@ const SERVICE_LABELS: Record<string, string> = {
   "vector-store": "Vector store — noc-corpus",
   s4: "S4 — object storage",
   mlflow: "MLflow — model registry",
+  guardrails: "Guardrails — chat moderation",
 }
 
 const STATUS_VARIANTS: Record<string, { color: "green" | "red" | "grey"; text: string }> = {

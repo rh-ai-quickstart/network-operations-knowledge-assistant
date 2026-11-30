@@ -3,12 +3,14 @@ NeMo Guardrails /v1/checks API, and the chat request's guardrails flag."""
 
 import json
 
+import httpx
 import respx
 from httpx import Response
 
 from tests.conftest import parse_sse
 
 GUARDRAILS_CHECK_URL = "http://guardrails-test:8000/v1/checks"
+GUARDRAILS_HEALTH_URL = "http://guardrails-test:8000/healthz"
 RESPONSES_URL = "http://ogx-test:8321/v1/responses"
 
 GUARDRAILS_ENV = {
@@ -35,6 +37,10 @@ def _client_with_guardrails():
 
         app = noka_bff.create_app()
         return TestClient(app)
+
+
+def _mock_guardrails_healthy():
+    respx.get(GUARDRAILS_HEALTH_URL).mock(return_value=Response(200))
 
 
 @respx.mock
@@ -116,6 +122,36 @@ def test_moderations_fails_closed_when_guardrails_unreachable():
     assert response.status_code == 502
 
 
+@respx.mock
+def test_moderations_fails_closed_on_guardrails_http_500():
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(500, text="boom"))
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "anything"})
+
+    assert response.status_code == 502
+
+
+@respx.mock
+def test_moderations_fails_closed_on_non_object_payload():
+    # A JSON array body must map to the designed 502, not an AttributeError.
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json=[]))
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "anything"})
+
+    assert response.status_code == 502
+
+
+@respx.mock
+def test_moderations_blocked_without_rail_falls_back_to_status():
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "blocked"}))
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "x"})
+
+    result = response.json()["results"][0]
+    assert result["flagged"] is True
+    assert result["categories"] == {"blocked": True}
+
+
 def test_moderations_rejects_invalid_body():
     with _client_with_guardrails() as client:
         response = client.post("/moderations", json={"not_input": "x"})
@@ -125,7 +161,9 @@ def test_moderations_rejects_invalid_body():
 
 @respx.mock
 def test_chat_sends_guardrails_flag_when_enabled():
-    # OGX moderates only when the request body opts in via `guardrails`.
+    # OGX moderates only when the request body opts in via `guardrails`;
+    # the chat-time health gate must see the guardrails probe up.
+    _mock_guardrails_healthy()
     body = "\n".join(
         [
             'data: {"type": "response.output_text.delta", "delta": "ok"}',
@@ -141,6 +179,25 @@ def test_chat_sends_guardrails_flag_when_enabled():
     assert parse_sse(response.text)
     sent = json.loads(route.calls.last.request.content)
     assert sent["guardrails"] is True
+
+
+@respx.mock
+def test_chat_refuses_when_guardrails_enabled_but_unhealthy():
+    # Fail closed in the BFF: the pinned OGX fails OPEN on moderation
+    # errors, so an enabled-but-down guardrails must refuse chat instead
+    # of streaming unmoderated content through OGX.
+    respx.get(GUARDRAILS_HEALTH_URL).mock(side_effect=httpx.ConnectError("refused"))
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text="data: [DONE]\n\n"))
+    with _client_with_guardrails() as client:
+        response = client.post("/api/chat", json={"message": "hello"})
+
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["deps"]["status"] == "degraded"
+    assert done["deps"]["unavailable"] == ["guardrails"]
+    # Nothing was proxied to OGX while moderation could not be enforced.
+    assert route.calls.call_count == 0
 
 
 @respx.mock

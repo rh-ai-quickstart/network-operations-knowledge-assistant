@@ -8,7 +8,7 @@ OGX_HEALTH_URL = "http://ogx-test:8321/v1/health"
 MODEL_HEALTH_URL = "http://llama-server:8080/health"
 S4_HEALTH_URL = "http://s4:7480"
 
-EXPECTED_SERVICES = {"bff", "ogx", "model", "vector-store", "s4", "mlflow"}
+EXPECTED_SERVICES = {"bff", "ogx", "model", "vector-store", "s4", "mlflow", "guardrails"}
 
 
 def service_entry(body: dict, name: str) -> dict:
@@ -31,7 +31,9 @@ def test_status_all_configured_services_up(client):
     body = response.json()
     assert body["status"] == "ok"
     assert {service["name"] for service in body["services"]} == EXPECTED_SERVICES
-    probed = [service for service in body["services"] if service["name"] != "mlflow"]
+    # guardrails is disabled in the default test settings -> unknown
+    not_probed = {"mlflow", "guardrails"}
+    probed = [service for service in body["services"] if service["name"] not in not_probed]
     assert all(service["status"] == "up" for service in probed)
     # bff (self) and vector-store (name lookup) are not plain HTTP probes
     http_probed = [service for service in probed if service["name"] not in {"vector-store", "bff"}]
@@ -115,6 +117,34 @@ def test_status_mlflow_unconfigured_is_unknown(client):
     assert mlflow["status"] == "unknown"
     assert mlflow["detail"] == "not configured"
     assert "mlflow" not in body["unavailable"]
+
+
+@respx.mock
+def test_status_probes_guardrails_when_enabled(client):
+    client.app.state.settings.guardrails_enabled = True
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.get("http://guardrails:8000/healthz").mock(return_value=Response(200))
+
+    body = client.get("/api/status").json()
+
+    assert service_entry(body, "guardrails")["status"] == "up"
+    assert "guardrails" not in body["unavailable"]
+
+
+@respx.mock
+def test_status_reports_guardrails_down_as_degraded(client):
+    client.app.state.settings.guardrails_enabled = True
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.get("http://guardrails:8000/healthz").mock(side_effect=httpx.ConnectError("refused"))
+
+    body = client.get("/api/status").json()
+
+    assert service_entry(body, "guardrails")["status"] == "down"
+    assert "guardrails" in body["unavailable"]
 
 
 @respx.mock

@@ -22,6 +22,10 @@ SERVICE_MODEL = "model"
 SERVICE_VECTOR_STORE = "vector-store"
 SERVICE_S4 = "s4"
 SERVICE_MLFLOW = "mlflow"
+SERVICE_GUARDRAILS = "guardrails"
+
+# nemoguardrails server health endpoint (present since v0.24.0).
+GUARDRAILS_HEALTH_PATH = "/healthz"
 
 # The RHOAI platform MLflow serves nothing at the tracking URL root (404);
 # everything lives under the /mlflow static prefix, including /health.
@@ -84,11 +88,17 @@ async def collect_status(settings, ogx) -> dict:
             if settings.mlflow_base_url
             else None
         )
+        guardrails_health_url = (
+            f"{settings.guardrails_base_url.rstrip('/')}{GUARDRAILS_HEALTH_PATH}"
+            if settings.guardrails_enabled
+            else None
+        )
         probes = await asyncio.gather(
             probe_http(client, SERVICE_OGX, ogx_health_url),
             probe_http(client, SERVICE_MODEL, settings.model_health_url),
             probe_http(client, SERVICE_S4, settings.s4_health_url),
             probe_http(client, SERVICE_MLFLOW, mlflow_health_url),
+            probe_http(client, SERVICE_GUARDRAILS, guardrails_health_url),
             _probe_vector_store(ogx, settings.ogx_vector_store_name),
         )
     services = [_entry(SERVICE_BFF, STATUS_UP, detail="responding"), *probes]

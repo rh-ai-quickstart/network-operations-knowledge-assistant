@@ -20,6 +20,7 @@ async def chat(chat_request: ChatRequest, request: Request) -> StreamingResponse
         settings=request.app.state.settings,
         sessions=request.app.state.sessions,
         ogx=request.app.state.ogx,
+        guardrails=request.app.state.guardrails,
     )
     events = chat_service.stream_chat_events(
         message=chat_request.message, session_id=chat_request.session_id

@@ -5,10 +5,11 @@
 # guardrails/*). The BFF translates OGX's OpenAI-shaped moderation calls
 # to the guardrails /v1/checks API (see packages/api routes/moderations.py).
 #
-# PREREQUISITE (requires cluster approval, do not apply silently): the
-# TrustyAI operator (RHOAI 3.3+) and `trustyai: Managed` on the
-# DataScienceCluster. The Kind CI cluster has no TrustyAI and keeps
-# guardrails disabled via chart/values-ci.yaml.
+# PREREQUISITE (requires cluster approval, do not apply silently): a
+# TrustyAI operator build that ships the NemoGuardrails CR type (landed on
+# operator main after v1.38.0; not yet in any tagged operator release) and
+# `trustyai: Managed` on the DataScienceCluster. The Kind CI cluster has
+# no TrustyAI and keeps guardrails disabled via chart/values-ci.yaml.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -29,8 +30,9 @@ kind: NemoGuardrails
 metadata:
   name: {{ .Values.guardrails.name }}
   annotations:
-    # Cluster-internal calls only (OGX -> BFF -> guardrails): no OAuth
-    # proxy sidecar, so the BFF can reach the check API directly.
+    # Cluster-internal calls only (OGX -> BFF -> guardrails): disable the
+    # operator's auth sidecars (kube-rbac-proxy), so the BFF can reach
+    # the check API directly on port 8000.
     security.opendatahub.io/enable-auth: "false"
 spec:
   nemoConfigs:
@@ -44,10 +46,11 @@ spec:
     - name: OPENAI_API_KEY
       value: not-used
 ---
-# Fixed-name Service in front of the operator-managed deployment (the
-# operator's own Service is named after the CR). The BFF's moderation
-# adapter targets this name; the pod selector mirrors the pattern used by
-# other RHOAI quickstarts deploying NemoGuardrails.
+# Fixed-name Service in front of the operator-managed deployment. The
+# BFF's moderation adapter targets this Helm-controlled name, decoupled
+# from the operator's own Service (named after the CR) so renaming the CR
+# never touches the BFF config; the pod selector mirrors the pattern used
+# by other RHOAI quickstarts deploying NemoGuardrails.
 apiVersion: v1
 kind: Service
 metadata:

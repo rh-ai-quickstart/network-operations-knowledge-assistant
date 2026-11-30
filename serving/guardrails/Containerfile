@@ -4,7 +4,11 @@
 # ConfigMap (chart/files/guardrails), mounted as the "noka" config id.
 FROM python:3.12-slim
 
-RUN pip install --no-cache-dir nemoguardrails
+# Pinned: the relied-on surface is version-gated (/healthz from v0.24.0,
+# /v1/checks and config_ids mode from ~v0.23.0) — an unpinned install
+# resolving older silently breaks the compose healthcheck and parity with
+# the chart deployment.
+RUN pip install --no-cache-dir nemoguardrails==0.25.0
 
 COPY chart/files/guardrails/ /config/noka/
 
