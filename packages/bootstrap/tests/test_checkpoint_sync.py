@@ -10,6 +10,7 @@ from bootstrap.checkpoint_sync import (
     parse_gate_report,
     sync_checkpoint,
 )
+from bootstrap.mlflow_registry import MlflowRegistryError
 from bootstrap.model_sync import ModelSyncError
 from bootstrap.s4 import S4Settings
 
@@ -127,7 +128,13 @@ def test_sync_refuses_malformed_report(tmp_path):
         parse_gate_report("passed")
 
 
-def test_sync_skips_when_already_staged(tmp_path, monkeypatch):
+def test_sync_skips_upload_but_ensures_registration_when_already_staged(tmp_path, monkeypatch):
+    """Already-staged skips the upload only — registration is still attempted.
+
+    A first run with MLflow env unset (info-level skip), or one whose
+    registration raised after the marker was written, must not leave the
+    checkpoint permanently unregistered just because S4 is complete.
+    """
     client = FakeS3Client()
     client.buckets.add(BUCKET)
     client._put(BUCKET, f"{PREFIX}/config.json", b"stale copy")
@@ -145,8 +152,111 @@ def test_sync_skips_when_already_staged(tmp_path, monkeypatch):
 
     assert client.upload_calls == []
     assert client.objects[(BUCKET, f"{PREFIX}/config.json")] == b"stale copy"
+    s3_url = f"s3://{BUCKET}/{PREFIX}"
+    assert registrations == [(make_lineage(), s3_url, 0.82)]
+    assert results == {s3_url: "(already staged)"}
+
+
+def test_sync_retry_after_registration_failure_registers(tmp_path, monkeypatch):
+    """Retry after a failed registration: staged, so re-attempt registration.
+
+    The completion marker is written before registration runs, so a first
+    promotion whose registration raised (MLflow down, bad token) leaves
+    S4 complete; the retry must register instead of silently succeeding
+    with nothing registered (exit 0, CI green, no checkpoint version).
+    """
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    checkpoint = make_checkpoint(tmp_path)
+    calls: list = []
+
+    def flaky_registry(lineage, source, score):
+        calls.append((lineage, source, score))
+        if len(calls) == 1:
+            raise MlflowRegistryError("registry down")
+
+    monkeypatch.setattr(checkpoint_sync, "_register_mlflow", flaky_registry)
+
+    with pytest.raises(MlflowRegistryError, match="registry down"):
+        sync_checkpoint(
+            checkpoint_dir=checkpoint,
+            lineage=make_lineage(),
+            gate_report=make_report(),
+            settings=make_settings(),
+            client=client,
+        )
+
+    # Marker present -> the retry takes the already-staged path.
+    results = sync_checkpoint(
+        checkpoint_dir=checkpoint,
+        lineage=make_lineage(),
+        gate_report=make_report(),
+        settings=make_settings(),
+        client=client,
+    )
+
+    s3_url = f"s3://{BUCKET}/{PREFIX}"
+    assert len(calls) == 2
+    assert calls[1] == (make_lineage(), s3_url, 0.82)
+    assert results == {s3_url: "(already staged)"}
+
+
+def test_register_mlflow_skips_when_source_already_registered(monkeypatch):
+    """Idempotent by source: an existing version at the S4 URL is not duplicated."""
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    s3_url = f"s3://{BUCKET}/{PREFIX}"
+    monkeypatch.setattr(
+        checkpoint_sync,
+        "find_model_version",
+        lambda name, source: {"name": name, "source": source, "version": "3"},
+    )
+    registrations: list = []
+    monkeypatch.setattr(
+        checkpoint_sync,
+        "register_model_version",
+        lambda **kwargs: registrations.append(kwargs) or "4",
+    )
+
+    checkpoint_sync._register_mlflow(make_lineage(), s3_url, 0.82)
+
     assert registrations == []
-    assert results == {f"s3://{BUCKET}/{PREFIX}": "(already staged)"}
+
+
+def test_register_mlflow_creates_when_source_not_registered(monkeypatch):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    s3_url = f"s3://{BUCKET}/{PREFIX}"
+    monkeypatch.setattr(checkpoint_sync, "find_model_version", lambda name, source: None)
+    registrations: list = []
+    monkeypatch.setattr(
+        checkpoint_sync,
+        "register_model_version",
+        lambda **kwargs: registrations.append(kwargs) or "1",
+    )
+
+    checkpoint_sync._register_mlflow(make_lineage(), s3_url, 0.82)
+
+    assert registrations == [
+        {
+            "name": "gpt-oss-20b-osft",
+            "source": s3_url,
+            "tags": make_lineage().to_tags(0.82),
+        }
+    ]
+
+
+def test_register_mlflow_skips_when_env_unset(monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_WORKSPACE", raising=False)
+    looked_up: list = []
+    monkeypatch.setattr(
+        checkpoint_sync, "find_model_version", lambda name, source: looked_up.append(name)
+    )
+
+    checkpoint_sync._register_mlflow(make_lineage(), f"s3://{BUCKET}/{PREFIX}", 0.82)
+
+    assert looked_up == []
 
 
 def test_sync_refuses_missing_or_empty_checkpoint_dir(tmp_path):

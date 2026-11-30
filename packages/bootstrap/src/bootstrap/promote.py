@@ -5,17 +5,20 @@ nightly eval run writes ``gate.json`` via ``evals-gate --output``; this
 command consumes that report and promotes the OSFT checkpoint it evaluated
 — stage to S4, register in the platform MLflow with lineage tags — only
 when the gate passed. A failed, missing, or malformed gate report is a
-refused promotion: exit code 1, nothing staged or registered, so serving
-(which resolves the served model through the registry) keeps the
-previously promoted checkpoint.
+refused promotion: exit code 1, nothing staged or registered, so whatever
+serving currently uses stays in place. (Wiring this checkpoint registry
+into serving resolution is deferred GAP work; today only the cpu-dev
+GGUF path resolves its served model through MLflow.)
 
     python -m bootstrap promote-checkpoint <checkpoint-dir> \
         --gate-report eval-results/gate.json \
         --base-model openai/gpt-oss-20b
 
-S4 credentials come from the same S4_* env model-sync reads; MLFLOW_*
-env (optional) enables registry registration, MLFLOW_CHECKPOINT_MODEL_NAME
-overrides the registered name.
+S4 credentials come from the same S4_* env model-sync reads. Registration
+requires both MLFLOW_TRACKING_URI and MLFLOW_WORKSPACE (skipped, at info
+level, when either is unset) plus MLFLOW_TRACKING_TOKEN or the in-cluster
+service-account token, and MLFLOW_CA_FILE for the in-cluster service CA;
+MLFLOW_CHECKPOINT_MODEL_NAME overrides the registered name.
 """
 
 import argparse
@@ -24,6 +27,8 @@ import sys
 from pathlib import Path
 
 from bootstrap.checkpoint_sync import CheckpointGateError, CheckpointLineage, sync_checkpoint
+from bootstrap.mlflow_registry import MlflowRegistryError
+from bootstrap.model_sync import ModelSyncError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,6 +69,12 @@ def main(argv: list[str] | None = None) -> int:
         )
     except CheckpointGateError as error:
         print(f"promotion refused: {error}", file=sys.stderr)
+        return 1
+    except (ModelSyncError, MlflowRegistryError) as error:
+        # Non-gate failures (unreadable checkpoint dir, S4/MLflow outage)
+        # get the same clean stderr + exit-1 shape as gate refusals
+        # instead of a raw traceback.
+        print(f"promotion failed: {error}", file=sys.stderr)
         return 1
     for source, destination in results.items():
         print(f"{source} -> {destination}")

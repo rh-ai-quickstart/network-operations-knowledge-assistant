@@ -35,8 +35,11 @@
 #     unset (default) skips promotion
 #   - PROMOTE_BASE_MODEL / PROMOTE_TRAINING_DATA / PROMOTE_TRAINING_SAMPLES
 #     — lineage metadata (base model defaults to the base MCQ leg's model)
-#   - S4_* env (as model-sync) for staging; MLFLOW_* env for registration
-#     (skipped without it), MLFLOW_CHECKPOINT_MODEL_NAME for the name
+#   - S4_* env (as model-sync) for staging; registration requires BOTH
+#     MLFLOW_TRACKING_URI and MLFLOW_WORKSPACE (skipped at info level
+#     without them), plus MLFLOW_TRACKING_TOKEN (or the in-cluster SA
+#     token) and MLFLOW_CA_FILE for the in-cluster service CA;
+#     MLFLOW_CHECKPOINT_MODEL_NAME overrides the registered name
 set -euo pipefail
 
 NAMESPACE="${NAMESPACE:?NAMESPACE must be set}"
@@ -109,6 +112,20 @@ fi
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 evals_dir="$(cd "$script_dir/../../packages/evals" && pwd)"
+
+# Canonicalize PROMOTE_CHECKPOINT_DIR to an absolute path BEFORE the cd
+# into packages/evals below: the documented invocation
+# (`PROMOTE_CHECKPOINT_DIR=<dir> make evals-run`) runs from the repo
+# root, and a root-relative path would otherwise break after the cd with
+# a confusing "checkpoint directory is missing or empty".
+if [ -n "${PROMOTE_CHECKPOINT_DIR:-}" ]; then
+    promote_checkpoint_dir="$PROMOTE_CHECKPOINT_DIR"
+    if ! PROMOTE_CHECKPOINT_DIR="$(cd "$promote_checkpoint_dir" 2>/dev/null && pwd)"; then
+        echo "ERROR: PROMOTE_CHECKPOINT_DIR is not a directory: $promote_checkpoint_dir" >&2
+        exit 1
+    fi
+fi
+
 cd "$evals_dir"
 
 # RAGAS pairs come from the BFF, reached through the UI route's proxy.
@@ -166,8 +183,10 @@ EVAL_MODEL_API_URL="${EVAL_MODEL_API_URL:-${TUNED_MODEL_URL}/v1}" \
 
 # The comparison runs before the gate on purpose: a failed gate is exactly
 # when the base-vs-tuned diagnostic is needed, so the report must be
-# produced first. The gate remains the last step, so its exit code is the
-# run's exit code.
+# produced first. The gate's status is captured (not left to set -e) so
+# gate.json is written even on failure; a failed gate exits the script
+# below, before the opt-in promotion block, so pass/fail of the gate
+# still decides the run's outcome.
 echo "== Comparison report (base vs tuned vs tuned+RAG) =="
 uv run evals-compare \
     --lm-eval-base "$RESULTS_DIR/lm-eval-base/results.json" \
@@ -193,10 +212,15 @@ fi
 # Checkpoint promotion (GAP-14): the gate report this run just produced is
 # consumed here, so a tuned checkpoint is only staged to S4 and registered
 # in the platform MLflow on a passing gate — a failing gate exits above and
-# serving keeps the previously promoted checkpoint. Opt-in: set
-# PROMOTE_CHECKPOINT_DIR to the OSFT checkpoint directory to promote.
-# Needs the S4_* env model-sync uses; MLFLOW_* env enables registry
-# registration (skipped without it), MLFLOW_CHECKPOINT_MODEL_NAME overrides
+# whatever serving currently uses stays in place (wiring the checkpoint
+# registry into serving resolution is deferred GAP work). Opt-in: set
+# PROMOTE_CHECKPOINT_DIR to the OSFT checkpoint directory to promote
+# (absolute or relative to the invocation cwd; the script canonicalizes
+# it before switching into packages/evals). Needs the S4_* env
+# model-sync uses; registration requires BOTH MLFLOW_TRACKING_URI and
+# MLFLOW_WORKSPACE (skipped at info level without them), plus
+# MLFLOW_TRACKING_TOKEN (or the in-cluster SA token) and MLFLOW_CA_FILE
+# for the in-cluster service CA; MLFLOW_CHECKPOINT_MODEL_NAME overrides
 # the registered name. Lineage defaults: base model = the base MCQ leg's
 # model; override with PROMOTE_BASE_MODEL / PROMOTE_TRAINING_DATA /
 # PROMOTE_TRAINING_SAMPLES.

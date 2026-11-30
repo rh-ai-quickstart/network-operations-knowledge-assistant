@@ -17,7 +17,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from bootstrap.mlflow_registry import register_model_version
+from bootstrap.mlflow_registry import find_model_version, register_model_version
 from bootstrap.model_sync import COMPLETE_MARKER, ModelSyncError, upload_snapshot
 from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
 
@@ -87,9 +87,11 @@ def sync_checkpoint(
     """Stage an eval-gated OSFT checkpoint to S4 and register it with lineage.
 
     Refuses (``CheckpointGateError``) unless the gate report passed. Skips
-    the upload and registration when S4 already holds a complete copy
-    (completion marker present), mirroring ``sync_model``. Returns
-    ``{s3_url: checkpoint_dir}``.
+    the upload when S4 already holds a complete copy (completion marker
+    present), mirroring ``sync_model`` — but still attempts registration,
+    so a retry after a failed registration (or a first run with MLflow
+    env unset) does not silently leave the checkpoint unregistered.
+    Returns ``{s3_url: checkpoint_dir}``.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -105,7 +107,8 @@ def sync_checkpoint(
     s3_url = f"s3://{settings.bucket}/{prefix}"
 
     if _staged(client, settings.bucket, prefix):
-        logger.info("checkpoint already staged in S4; nothing to do")
+        logger.info("checkpoint already staged in S4; ensuring registry registration")
+        _register_mlflow(lineage, s3_url, evaluation_score)
         return {s3_url: "(already staged)"}
 
     uploaded = upload_snapshot(client, settings.bucket, prefix, checkpoint_dir)
@@ -121,13 +124,27 @@ def _staged(client, bucket: str, prefix: str) -> bool:
 
 
 def _register_mlflow(lineage: CheckpointLineage, source: str, evaluation_score: float) -> None:
-    """Register the checkpoint in the platform MLflow (no-op when unset)."""
+    """Register the checkpoint in the platform MLflow (no-op when unset).
+
+    Idempotent by source: when the registry already holds a version of
+    this model pointing at ``source`` (a fully successful earlier run),
+    the lookup skips re-registration instead of duplicating the version.
+    """
     if not (os.environ.get("MLFLOW_TRACKING_URI") and os.environ.get("MLFLOW_WORKSPACE")):
         logger.info("MLflow registration skipped (MLFLOW_TRACKING_URI/MLFLOW_WORKSPACE unset)")
         return
     name = os.environ.get(
         "MLFLOW_CHECKPOINT_MODEL_NAME", f"{lineage.base_model.split('/')[-1]}-osft"
     )
+    existing = find_model_version(name=name, source=source)
+    if existing is not None:
+        logger.info(
+            "MLflow model %s version %s already registered at %s; skipping",
+            name,
+            existing.get("version"),
+            source,
+        )
+        return
     tags = lineage.to_tags(evaluation_score)
     version = register_model_version(name=name, source=source, tags=tags)
     logger.info(

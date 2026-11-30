@@ -44,7 +44,7 @@ class FakeUrlopen:
                 "method": request.get_method(),
                 "authorization": request.get_header("Authorization"),
                 "workspace": request.get_header("X-mlflow-workspace"),
-                "body": json.loads(request.data.decode()),
+                "body": json.loads(request.data.decode()) if request.data else None,
                 "context": context,
             }
         )
@@ -192,3 +192,60 @@ def test_register_includes_lineage_tags_on_version(monkeypatch):
             {"key": "evaluation_score", "value": "0.8200"},
         ],
     }
+
+
+def test_find_model_version_matches_name_and_source(monkeypatch):
+    fake = FakeUrlopen(
+        [
+            FakeResponse(
+                {
+                    "model_versions": [
+                        {"name": "other-model", "source": "s3://bucket/other", "version": "9"},
+                        {"name": "gpt-oss-20b-osft", "source": "s3://bucket/run-1", "version": "2"},
+                        {"name": "gpt-oss-20b-osft", "source": "s3://bucket/run-2", "version": "3"},
+                    ]
+                }
+            )
+        ]
+    )
+    monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
+
+    version = mlflow_registry.find_model_version(
+        name="gpt-oss-20b-osft",
+        source="s3://bucket/run-1",
+        tracking_uri=TRACKING_URI,
+        token=TOKEN,
+        workspace=WORKSPACE,
+    )
+
+    assert version == {"name": "gpt-oss-20b-osft", "source": "s3://bucket/run-1", "version": "2"}
+    request = fake.requests[0]
+    assert request["method"] == "GET"
+    assert request["url"] == TRACKING_URI + "/mlflow/api/2.0/mlflow/model-versions/search"
+
+
+def test_find_model_version_returns_none_when_absent(monkeypatch):
+    fake = FakeUrlopen([FakeResponse({"model_versions": []})])
+    monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
+
+    assert (
+        mlflow_registry.find_model_version(
+            name="gpt-oss-20b-osft",
+            source="s3://bucket/run-1",
+            tracking_uri=TRACKING_URI,
+            token=TOKEN,
+            workspace=WORKSPACE,
+        )
+        is None
+    )
+
+
+def test_find_model_version_requires_uri_workspace_and_token(monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_WORKSPACE", raising=False)
+    monkeypatch.setattr(
+        mlflow_registry, "SA_TOKEN_FILE", __import__("pathlib").Path("/nonexistent")
+    )
+
+    with pytest.raises(MlflowRegistryError, match="required"):
+        mlflow_registry.find_model_version(name="gpt-oss-20b-osft", source="s3://bucket/m")

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from bootstrap import checkpoint_sync
 from bootstrap.checkpoint_sync import CheckpointLineage
+from bootstrap.mlflow_registry import MlflowRegistryError
 from bootstrap.promote import main as promote_main
 
 from tests.fake_s3 import FakeS3Client
@@ -131,3 +132,49 @@ def test_cli_dispatches_promote_checkpoint(tmp_path, monkeypatch):
     assert exit_code == 0
     assert client.objects[(BUCKET, f"{PREFIX}/_complete")] == b""
     assert len(registrations) == 1
+
+
+def test_promote_retry_after_registration_failure(tmp_path, monkeypatch, capsys):
+    """A failed registration exits 1; the retry registers (already staged)."""
+    client = fake_s3(monkeypatch, [])
+    gate_report = write_gate_report(tmp_path)
+    calls: list = []
+
+    def flaky_registry(lineage, source, score):
+        calls.append((lineage, source, score))
+        if len(calls) == 1:
+            raise MlflowRegistryError("MLflow model-versions/create failed: HTTP 503")
+
+    monkeypatch.setattr(checkpoint_sync, "_register_mlflow", flaky_registry)
+    args = promote_args(tmp_path, gate_report)
+
+    exit_code = promote_main(args)
+
+    assert exit_code == 1
+    assert "promotion failed: MLflow" in capsys.readouterr().err
+    # Staging completed (marker written) before registration raised.
+    assert client.objects[(BUCKET, f"{PREFIX}/_complete")] == b""
+
+    exit_code = promote_main(args)
+
+    assert exit_code == 0
+    assert len(calls) == 2
+    # The retry took the already-staged path: no re-upload, one registration.
+    assert len(client.upload_calls) == 1
+
+
+def test_promote_fails_clean_on_missing_checkpoint_dir(tmp_path, monkeypatch, capsys):
+    """Non-gate failures get the clean stderr + exit-1 shape, not a traceback."""
+    client = fake_s3(monkeypatch, registrations := [])
+    gate_report = write_gate_report(tmp_path)
+    args = promote_args(tmp_path, gate_report)
+    args[0] = str(tmp_path / "no-such-checkpoint")
+
+    exit_code = promote_main(args)
+
+    assert exit_code == 1
+    stderr = capsys.readouterr().err
+    assert "promotion failed: checkpoint directory is missing or empty" in stderr
+    assert "Traceback" not in stderr
+    assert client.upload_calls == []
+    assert registrations == []

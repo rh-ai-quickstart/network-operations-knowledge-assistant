@@ -69,14 +69,7 @@ def register_model_version(
     only invoke this for a genuinely new snapshot copy. ``tags`` become
     MLflow version tags (lineage metadata for tuned checkpoints).
     """
-    tracking_uri = (tracking_uri or os.environ.get("MLFLOW_TRACKING_URI", "")).rstrip("/")
-    workspace = workspace or os.environ.get("MLFLOW_WORKSPACE", "")
-    token = token or _load_token()
-    if not (tracking_uri and workspace and token):
-        raise MlflowRegistryError(
-            "MLFLOW_TRACKING_URI, MLFLOW_WORKSPACE and a token (SA file or "
-            "MLFLOW_TRACKING_TOKEN) are all required"
-        )
+    tracking_uri, token, workspace = _connection(tracking_uri, token, workspace)
 
     _post(
         tracking_uri,
@@ -111,6 +104,50 @@ def resolve_model_version(
     docstring for the platform read-path quirks (GET-only search,
     client-side name filter, permission-filtered results).
     """
+    tracking_uri, token, workspace = _connection(tracking_uri, token, workspace)
+
+    versions = [
+        v for v in _search_model_versions(tracking_uri, token, workspace) if v.get("name") == name
+    ]
+    if not versions:
+        return None
+    return max(versions, key=lambda version: int(version["version"]))
+
+
+def find_model_version(
+    name: str,
+    source: str,
+    tracking_uri: str | None = None,
+    token: str | None = None,
+    workspace: str | None = None,
+) -> dict | None:
+    """Return the version of registered model ``name`` at ``source``, if any.
+
+    The idempotency probe for re-registration: a caller re-running a
+    promote over an already-staged snapshot uses this to tell "registered
+    already" (skip) from "registration never happened" (create the
+    version). See the module docstring for the read-path quirks; an
+    unreadable-but-permission-filtered workspace yields None, not an
+    error. Returns the MLflow model-version body, or None.
+    """
+    tracking_uri, token, workspace = _connection(tracking_uri, token, workspace)
+
+    for version in _search_model_versions(tracking_uri, token, workspace):
+        if version.get("name") == name and version.get("source") == source:
+            return version
+    return None
+
+
+def _search_model_versions(tracking_uri: str, token: str, workspace: str) -> list[dict]:
+    """Every model version in the workspace (name filtering is client-side)."""
+    response = _request("GET", tracking_uri, token, workspace, MODEL_VERSIONS_SEARCH)
+    return response.get("model_versions", [])
+
+
+def _connection(
+    tracking_uri: str | None, token: str | None, workspace: str | None
+) -> tuple[str, str, str]:
+    """Resolve ``(base_url, token, workspace)`` from args or env, validating."""
     tracking_uri = (tracking_uri or os.environ.get("MLFLOW_TRACKING_URI", "")).rstrip("/")
     workspace = workspace or os.environ.get("MLFLOW_WORKSPACE", "")
     token = token or _load_token()
@@ -119,12 +156,7 @@ def resolve_model_version(
             "MLFLOW_TRACKING_URI, MLFLOW_WORKSPACE and a token (SA file or "
             "MLFLOW_TRACKING_TOKEN) are all required"
         )
-
-    response = _request("GET", tracking_uri, token, workspace, MODEL_VERSIONS_SEARCH)
-    versions = [v for v in response.get("model_versions", []) if v.get("name") == name]
-    if not versions:
-        return None
-    return max(versions, key=lambda version: int(version["version"]))
+    return tracking_uri, token, workspace
 
 
 def _load_token() -> str:

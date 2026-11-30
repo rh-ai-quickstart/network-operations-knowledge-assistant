@@ -100,16 +100,22 @@ registers it in the platform MLflow registry (with lineage tags: base
 model, training algorithm, training data, training samples, evaluation
 score) — **only when the gate passed**. A failed, missing, or malformed
 gate report is a refused promotion (exit 1, nothing staged or registered),
-so serving — which resolves the served model through the MLflow registry —
-keeps the previously promoted checkpoint.
+so whatever serving currently uses stays in place — wiring this checkpoint
+registry into serving resolution is deferred GAP work (only the cpu-dev
+GGUF path resolves its served model through MLflow today).
 
 ```bash
 PROMOTE_CHECKPOINT_DIR=<osft-checkpoint-dir> make evals-run
 ```
 
+The checkpoint directory may be absolute or relative to the repo root
+(the runner canonicalizes it before switching into `packages/evals`).
 Lineage and registration knobs (`PROMOTE_BASE_MODEL`,
-`PROMOTE_TRAINING_DATA`, `PROMOTE_TRAINING_SAMPLES`, `MLFLOW_*`,
-`MLFLOW_CHECKPOINT_MODEL_NAME`) and the S4 env are documented in the
+`PROMOTE_TRAINING_DATA`, `PROMOTE_TRAINING_SAMPLES`,
+`MLFLOW_TRACKING_URI` + `MLFLOW_WORKSPACE` — both required for
+registration, with `MLFLOW_TRACKING_TOKEN` / `MLFLOW_CA_FILE` outside the
+cluster — and `MLFLOW_CHECKPOINT_MODEL_NAME`) and the S4 env are
+documented in the
 script header. The underlying CLI is also directly usable:
 
 ```bash
