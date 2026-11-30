@@ -69,7 +69,7 @@ class GuardrailsClient:
         except GuardrailsUnavailableError as error:
             return False, str(error)
         if verdict["flagged"]:
-            rails = ", ".join(sorted(verdict["categories"])) or "unknown rail"
+            rails = ", ".join(sorted(verdict["categories"]))
             return False, f"canary blocked by rail: {rails}"
         return True, ""
 
@@ -113,5 +113,5 @@ def parse_check_response(payload: dict) -> dict:
     if not isinstance(status, str) or not status:
         raise ValueError("response missing status")
     flagged = status == BLOCKED_STATUS
-    categories = {payload.get("rail") or status: True} if flagged else {}
+    categories = {payload.get("rail") or "unnamed rail": True} if flagged else {}
     return {"flagged": flagged, "categories": categories}

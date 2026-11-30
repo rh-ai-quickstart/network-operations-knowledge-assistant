@@ -164,14 +164,14 @@ def test_moderations_fails_closed_on_non_json_200_body():
 
 
 @respx.mock
-def test_moderations_blocked_without_rail_falls_back_to_status():
+def test_moderations_blocked_without_rail_falls_back_to_unnamed_rail():
     respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "blocked"}))
     with _client_with_guardrails() as client:
         response = client.post("/moderations", json={"input": "x"})
 
     result = response.json()["results"][0]
     assert result["flagged"] is True
-    assert result["categories"] == {"blocked": True}
+    assert result["categories"] == {"unnamed rail": True}
 
 
 def test_moderations_rejects_invalid_body():

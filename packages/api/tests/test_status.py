@@ -198,6 +198,27 @@ def test_status_names_the_rail_when_canary_blocked(client):
 
 
 @respx.mock
+def test_status_reports_guardrails_down_on_invalid_payload(client):
+    # HTTP 200 with a body that is not a check verdict: the fourth
+    # healthy() cause. A ValueError escaping here would turn /api/status
+    # into a 500 instead of a "down" entry.
+    client.app.state.settings.guardrails_enabled = True
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.post("http://guardrails:8000/v1/checks").mock(
+        return_value=Response(200, json={"unexpected": "shape"})
+    )
+
+    body = client.get("/api/status").json()
+
+    guardrails = service_entry(body, "guardrails")
+    assert guardrails["status"] == "down"
+    assert "invalid" in guardrails["detail"]
+    assert "guardrails" in body["unavailable"]
+
+
+@respx.mock
 def test_status_vector_store_down_when_not_seeded(client):
     client.app.state.settings.ogx_vector_store_id = ""
     respx.get("http://ogx-test:8321/v1/vector_stores").mock(

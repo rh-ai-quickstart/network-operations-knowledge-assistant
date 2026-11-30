@@ -71,7 +71,7 @@ class ChatService:
             except GuardrailsUnavailableError as error:
                 # Guardrails died between the canary and this check —
                 # same fail-closed handling as the gate.
-                logger.warning("guardrails gate closed: %s", error)
+                logger.warning("guardrails check failed after canary: %s", error)
                 checks[DEP_GUARDRAILS] = False
                 for event in self._fallback(checks):
                     yield event

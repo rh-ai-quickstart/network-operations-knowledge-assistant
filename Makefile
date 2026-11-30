@@ -285,7 +285,7 @@ verify-deploy:
 		oc port-forward -n $(NAMESPACE) svc/guardrails 18000:8000 >/dev/null 2>&1 & PFID=$$!; \
 		trap 'kill $$PFID 2>/dev/null || true' EXIT; \
 		sleep 3; \
-		HEALTHZ_CODE=$$(curl -s -o /dev/null -w '%{http_code}' --max-time $(GUARDRAILS_SMOKE_TIMEOUT) http://localhost:18000/healthz); \
+		HEALTHZ_CODE=$$(curl -s -o /dev/null -w '%{http_code}' --max-time $(GUARDRAILS_SMOKE_TIMEOUT) http://localhost:18000/healthz || true); \
 		[ "$$HEALTHZ_CODE" = "200" ] \
 			|| { echo "guardrails smoke FAILED: /healthz HTTP $$HEALTHZ_CODE (000 = unreachable)"; exit 1; }; \
 		echo "guardrails health: OK"; \
