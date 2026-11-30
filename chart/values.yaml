@@ -155,10 +155,35 @@ guardrails:
   # this id on /v1/checks calls.
   configId: noka
 
+# ─── Data Science Pipelines (fine-tuning chain) ─────────────────
+# DataSciencePipelineApplication (DSPA) for the fine-tuning chain —
+# the platform orchestration decision recorded in APPENG-7105: when the
+# chain (SDG → OSFT TrainJob → evals → promotion gate, GAP-08/11/12/14)
+# is implemented it runs as a versioned KFP pipeline here instead of
+# more hand-wired hook Jobs and scripts. Artifacts, retries, scheduling,
+# and the run UI come from the platform.
+#
+# Disabled by default: enabling requires the Data Science Pipelines
+# operator (RHOAI cluster with `dsp` enabled on the DataScienceCluster).
+# The Kind CI cluster has no DSPO and keeps this off (chart/values-ci.yaml);
+# `helm template --set pipelines.enabled=true` still renders the path for
+# validation. Object storage reuses S4 (s4-credentials, bootstrap.bucket).
+# The Data/Inference layer hook Jobs stay as-is: they are verified green
+# and folding them into pipelines is out of scope (see APPENG-7105).
+pipelines:
+  enabled: false
+  # -- DSPA name; the operator deploys its components under this name.
+  name: noka-pipelines
+  # -- S3 basePath (under bootstrap.bucket) where pipeline runs store
+  # their artifacts, keeping them clear of the corpus/models prefixes.
+  artifactBasePath: pipelines
+
 # ─── Corpus seeding ─────────────────────────────────────────────
 # Lightweight seed Job (chunk corpus from S4 → embed + insert via OGX)
-# replaces the ingestion-pipeline subchart, which would require a full
-# Data Science Pipeline Application. See deployment notes.
+# replaces the ingestion-pipeline subchart (which would require a full
+# Data Science Pipeline Application for the Data layer). The earlier
+# blanket decision against a DSPA was superseded for the fine-tuning
+# chain by APPENG-7105 — see `pipelines` above. See deployment notes.
 
 # ─── MLflow (RHOAI platform service) ──────────────────────────────
 # No self-managed MLflow in this chart: tracking and model registry are

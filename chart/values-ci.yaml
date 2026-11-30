@@ -30,6 +30,11 @@ mlflow:
 guardrails:
   enabled: false
 
+# No Data Science Pipelines operator on the Kind cluster either; the DSPA
+# path is validated via `helm template --set pipelines.enabled=true`.
+pipelines:
+  enabled: false
+
 serving:
   cpu:
     modelPath: /artifacts/models/ci-model.gguf

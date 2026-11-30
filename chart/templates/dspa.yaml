@@ -1,0 +1,50 @@
+{{- if .Values.pipelines.enabled }}
+# Data Science Pipeline Application (DSPA) — the platform orchestration
+# vehicle for the fine-tuning chain (APPENG-7105): SDG → OSFT TrainJob →
+# evals (EvalHub) → promotion gate → MLflow registry promotion, to run as
+# a versioned KFP pipeline once the chain steps land (GAP-08/11/12/14).
+# Scheduling, retries, artifact lineage, and the run UI come from the
+# platform instead of hand-wired hook Jobs and scripts.
+#
+# PREREQUISITE (needs cluster approval, do not apply silently): the Data
+# Science Pipelines operator (RHOAI cluster with `dsp` enabled on the
+# DataScienceCluster). The Kind CI cluster has no DSPO and keeps
+# pipelines disabled (chart/values-ci.yaml); `helm template --set
+# pipelines.enabled=true` renders this path without a cluster.
+#
+# Object storage reuses the existing S4 (aws-compatible-storage
+# subchart) — the same s4-credentials Secret and bucket the bootstrap/
+# seed/model-sync jobs use — so no extra MinIO deployment is needed.
+# Pipeline artifacts land in the shared bucket under the `pipelines`
+# basePath. The operator-managed MariaDB backs the metadata database;
+# it is the only additional component the DSPA brings into the
+# namespace.
+apiVersion: datasciencepipelinesapplications.opendatahub.io/v1alpha1
+kind: DataSciencePipelineApplication
+metadata:
+  name: {{ .Values.pipelines.name }}
+  labels:
+    app.kubernetes.io/name: {{ .Values.pipelines.name }}
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+spec:
+  apiServer:
+    # The Iris sample pipeline is demo noise in a purpose-built namespace.
+    enableSamplePipeline: false
+  database:
+    # Operator-managed MariaDB (the DSPA metadata store).
+    mariaDB: {}
+  objectStorage:
+    externalStorage:
+      # S4 serves on port 7480 in this namespace (same endpoint the
+      # noka.s4Env helper hands the hook Jobs), plain HTTP, dev
+      # credentials from the subchart's s4-credentials Secret.
+      host: s4
+      port: "7480"
+      scheme: http
+      bucket: {{ .Values.bootstrap.bucket | quote }}
+      basePath: {{ .Values.pipelines.artifactBasePath | quote }}
+      s3CredentialsSecret:
+        secretName: s4-credentials
+        accessKey: AWS_ACCESS_KEY_ID
+        secretKey: AWS_SECRET_ACCESS_KEY
+{{- end }}

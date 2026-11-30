@@ -3,8 +3,12 @@
 # HybridChunker chunks are embedded into the OGX vector store (one
 # pre-chunked file per attach), and the HierarchicalChunker output is
 # written to S4 as the SDG FT dataset (sdg/ft_dataset.jsonl).
-# Replaces the ingestion-pipeline subchart, which requires a full Data
-# Science Pipeline Application. Runs after the bootstrap job (hook weight 5 > 0).
+# Replaces the ingestion-pipeline subchart, which would require a full
+# Data Science Pipeline Application for the Data layer. The decision
+# against a DSPA was scoped to this Data/Inference layer and superseded
+# for the fine-tuning chain by APPENG-7105 (chart/templates/dspa.yaml);
+# this Job stays a hook Job — it is verified green.
+# Runs after the bootstrap job (hook weight 5 > 0).
 apiVersion: batch/v1
 kind: Job
 metadata:
