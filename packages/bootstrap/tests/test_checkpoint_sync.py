@@ -1,5 +1,6 @@
 """Checkpoint promotion tests (FakeS3Client + fake registry, no network)."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -34,8 +35,8 @@ def make_settings() -> S4Settings:
     )
 
 
-def make_checkpoint(tmp_path: Path) -> Path:
-    checkpoint = tmp_path / CHECKPOINT_NAME
+def make_checkpoint(tmp_path: Path, name: str = CHECKPOINT_NAME) -> Path:
+    checkpoint = tmp_path / name
     checkpoint.mkdir()
     (checkpoint / "model.safetensors").write_bytes(b"tuned-weights")
     (checkpoint / "config.json").write_text('{"model_type": "gpt_oss"}')
@@ -81,6 +82,7 @@ def test_sync_uploads_and_registers_with_lineage(tmp_path, monkeypatch):
         gate_report=make_report(),
         settings=make_settings(),
         client=client,
+        checkpoint_name=CHECKPOINT_NAME,
     )
 
     s3_url = f"s3://{BUCKET}/{PREFIX}"
@@ -107,6 +109,7 @@ def test_sync_refuses_failed_gate(tmp_path, monkeypatch):
             gate_report=make_report(passed=False, composite=0.61),
             settings=make_settings(),
             client=client,
+            checkpoint_name=CHECKPOINT_NAME,
         )
 
     assert client.upload_calls == []
@@ -124,6 +127,7 @@ def test_sync_refuses_malformed_report(tmp_path):
             gate_report={"passed": True},
             settings=make_settings(),
             client=client,
+            checkpoint_name=CHECKPOINT_NAME,
         )
 
     with pytest.raises(CheckpointGateError, match="must be a dict"):
@@ -150,6 +154,7 @@ def test_sync_skips_upload_but_ensures_registration_when_already_staged(tmp_path
         gate_report=make_report(),
         settings=make_settings(),
         client=client,
+        checkpoint_name=CHECKPOINT_NAME,
     )
 
     assert client.upload_calls == []
@@ -272,6 +277,7 @@ def test_sync_refuses_missing_or_empty_checkpoint_dir(tmp_path):
             gate_report=make_report(),
             settings=make_settings(),
             client=client,
+            checkpoint_name=CHECKPOINT_NAME,
         )
 
     empty = tmp_path / "empty-checkpoint"
@@ -283,6 +289,7 @@ def test_sync_refuses_missing_or_empty_checkpoint_dir(tmp_path):
             gate_report=make_report(),
             settings=make_settings(),
             client=client,
+            checkpoint_name=CHECKPOINT_NAME,
         )
 
 
@@ -298,9 +305,85 @@ def test_sync_checks_gate_before_staging(tmp_path):
             gate_report=make_report(passed=False),
             settings=make_settings(),
             client=client,
+            checkpoint_name=CHECKPOINT_NAME,
         )
 
     assert client.objects == {}
+
+
+DEFAULT_NAME_URL = re.compile(
+    rf"^s3://{BUCKET}/models/{BASE_MODEL}/osft/osft-\d{{8}}-\d{{6}}(-\d+)?$"
+)
+
+
+def test_sync_default_checkpoint_name_is_timestamped_and_unique_per_run(tmp_path, monkeypatch):
+    """Two runs never share a prefix: run two is not mistaken for a re-staging
+    of run one and silently skipped (the chain would freeze at run one)."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    registrations: list = []
+    fake_registry(registrations, monkeypatch)
+
+    first = sync_checkpoint(
+        checkpoint_dir=make_checkpoint(tmp_path, "run-one"),
+        lineage=make_lineage(),
+        gate_report=make_report(),
+        settings=make_settings(),
+        client=client,
+    )
+    second = sync_checkpoint(
+        checkpoint_dir=make_checkpoint(tmp_path, "run-two"),
+        lineage=make_lineage(),
+        gate_report=make_report(),
+        settings=make_settings(),
+        client=client,
+    )
+
+    assert set(first) != set(second)
+    for s3_url in set(first) | set(second):
+        assert DEFAULT_NAME_URL.match(s3_url), s3_url
+    assert len(registrations) == 2
+    # Both runs are promoted, oldest-first.
+    names = promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client)
+    assert len(names) == 2
+    assert names == sorted(names)
+
+
+def test_promoted_checkpoints_follows_s3_pagination():
+    """A listing truncated at 1000 keys must not silently drop checkpoints."""
+    client = FakeS3Client(page_size=1)
+    stage_checkpoint(client, "osft-20261130-1200")
+    stage_checkpoint(client, "osft-20261201-0900")
+    # A partial upload (job died mid-staging) must not be resumable from.
+    stage_checkpoint(client, "osft-20261202-1500", complete=False)
+
+    assert promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client) == [
+        "osft-20261130-1200",
+        "osft-20261201-0900",
+    ]
+
+
+def test_sync_skip_check_sees_the_marker_across_pages(tmp_path, monkeypatch):
+    """The already-staged short-circuit must survive a paginated listing."""
+    client = FakeS3Client(page_size=1)
+    client.buckets.add(BUCKET)
+    client._put(BUCKET, f"{PREFIX}/model.safetensors", b"weights")
+    client._put(BUCKET, f"{PREFIX}/_complete", b"")
+    registrations: list = []
+    fake_registry(registrations, monkeypatch)
+
+    results = sync_checkpoint(
+        checkpoint_dir=make_checkpoint(tmp_path),
+        lineage=make_lineage(),
+        gate_report=make_report(),
+        settings=make_settings(),
+        client=client,
+        checkpoint_name=CHECKPOINT_NAME,
+    )
+
+    assert client.upload_calls == []
+    assert registrations == []
+    assert results == {f"s3://{BUCKET}/{PREFIX}": "(already staged)"}
 
 
 def test_lineage_tags_carry_the_poc_step5_metadata():

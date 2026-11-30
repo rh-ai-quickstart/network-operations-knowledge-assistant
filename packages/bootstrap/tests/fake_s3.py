@@ -14,7 +14,7 @@ class Exceptions:
 class FakeS3Client:
     """Duck-typed boto3 S3 client covering head/upload/download used here."""
 
-    def __init__(self) -> None:
+    def __init__(self, page_size: int | None = None) -> None:
         self.objects: dict[tuple[str, str], bytes] = {}
         self.exceptions = Exceptions()
         self.upload_calls: list[tuple[str, str]] = []
@@ -22,6 +22,10 @@ class FakeS3Client:
         self.download_calls: list[tuple[str, str]] = []
         self.buckets: set[str] = set()
         self.create_bucket_calls: list[str] = []
+        # When set, list_objects_v2 returns at most this many keys per
+        # call and paginates via IsTruncated/NextContinuationToken,
+        # mirroring real S3's 1000-key pages.
+        self.page_size = page_size
 
     def head_bucket(self, Bucket: str) -> None:  # noqa: N803
         if Bucket not in self.buckets:
@@ -31,9 +35,19 @@ class FakeS3Client:
         self.create_bucket_calls.append(Bucket)
         self.buckets.add(Bucket)
 
-    def list_objects_v2(self, Bucket: str, Prefix: str = "") -> dict:  # noqa: N803
+    def list_objects_v2(  # noqa: N803
+        self, Bucket: str, Prefix: str = "", ContinuationToken: str | None = None
+    ) -> dict:
         keys = sorted(key for b, key in self.objects if b == Bucket and key.startswith(Prefix))
-        return {"Contents": [{"Key": key} for key in keys]}
+        if self.page_size is None:
+            return {"Contents": [{"Key": key} for key in keys]}
+        start = 0 if ContinuationToken is None else int(ContinuationToken)
+        page = keys[start : start + self.page_size]
+        response: dict = {"Contents": [{"Key": key} for key in page]}
+        if start + self.page_size < len(keys):
+            response["IsTruncated"] = True
+            response["NextContinuationToken"] = str(start + self.page_size)
+        return response
 
     def get_object(self, Bucket: str, Key: str) -> dict:  # noqa: N803
         content = self.objects.get((Bucket, Key))

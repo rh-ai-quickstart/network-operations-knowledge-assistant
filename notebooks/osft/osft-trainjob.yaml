@@ -40,7 +40,7 @@ spec:
         - python
         - -m
         - noka_osft.train
-        - --base-model=gpt-oss-20b
+        - --base-model=openai/gpt-oss-20b
         # $(S4_BUCKET) expands from the env below: the trainer resolves the
         # s3:// URI with the same S4_* variables the bootstrap jobs use.
         - --train-data=s3://$(S4_BUCKET)/sdg/sdg_output.jsonl

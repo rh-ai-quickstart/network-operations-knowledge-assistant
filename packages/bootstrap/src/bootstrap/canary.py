@@ -35,7 +35,7 @@ by live traffic.
 from dataclasses import dataclass
 
 # POC step-5 5.4: the canary ramp a new model version walks — 10% of the
-# traffic first, doubling through 25/50, and 100 retiring the old version.
+# traffic first, raised through 25/50, and 100 retiring the old version.
 CANARY_RAMP_STEPS: tuple[int, ...] = (10, 25, 50, 100)
 
 FULL_TRAFFIC_PERCENT = 100
@@ -72,10 +72,19 @@ def predictor_model_args(
     """Complete vLLM predictor args serving ``new_model_source``.
 
     The strategic-merge patches below replace the args list wholesale
-    (Helm/Kubernetes merge patches do not merge lists), so the full list —
-    model, served name, and the per-model flags the chart sets (e.g.
-    ``--tool-call-parser openai --enable-auto-tool-choice``) — is rebuilt
-    here.
+    (Helm/Kubernetes merge patches do not merge lists), so the caller
+    must rebuild the full list here: model, served name, and **every**
+    flag the chart's predictor sets, passed in ``extra_args`` — currently
+    (``chart/values.yaml``, llm-service predictor args):
+
+    - ``--tool-call-parser openai --enable-auto-tool-choice``
+    - ``--max-model-len 32768`` (OGX maxTokens budget needs the 32k
+      context; vLLM's 8k default truncates inflated RAG prompts)
+    - ``--gpu-memory-utilization 0.9``
+    - ``--download-dir /model-cache`` (persistent model-cache PVC)
+
+    A patch that omits a chart flag silently drops it: the canary would
+    serve with vLLM defaults instead of the chart's serving contract.
     """
     if not new_model_source or not served_model_name:
         raise CanaryPlanError(
@@ -99,15 +108,21 @@ def canary_rollout_plan(
     percent, the rest only raise ``spec.canaryTrafficPercent`` (KServe
     applies the percent to the latest revision). The final step is 100 —
     full traffic on the new version, previous revision retired.
+
+    Steps must be strictly increasing — a ramp that cuts the canary
+    traffic back mid-roll is rejected.
     """
+    percents = [validate_canary_percent(percent) for percent in steps]
+    if any(later <= earlier for earlier, later in zip(percents, percents[1:], strict=False)):
+        raise CanaryPlanError(f"canary ramp steps must only raise the percent, got {steps}")
+    if not percents or percents[-1] != FULL_TRAFFIC_PERCENT:
+        raise CanaryPlanError(f"canary ramp must end at 100, got steps {steps}")
+
     args = predictor_model_args(new_model_source, served_model_name, extra_args)
     plan: list[CanaryStep] = []
-    for index, percent in enumerate(steps):
-        validate_canary_percent(percent)
+    for index, percent in enumerate(percents):
         spec: dict = {"canaryTrafficPercent": percent}
         if index == 0:
             spec["predictor"] = {"model": {"args": args}}
         plan.append(CanaryStep(canary_percent=percent, patch={"spec": spec}))
-    if not plan or plan[-1].canary_percent != FULL_TRAFFIC_PERCENT:
-        raise CanaryPlanError(f"canary ramp must end at 100, got steps {steps}")
     return plan

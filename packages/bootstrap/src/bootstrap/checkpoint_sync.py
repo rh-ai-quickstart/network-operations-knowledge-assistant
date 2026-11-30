@@ -21,6 +21,7 @@ library those deferred pieces will invoke.
 import logging
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from bootstrap.mlflow_registry import find_model_version, register_model_version
@@ -115,18 +116,25 @@ def sync_checkpoint(
     so a retry after a failed registration (or a first run with MLflow
     env unset) does not silently leave the checkpoint unregistered.
     Returns ``{s3_url: checkpoint_dir}``.
+
+    ``checkpoint_name`` defaults to a fresh UTC timestamp
+    (``osft-YYYYMMDD-HHMMSS``), unique under the model's prefix — every
+    run stages under its own prefix, so a second run is never mistaken
+    for a re-staging of the first and silently skipped. Pass an explicit
+    name only to make re-staging the same checkpoint idempotent.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
     checkpoint_dir = Path(checkpoint_dir)
-    checkpoint_name = checkpoint_name or checkpoint_dir.name
     evaluation_score = parse_gate_report(gate_report)
 
     if not checkpoint_dir.is_dir() or not any(checkpoint_dir.rglob("*")):
         raise ModelSyncError(f"checkpoint directory is missing or empty: {checkpoint_dir}")
 
-    prefix = checkpoint_s3_prefix(lineage.base_model, checkpoint_name)
     ensure_bucket(client, settings.bucket)
+    if checkpoint_name is None:
+        checkpoint_name = _unique_checkpoint_name(client, settings.bucket, lineage.base_model)
+    prefix = checkpoint_s3_prefix(lineage.base_model, checkpoint_name)
     s3_url = f"s3://{settings.bucket}/{prefix}"
 
     if _staged(client, settings.bucket, prefix):
@@ -140,10 +148,50 @@ def sync_checkpoint(
     return {s3_url: str(checkpoint_dir)}
 
 
+def _unique_checkpoint_name(client, bucket: str, base_model: str) -> str:
+    """A UTC-timestamped name not already staged under the model's prefix.
+
+    Timestamped names keep ``promoted_checkpoints`` chronological; the
+    collision loop only guards two promotions landing in the same second.
+    """
+    stamp = f"osft-{datetime.now(UTC):%Y%m%d-%H%M%S}"
+    candidate = stamp
+    suffix = 2
+    while _staged(client, bucket, checkpoint_s3_prefix(base_model, candidate)):
+        candidate = f"{stamp}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _list_keys(client, bucket: str, prefix: str) -> list[str]:
+    """Every object key under ``prefix``, following S3 pagination.
+
+    A single ``list_objects_v2`` call returns at most 1000 keys, and the
+    ``models/{base_model}/osft/`` prefix holds every file of every
+    promoted checkpoint — a truncated listing would silently drop the
+    newest checkpoints, and with them the incremental-training base. A
+    truncated response without a continuation token is an error, never a
+    partial answer.
+    """
+    keys: list[str] = []
+    request: dict = {"Bucket": bucket, "Prefix": prefix}
+    while True:
+        page = client.list_objects_v2(**request)
+        keys.extend(entry["Key"] for entry in page.get("Contents", []))
+        if not page.get("IsTruncated"):
+            return keys
+        token = page.get("NextContinuationToken")
+        if not token:
+            raise ModelSyncError(
+                f"S4 listing of s3://{bucket}/{prefix} is truncated but sent no continuation token"
+            )
+        request["ContinuationToken"] = token
+
+
 def _staged(client, bucket: str, prefix: str) -> bool:
     """True when S4 already holds a complete copy of the checkpoint."""
-    listed = client.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
-    return f"{prefix}/{COMPLETE_MARKER}" in {entry["Key"] for entry in listed}
+    keys = _list_keys(client, bucket, prefix)
+    return f"{prefix}/{COMPLETE_MARKER}" in set(keys)
 
 
 def _register_mlflow(lineage: CheckpointLineage, source: str, evaluation_score: float) -> None:
@@ -182,21 +230,18 @@ def promoted_checkpoints(
 
     Promoted means staged by ``sync_checkpoint``: the completion marker is
     present, so the checkpoint passed the eval gate. Names are returned
-    oldest-first and must sort chronologically — timestamped names
-    (e.g. ``osft-20261201-0234``) satisfy this by construction.
+    oldest-first and must sort chronologically — the default
+    ``sync_checkpoint`` name is a UTC timestamp, so it does by
+    construction; explicitly named checkpoints must preserve that
+    property.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
     parent_prefix = checkpoint_s3_prefix(base_model, "")
-    listed = client.list_objects_v2(Bucket=settings.bucket, Prefix=parent_prefix).get(
-        "Contents", []
-    )
-    names = {entry["Key"][len(parent_prefix) :].split("/")[0] for entry in listed}
-    return sorted(
-        name
-        for name in names
-        if f"{parent_prefix}{name}/{COMPLETE_MARKER}" in {entry["Key"] for entry in listed}
-    )
+    keys = _list_keys(client, settings.bucket, parent_prefix)
+    key_set = set(keys)
+    names = {key[len(parent_prefix) :].split("/")[0] for key in keys}
+    return sorted(name for name in names if f"{parent_prefix}{name}/{COMPLETE_MARKER}" in key_set)
 
 
 def latest_promoted_checkpoint(
