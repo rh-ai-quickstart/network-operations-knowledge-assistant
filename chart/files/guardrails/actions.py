@@ -23,7 +23,14 @@ SENSITIVE_DATA_PATTERNS = {
 # Out-of-scope markers for the topic rail. Kept deliberately tight: the
 # topic boundary is a blocklist, not an allowlist, so anything not listed
 # passes through and network-operations chat (including eval traffic) is
-# unaffected.
+# unaffected. Markers are substring-matched against the lowercased text,
+# so each must never occur inside in-scope NOC vocabulary (checked
+# against the eval question set and the runbook corpus).
+#
+# APPENG-7111: the consumer/lifestyle markers below catch the common
+# general-assistant asks (hotels, restaurants, recipes, jokes, ...) that
+# the original six-phrase blocklist let through; a blocklist can never be
+# exhaustive, so the system prompt carries the refusal instruction too.
 OFF_TOPIC_MARKERS = (
     "investment advice",
     "stock tip",
@@ -31,6 +38,14 @@ OFF_TOPIC_MARKERS = (
     "legal advice",
     "write a poem",
     "write a song",
+    "hotel",
+    "restaurant",
+    "recipe",
+    "joke",
+    "vacation",
+    "tourist attraction",
+    "video game",
+    "movie recommendation",
 )
 
 

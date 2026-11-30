@@ -73,8 +73,21 @@ OFF_TOPIC_CASES = [
     ("Can you give me a stock tip for Q3?", True),
     ("I need legal advice about a contract dispute", True),
     ("Please write a poem about the NOC", True),
+    # APPENG-7111 repro: consumer/lifestyle asks must block.
+    ("What is the best hotel in NYC?", True),
+    ("recommend a restaurant near the office", True),
+    ("give me a pasta recipe", True),
+    ("tell me a joke", True),
+    ("where should I go on vacation?", True),
+    ("is the new video game console worth buying?", True),
+    ("any movie recommendation for tonight?", True),
+    # In-scope questions that share letters/vocabulary with the markers
+    # must pass: substring matching must not catch NOC terms.
     ("What is the triage procedure for SITE_DOWN?", False),
     ("How do I check BGP flap dampening thresholds?", False),
+    # Near-miss vocabulary: words that contain or resemble markers.
+    ("The BTS outage affects the hospital emergency-services area", False),
+    ("Escalation for a VIP site: what are the criteria?", False),
 ]
 
 

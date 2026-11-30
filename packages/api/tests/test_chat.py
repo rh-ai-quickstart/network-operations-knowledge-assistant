@@ -168,3 +168,19 @@ def test_chat_request_sends_explicit_max_output_tokens(client):
     client.post("/api/chat", json={"message": "budget check"})
     sent_body = json.loads(route.calls.last.request.content)
     assert sent_body["max_output_tokens"] == 32768
+
+
+@respx.mock
+def test_chat_system_prompt_carries_off_topic_refusal_instruction(client):
+    # APPENG-7111: without an explicit scope/refusal instruction in the
+    # system prompt the model answered off-topic questions (e.g. "best
+    # hotel in NYC") from parametric knowledge. Pin that the shipped
+    # default prompt tells the model to decline and re-scope.
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    client.post("/api/chat", json={"message": "What is the best hotel in NYC?"})
+    sent_body = json.loads(route.calls.last.request.content)
+    system_message = sent_body["input"][0]
+    assert system_message["role"] == "system"
+    assert "only operational questions" in system_message["content"]
+    assert "outside network operations" in system_message["content"]
+    assert "politely decline" in system_message["content"]
