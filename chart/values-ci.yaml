@@ -39,6 +39,9 @@ serving:
     cpuRequest: 500m
     cpuLimit: "2"
     modelsVolumeSize: 2Gi
+    # Kind has no RHOAI platform MLflow — plain modelUrl download path.
+    modelRegistry:
+      enabled: false
 
 ogx-ai:
   route:

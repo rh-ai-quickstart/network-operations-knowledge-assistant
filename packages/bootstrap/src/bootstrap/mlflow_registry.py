@@ -17,6 +17,18 @@ protocol (all verified against the live service):
   registeredmodels but no read verbs, so repeats are detected by
   tolerating ``RESOURCE_ALREADY_EXISTS`` from registered-models/create
   (the RHOAI server does not expose the delete endpoint).
+
+Reads (``resolve_model_version``), verified against the live service:
+
+- the only exposed read surface is ``GET model-versions/search`` —
+  ``POST`` search and most other read endpoints return 404
+  ENDPOINT_NOT_FOUND
+- the ``name`` query parameter is ignored: every version in the
+  workspace comes back and must be filtered client-side
+- results are permission-filtered, not 403-guarded: without a Role
+  granting ``get``/``list`` on ``registeredmodels.mlflow.kubeflow.org``
+  in the workspace namespace (see chart mlflow-rbac.yaml) the endpoint
+  silently returns an empty list
 """
 
 import json
@@ -33,6 +45,7 @@ SA_TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 MLFLOW_STATIC_PREFIX = "/mlflow"
 REGISTERED_MODELS_CREATE = "/api/2.0/mlflow/registered-models/create"
 MODEL_VERSIONS_CREATE = "/api/2.0/mlflow/model-versions/create"
+MODEL_VERSIONS_SEARCH = "/api/2.0/mlflow/model-versions/search"
 REQUEST_TIMEOUT_SECONDS = 30.0
 MLFLOW_CA_FILE_ENV = "MLFLOW_CA_FILE"
 
@@ -84,6 +97,36 @@ def register_model_version(
     return version
 
 
+def resolve_model_version(
+    name: str,
+    tracking_uri: str | None = None,
+    token: str | None = None,
+    workspace: str | None = None,
+) -> dict | None:
+    """Return the highest-numbered version of registered model ``name``.
+
+    The returned dict is the MLflow model-version body (``source`` holds
+    the artifact URI, e.g. ``s3://bucket/models/x.gguf``), or None when
+    the model is not registered in this workspace. See the module
+    docstring for the platform read-path quirks (GET-only search,
+    client-side name filter, permission-filtered results).
+    """
+    tracking_uri = (tracking_uri or os.environ.get("MLFLOW_TRACKING_URI", "")).rstrip("/")
+    workspace = workspace or os.environ.get("MLFLOW_WORKSPACE", "")
+    token = token or _load_token()
+    if not (tracking_uri and workspace and token):
+        raise MlflowRegistryError(
+            "MLFLOW_TRACKING_URI, MLFLOW_WORKSPACE and a token (SA file or "
+            "MLFLOW_TRACKING_TOKEN) are all required"
+        )
+
+    response = _request("GET", tracking_uri, token, workspace, MODEL_VERSIONS_SEARCH)
+    versions = [v for v in response.get("model_versions", []) if v.get("name") == name]
+    if not versions:
+        return None
+    return max(versions, key=lambda version: int(version["version"]))
+
+
 def _load_token() -> str:
     token = os.environ.get("MLFLOW_TRACKING_TOKEN", "")
     if token:
@@ -101,12 +144,26 @@ def _post(
     body: dict,
     tolerated_codes: tuple[str, ...] = (),
 ) -> dict:
+    return _request("POST", base_url, token, workspace, path, body, tolerated_codes)
+
+
+def _request(
+    method: str,
+    base_url: str,
+    token: str,
+    workspace: str,
+    path: str,
+    body: dict | None = None,
+    tolerated_codes: tuple[str, ...] = (),
+) -> dict:
     if not base_url.endswith(MLFLOW_STATIC_PREFIX):
         base_url += MLFLOW_STATIC_PREFIX
-    request = urllib.request.Request(base_url + path, data=json.dumps(body).encode(), method="POST")
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(base_url + path, data=data, method=method)
     request.add_header("Authorization", f"Bearer {token}")
     request.add_header("X-MLFLOW-WORKSPACE", workspace)
-    request.add_header("Content-Type", "application/json")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(
             request, timeout=REQUEST_TIMEOUT_SECONDS, context=_ssl_context()

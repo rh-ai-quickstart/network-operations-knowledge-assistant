@@ -280,6 +280,8 @@ To remove the deployment:
 
 GPT-OSS 20B (MXFP4, ~13 GB weights, 8192-token context). On the GPU path it is served by vLLM 0.11.x behind a KServe `InferenceService` (rawDeployment mode) and downloaded once to a persistent 30 Gi `model-cache` PVC. On the CPU path, a pre-converted GGUF checkpoint is served by llama.cpp's `llama-server` in a 16 Gi pod. The model id is registered in the OGX orchestrator as `noka-llm/openai/gpt-oss-20b` and in the platform MLflow registry with its S3 artifact source.
 
+**CPU-path model source.** The GGUF is resolved through the platform MLflow model registry (registered model `gpt-oss-20b-gguf`, `serving.cpu.modelRegistry.modelName`): the bootstrap job looks up the highest registered version, takes its `s3://` source, and fetches the object onto the shared models volume — skipping the download entirely when the local file already matches (ETag check). On a fresh cluster with an empty registry, the first deploy self-stages once: the job downloads the GGUF from `serving.cpu.modelUrl`, uploads it to S4, and registers the version, so every later deploy resolves it from the registry. Set `serving.cpu.modelRegistry.enabled=false` for the plain S4/`modelUrl` path (the Kind CI overlay does — it has no platform MLflow).
+
 ### Components
 
 | Component | Image | Role |
@@ -318,6 +320,7 @@ User-facing configuration lives in `.env` (see `.env.example`) and is picked up 
 | `S4_BUCKET` | bootstrap/seed | Bucket for corpus and artifacts (default `noka-artifacts`) |
 | `OGX_WAIT_SECONDS` | seed | Seconds to wait for OGX health before seeding (default 900) |
 | `MLFLOW_TRACKING_URI` | jobs | Platform MLflow tracking URL (in-cluster, set by Helm) |
+| `HELM_SET` | Makefile | Extra `helm` flags for the deploy (e.g. `--set serving.cpu.modelUrl=...` to seed the registry on a fresh cluster) |
 | `MODEL_PATH` / `MODEL_URL` | llama-server | GGUF location on the shared volume, or download URL when absent |
 | `CTX_SIZE` / `PORT` | llama-server | Context window (default 8192) and listen port |
 | `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` | evals | OpenAI-compatible endpoint of the model under evaluation |

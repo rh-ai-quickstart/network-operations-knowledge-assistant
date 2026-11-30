@@ -50,6 +50,16 @@ serving:
     cpuLimit: "8"
     # -- Shared volume for the bootstrap fetch-artifacts job -> llama-server.
     modelsVolumeSize: 25Gi
+    # -- Resolve the served GGUF through the platform MLflow model
+    # registry (requires mlflow.enabled). The registered version's
+    # s3:// source replaces the hardcoded S4 key, so deploys reuse the
+    # staged model with no re-download. A fresh cluster with an empty
+    # registry self-stages once from modelUrl (download, S4 upload,
+    # register). Set false for the plain S4/modelUrl path (CI does).
+    modelRegistry:
+      enabled: true
+      # -- Registered-model name for the CPU-path GGUF.
+      modelName: gpt-oss-20b-gguf
 
 # ─── Application components ─────────────────────────────────────
 

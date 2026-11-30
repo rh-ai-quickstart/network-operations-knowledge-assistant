@@ -26,4 +26,40 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Values.mlflow.serviceAccount }}
     namespace: {{ .Release.Namespace }}
+---
+# Registry READS: the platform MLflow permission-filters its (GET-only)
+# search endpoints per identity, and mlflow-operator-mlflow-edit grants
+# no read verbs on registeredmodels — without this Role those endpoints
+# silently return empty lists, which looks like "model not registered"
+# (verified against the live service). Needed by the bootstrap
+# fetch-artifacts registry resolution on the CPU serving path.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.mlflow.serviceAccount }}-registry-read
+  labels:
+    app: {{ .Values.mlflow.serviceAccount }}
+rules:
+  - apiGroups:
+      - mlflow.kubeflow.org
+    resources:
+      - registeredmodels
+    verbs:
+      - get
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Values.mlflow.serviceAccount }}-registry-read
+  labels:
+    app: {{ .Values.mlflow.serviceAccount }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Values.mlflow.serviceAccount }}-registry-read
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.mlflow.serviceAccount }}
+    namespace: {{ .Release.Namespace }}
 {{- end }}

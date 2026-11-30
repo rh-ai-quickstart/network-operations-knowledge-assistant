@@ -17,6 +17,11 @@ spec:
         app: bootstrap
     spec:
       restartPolicy: Never
+      {{- if include "noka.cpuModelRegistry" . }}
+      # Authenticates to the platform MLflow for registry resolution (see
+      # mlflow-rbac.yaml: edit ClusterRole + registry-read Role).
+      serviceAccountName: {{ .Values.mlflow.serviceAccount }}
+      {{- end }}
       containers:
         - name: bootstrap
           image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
@@ -37,6 +42,26 @@ spec:
             - name: ARTIFACTS_DIR
               value: /artifacts
             {{- end }}
+            {{- if include "noka.cpuModelRegistry" . }}
+            # Registry resolution for the served GGUF (artifacts.py):
+            # MLFLOW_MODEL_NAME switches fetch-artifacts to the registry
+            # path — resolve the version's s3:// source, or self-stage
+            # from MODEL_URL once on a fresh cluster.
+            - name: MLFLOW_TRACKING_URI
+              value: {{ .Values.mlflow.trackingUrl | quote }}
+            - name: MLFLOW_WORKSPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: MLFLOW_MODEL_NAME
+              value: {{ .Values.serving.cpu.modelRegistry.modelName | quote }}
+            # Per-connection CA (NOT SSL_CERT_FILE — see mlflow_registry.py).
+            - name: MLFLOW_CA_FILE
+              value: /etc/mlflow-ca/service-ca.crt
+            {{- end }}
+            {{- with .Values.serving.cpu.modelUrl }}
+            # One-time staging source when the registry has no version yet.
+            - name: MODEL_URL
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.serving.hfToken }}
             - name: HF_TOKEN
               valueFrom:
@@ -48,6 +73,11 @@ spec:
           volumeMounts:
             - name: models
               mountPath: /artifacts
+            {{- if include "noka.cpuModelRegistry" . }}
+            - name: mlflow-ca
+              mountPath: /etc/mlflow-ca
+              readOnly: true
+            {{- end }}
           {{- end }}
           resources:
             requests:
@@ -61,4 +91,10 @@ spec:
         - name: models
           persistentVolumeClaim:
             claimName: llama-models
+        {{- if include "noka.cpuModelRegistry" . }}
+        # Service-serving CA for the platform MLflow's TLS cert.
+        - name: mlflow-ca
+          configMap:
+            name: openshift-service-ca.crt
+        {{- end }}
       {{- end }}

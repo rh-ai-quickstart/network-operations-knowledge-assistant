@@ -2,7 +2,10 @@
 
 from pathlib import Path
 
-from bootstrap.artifacts import fetch_artifacts
+import bootstrap.mlflow_registry as mlflow_registry
+import pytest
+from bootstrap.artifacts import SERVED_MODEL_KEY, ArtifactError, fetch_artifacts
+from bootstrap.mlflow_registry import resolve_model_version
 from bootstrap.s4 import S4Settings
 from bootstrap.upload_corpus import corpus_files, upload_corpus
 
@@ -70,6 +73,111 @@ def test_fetch_artifacts_redownloads_changed_files(tmp_path):
     )
 
     assert destination.read_bytes() == b"new-content"
+
+
+# ─── MLflow registry resolution ────────────────────────────────────
+
+
+def set_mlflow_env(monkeypatch):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow-test")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "test-workspace")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "test-token")
+
+
+def test_resolve_model_version_picks_highest(monkeypatch):
+    set_mlflow_env(monkeypatch)
+
+    def fake_request(method, base_url, token, workspace, path, body=None, tolerated_codes=()):
+        assert (method, path) == ("GET", "/api/2.0/mlflow/model-versions/search")
+        # Platform quirk: every version in the workspace comes back —
+        # the name filter is the client's job.
+        return {
+            "model_versions": [
+                {"name": "other-model", "version": "9", "source": "s3://b/other"},
+                {"name": "gguf-model", "version": "1", "source": "s3://b/v1"},
+                {"name": "gguf-model", "version": "3", "source": "s3://b/v3"},
+                {"name": "gguf-model", "version": "2", "source": "s3://b/v2"},
+            ]
+        }
+
+    monkeypatch.setattr(mlflow_registry, "_request", fake_request)
+    version = resolve_model_version("gguf-model")
+    assert version == {"name": "gguf-model", "version": "3", "source": "s3://b/v3"}
+
+
+def test_resolve_model_version_returns_none_when_unregistered(monkeypatch):
+    set_mlflow_env(monkeypatch)
+    monkeypatch.setattr(mlflow_registry, "_request", lambda *args, **kwargs: {"model_versions": []})
+    assert resolve_model_version("gguf-model") is None
+
+
+def test_fetch_artifacts_resolves_model_from_registry(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "gguf-model")
+    client = FakeS3Client()
+    client._put(BUCKET, "models/gpt-oss-20b.gguf", b"gguf-bytes")
+    client._put(BUCKET, "sdg/sdg_output.jsonl", b"{}")
+
+    resolved = [
+        {"name": "gguf-model", "version": "2", "source": f"s3://{BUCKET}/{SERVED_MODEL_KEY}"}
+    ]
+
+    results = fetch_artifacts(
+        settings=make_settings(tmp_path),
+        artifacts={"sdg/sdg_output.jsonl": "data/sdg_output.jsonl"},
+        artifacts_dir=tmp_path,
+        client=client,
+        version_resolver=lambda name: resolved[0],
+    )
+
+    downloaded = tmp_path / "models" / "gpt-oss-20b.gguf"
+    assert downloaded.read_bytes() == b"gguf-bytes"
+    assert (tmp_path / "data" / "sdg_output.jsonl").read_bytes() == b"{}"
+    # The model entry is keyed by its registry source, not the S3 key,
+    # and is fetched exactly once (no second hardcoded-key download).
+    assert results[f"s3://{BUCKET}/{SERVED_MODEL_KEY}"] == str(downloaded)
+    assert client.download_calls == [
+        (BUCKET, "models/gpt-oss-20b.gguf"),
+        (BUCKET, "sdg/sdg_output.jsonl"),
+    ]
+
+
+def test_fetch_artifacts_self_stages_unregistered_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "gguf-model")
+    monkeypatch.setenv("MODEL_URL", "https://example/gguf")
+    client = FakeS3Client()  # empty S4: fresh cluster
+    registrations = []
+
+    def fake_downloader(url, destination, token=""):
+        Path(destination).write_bytes(b"staged-gguf")
+
+    results = fetch_artifacts(
+        settings=make_settings(tmp_path),
+        artifacts={},
+        artifacts_dir=tmp_path,
+        client=client,
+        version_resolver=lambda name: None,
+        url_downloader=fake_downloader,
+        version_registerer=lambda name, source: registrations.append((name, source)),
+    )
+
+    assert client.upload_calls == [(BUCKET, SERVED_MODEL_KEY)]
+    assert registrations == [("gguf-model", f"s3://{BUCKET}/{SERVED_MODEL_KEY}")]
+    downloaded = tmp_path / "models" / "gpt-oss-20b.gguf"
+    assert downloaded.read_bytes() == b"staged-gguf"
+    assert results[f"s3://{BUCKET}/{SERVED_MODEL_KEY}"] == str(downloaded)
+
+
+def test_fetch_artifacts_staging_requires_model_url(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", "gguf-model")
+    monkeypatch.delenv("MODEL_URL", raising=False)
+
+    with pytest.raises(ArtifactError, match="MODEL_URL is not set"):
+        fetch_artifacts(
+            settings=make_settings(tmp_path),
+            artifacts_dir=tmp_path,
+            client=FakeS3Client(),
+            version_resolver=lambda name: None,
+        )
 
 
 def write_runbooks(tmp_path: Path) -> Path:

@@ -7,6 +7,17 @@
 {{- printf "%s/%s:%s" .root.Values.global.imageRegistry $component.image ($component.imageTag | default .root.Values.global.imageTag) -}}
 {{- end -}}
 
+{{/* True when the CPU serving path resolves its GGUF through the
+      platform MLflow model registry (serving.cpu.modelRegistry; needs
+      mlflow.enabled — the registry is the platform MLflow service).
+      Emits "true" or empty (never the string "false", which if would
+      treat as truthy). */}}
+{{- define "noka.cpuModelRegistry" -}}
+{{- if and (eq .Values.serving.device "cpu") .Values.mlflow.enabled .Values.serving.cpu.modelRegistry.enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{/* S4 (S3-compatible) client env shared by the bootstrap, seed, and
       model-sync jobs: endpoint, transport, bucket, and credentials. */}}
 {{- define "noka.s4Env" -}}
