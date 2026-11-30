@@ -130,3 +130,41 @@ def test_chat_degrades_when_ogx_streams_error_event(client):
     assert done["deps"]["status"] == "degraded"
     assert "ogx" in done["deps"]["unavailable"]
     assert "unavailable" in events[1]["text"]
+
+
+@respx.mock
+def test_chat_degrades_when_ogx_streams_response_failed(client):
+    # OGX ends the stream with response.failed when generation fails
+    # server-side (e.g. vLLM rejecting a negative token budget after
+    # file-search result injection) — the fallback reply must engage
+    # instead of an empty answer.
+    body = "\n".join(
+        [
+            'data: {"type": "response.created"}',
+            'data: {"type": "response.failed", "response": {"status": "failed", '
+            '"error": {"code": "invalid_request_error", '
+            '"message": "max_tokens must be at least 1, got -3608"}}}',
+            "",
+        ]
+    )
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+    response = client.post("/api/chat", json={"message": "anything"})
+
+    events = parse_sse(response.text)
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["model"] is None
+    assert done["deps"]["status"] == "degraded"
+    assert "ogx" in done["deps"]["unavailable"]
+    assert "unavailable" in events[1]["text"]
+
+
+@respx.mock
+def test_chat_request_sends_explicit_max_output_tokens(client):
+    # The BFF must send its own token budget: OGX derives the completion
+    # cap as budget minus prompt tokens, so the server-side default goes
+    # negative once file-search results inflate the prompt.
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    client.post("/api/chat", json={"message": "budget check"})
+    sent_body = json.loads(route.calls.last.request.content)
+    assert sent_body["max_output_tokens"] == 32768

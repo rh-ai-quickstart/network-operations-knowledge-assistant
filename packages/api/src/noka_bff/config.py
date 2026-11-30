@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     ogx_vector_store_name: str = DEFAULT_VECTOR_STORE_NAME
     ogx_vector_store_id: str = ""
     ogx_api_key: str = ""
+    # Per-request token budget (see ogx_client._request_body). OGX derives
+    # the completion cap as budget minus prompt tokens, and file-search
+    # results inflate RAG prompts past 11k tokens — so this must exceed the
+    # largest expected prompt with margin (gpt-oss-20b context: 131072).
+    # The CPU demo path (llama-server, 8k ctx) should override this lower
+    # via OGX_MAX_OUTPUT_TOKENS.
+    ogx_max_output_tokens: int = 32768
     model_timeout_seconds: float = 60.0
     chat_system_prompt: str = DEFAULT_SYSTEM_PROMPT
     # Services-status probes (GET /api/status). Empty mlflow_base_url skips

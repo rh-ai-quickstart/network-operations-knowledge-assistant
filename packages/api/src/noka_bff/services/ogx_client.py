@@ -11,6 +11,7 @@ import httpx
 
 EVENT_OUTPUT_TEXT_DELTA = "response.output_text.delta"
 EVENT_COMPLETED = "response.completed"
+EVENT_RESPONSE_FAILED = "response.failed"
 EVENT_ERROR = "error"
 SSE_DATA_PREFIX = "data: "
 SSE_DONE_SENTINEL = "data: [DONE]"
@@ -85,6 +86,12 @@ class OgxClient:
             "model": self._settings.ogx_model,
             "input": messages,
             "stream": True,
+            # Explicit token budget: OGX derives the completion cap it sends
+            # to the model provider as budget minus prompt tokens, so without
+            # this the server-side default (4096) goes negative once
+            # file-search results inflate the prompt. Must stay well above
+            # the largest expected RAG prompt (observed ~11k tokens).
+            "max_output_tokens": self._settings.ogx_max_output_tokens,
         }
         if vector_store_id:
             body["tools"] = [
@@ -132,6 +139,15 @@ class OgxClient:
                 citations = extract_citations(payload.get("response", {}))
                 if citations:
                     yield {"type": "citations", "citations": citations}
+            elif event_type == EVENT_RESPONSE_FAILED:
+                # OGX ends the stream with response.failed when generation
+                # fails server-side after the stream opened (e.g. vLLM
+                # rejecting the token budget); surface it so the chat flow
+                # degrades instead of silently returning an empty answer.
+                error = payload.get("response", {}).get("error") or {}
+                raise OgxUnavailableError(
+                    f"OGX response failed: {error.get('message') or 'unknown error'}"
+                )
             elif event_type == EVENT_ERROR:
                 # OGX reports request-level failures (e.g. unknown model) as
                 # error events inside an HTTP-200 stream; surface them so the
