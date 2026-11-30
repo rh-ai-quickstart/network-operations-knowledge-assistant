@@ -197,9 +197,14 @@ def _delete_superseded(
         if not from_this_source or name in current_names:
             continue
         try:
-            ogx.delete_store_file(store_id, file_object["file_id"])
+            # Listed file objects carry the id as "id" (OpenAI vector-store
+            # file schema), not "file_id" (that key only exists in attach
+            # request bodies).
+            ogx.delete_store_file(store_id, file_object["id"])
             logger.info("deleted superseded attachment %s", name)
-        except OgxError as error:
+        except (KeyError, OgxError) as error:
+            # Best effort by contract: one stale embedding degrades recall,
+            # it must not fail the whole seed run.
             logger.warning("could not delete superseded attachment %s: %s", name, error)
 
 

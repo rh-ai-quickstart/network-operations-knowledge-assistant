@@ -9,8 +9,8 @@ class FakeOgxClient:
     def __init__(self, stores: list[dict] | None = None) -> None:
         self._next_id = itertools.count(1)
         self.stores: dict[str, dict] = {s["id"]: dict(s) for s in (stores or [])}
-        # store_id -> list of {file_id, status, attributes} — mirrors the
-        # real API's vector_store.file objects (no filename field).
+        # store_id -> list of {id, status, attributes} — mirrors the real
+        # API's vector_store.file objects (id under "id", like OpenAI).
         self.store_files: dict[str, list[dict]] = {}
         self.uploads: list[tuple[str, bytes]] = []
         self.deletes: list[tuple[str, str]] = []  # (store_id, file_id)
@@ -48,7 +48,7 @@ class FakeOgxClient:
         self, vector_store_id: str, file_id: str, attributes: dict | None = None
     ) -> dict:
         attached = {
-            "file_id": file_id,
+            "id": file_id,
             "status": self.attach_status,
             "attributes": dict(attributes or {}),
         }
@@ -60,13 +60,13 @@ class FakeOgxClient:
         remaining = [
             file_object
             for file_object in self.store_files.get(vector_store_id, [])
-            if file_object["file_id"] != file_id
+            if file_object["id"] != file_id
         ]
         self.store_files[vector_store_id] = remaining
         return {}
 
     def store_file_status(self, vector_store_id: str, file_id: str) -> str:
         for file_object in self.store_files.get(vector_store_id, []):
-            if file_object["file_id"] == file_id:
+            if file_object["id"] == file_id:
                 return file_object["status"]
         return "failed"
