@@ -151,6 +151,19 @@ def test_moderations_fails_closed_on_non_object_payload():
 
 
 @respx.mock
+def test_moderations_fails_closed_on_non_json_200_body():
+    # HTTP 200 with a non-JSON body must surface as the designed 502
+    # (GuardrailsUnavailableError), not an unhandled JSONDecodeError —
+    # a misbehaving proxy or error page answering 200 would otherwise
+    # crash the adapter instead of failing closed.
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, text="<html>OK</html>"))
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "anything"})
+
+    assert response.status_code == 502
+
+
+@respx.mock
 def test_moderations_blocked_without_rail_falls_back_to_status():
     respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "blocked"}))
     with _client_with_guardrails() as client:

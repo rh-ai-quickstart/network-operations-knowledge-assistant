@@ -112,3 +112,16 @@ def test_check_network_operations_topic_match_table():
 def test_topic_blocked_reports_matched_markers():
     verdict = _topic("give me investment advice and a stock tip")
     assert verdict["categories"] == ["investment advice", "stock tip"]
+
+
+def test_health_canary_text_matches_no_shipped_rail():
+    # The chat health gate sends HEALTH_CANARY_TEXT through the real
+    # moderation path and treats "blocked" as unhealthy. If any shipped
+    # rail ever matched the canary, healthy() would permanently return
+    # False and ChatService would refuse ALL chat — so the canary must
+    # stay clean against the exact actions deployed via the ConfigMap.
+    from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
+
+    assert HEALTH_CANARY_TEXT, "canary text must not be empty"
+    assert _detect(HEALTH_CANARY_TEXT) == {"blocked": False, "categories": []}
+    assert _topic(HEALTH_CANARY_TEXT) == {"blocked": False, "categories": []}
