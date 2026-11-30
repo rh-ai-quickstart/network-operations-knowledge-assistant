@@ -5,6 +5,7 @@ pgvector or the embedding model directly.
 """
 
 import json
+import re
 from collections.abc import AsyncIterator
 
 import httpx
@@ -18,6 +19,11 @@ SSE_DONE_SENTINEL = "data: [DONE]"
 FILE_SEARCH_TOOL_TYPE = "file_search"
 VECTOR_STORES_PATH = "/v1/vector_stores"
 VECTOR_STORE_LIST_PAGE_SIZE = 100
+# Store filenames stamped by the bootstrap seeder carry a chunk suffix
+# ("ran/gnb#chunk-0003-1a2b3c4d.md") — display noise for users, who
+# should see the source runbook name. Mirrors
+# bootstrap.docling_parse.chunk_filename.
+CHUNK_FILENAME_PATTERN = re.compile(r"^(?P<source>.+)#chunk-\d{4}-[0-9a-f]{8}(?P<extension>\.\w+)$")
 
 
 class OgxUnavailableError(Exception):
@@ -200,9 +206,19 @@ def _citation_from_annotation(annotation: dict) -> dict:
     file_citation = annotation.get("file_citation", {})
     return {
         "file_id": file_citation.get("file_id", ""),
-        "filename": file_citation.get("filename") or annotation.get("filename"),
+        "filename": _display_filename(file_citation.get("filename") or annotation.get("filename")),
         "quote": file_citation.get("quote") or annotation.get("text"),
     }
+
+
+def _display_filename(filename: str | None) -> str | None:
+    """Strip the seeder's chunk suffix; plain filenames pass through."""
+    if not filename:
+        return filename
+    match = CHUNK_FILENAME_PATTERN.match(filename)
+    if not match:
+        return filename
+    return f"{match['source']}{match['extension']}"
 
 
 def normalize_chunks(results: list[dict]) -> list[dict]:
@@ -219,7 +235,7 @@ def normalize_chunks(results: list[dict]) -> list[dict]:
         normalized.append(
             {
                 "content": text,
-                "document_name": result.get("filename") or result.get("file_id"),
+                "document_name": _display_filename(result.get("filename")) or result.get("file_id"),
                 "score": result.get("score"),
             }
         )

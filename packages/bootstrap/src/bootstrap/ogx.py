@@ -131,6 +131,10 @@ class OgxClient:
             json_body=json_body,
         )
 
+    def delete_store_file(self, vector_store_id: str, file_id: str) -> dict:
+        """Delete a file (and its embeddings) from a store."""
+        return self._request("DELETE", f"{VECTOR_STORES_PATH}/{vector_store_id}/files/{file_id}")
+
     def store_file_status(self, vector_store_id: str, file_id: str) -> str:
         """Attachment status: completed, in_progress, or failed."""
         file_object = self._request(

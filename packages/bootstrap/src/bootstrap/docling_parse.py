@@ -15,10 +15,19 @@ The chunker/document model comes from ``docling-core``. The full
 into the bootstrap image; ``parse_markdown`` is the only format adapter
 and can be swapped for a ``DocumentConverter`` call when non-markdown
 sources are added.
+
+Parse-to-text decisions (deliberate, pinned by tests against a real
+runbook): markdown tables and inline markers (``**bold**``, `` `code` ``)
+flow through as plain text — chunkers and embeddings tolerate them, and
+striping them would drop meaning from the runbooks. Raw HTML blocks are
+dropped (the corpus is markdown); fenced and indented code blocks are
+kept as code items.
 """
 
+import hashlib
 import json
 import logging
+import os
 
 from docling_core.transforms.chunker import HierarchicalChunker, HybridChunker
 from docling_core.transforms.chunker.tokenizer.base import BaseTokenizer
@@ -32,9 +41,16 @@ logger = logging.getLogger(__name__)
 FT_DATASET_S3_KEY = "sdg/ft_dataset.jsonl"
 DEFAULT_CHUNK_MAX_TOKENS = 512
 DEFAULT_DOMAIN = "general"
-# Chunk-qualified filename ("ran/gnb.md#chunk-0001"): one OGX file per
-# HybridChunker chunk, so embedding units align with the single parse.
+# Chunk-qualified filename ("ran/gnb#chunk-0000-1a2b3c4d.md", 0-based
+# index): one OGX file per HybridChunker chunk, so embedding units align
+# with the single parse. The suffix lives in the stem so the name keeps
+# its ``.md`` extension — OGX routes file processing by type and its
+# docling processor derives the format from the filename extension, so a
+# suffix appended after ``.md`` breaks ingestion. The content digest
+# makes the identity content-aware: an edited chunk gets a new name and
+# is re-ingested instead of being skipped as "already attached".
 CHUNK_FILENAME_INFIX = "#chunk-"
+CHUNK_DIGEST_LENGTH = 8
 
 _md_parser = MarkdownIt("commonmark")
 
@@ -66,33 +82,43 @@ def parse_markdown(filename: str, content: bytes) -> DoclingDocument:
     """Parse a markdown source once into a DoclingDocument.
 
     Maps the commonmark token stream onto the DoclingDocument DSL:
-    headings, paragraphs, list items, and fenced code blocks. This is the
-    single parse every downstream consumer (FT dataset, RAG chunks)
-    derives from.
+    headings, paragraphs, (nested) list items, and fenced or indented
+    code blocks. This is the single parse every downstream consumer (FT
+    dataset, RAG chunks) derives from.
     """
     document = DoclingDocument(name=filename)
+    try:
+        markdown_text = content.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"corpus object {filename} is not valid UTF-8") from error
     heading_level: int | None = None
-    in_list_item = False
-    for token in _md_parser.parse(content.decode("utf-8")):
+    # Stack of open list groups (innermost last); inline content inside
+    # any nesting depth becomes a list item of the innermost group.
+    list_groups: list = []
+    for token in _md_parser.parse(markdown_text):
         token_type = token.type
         if token_type == "heading_open":
             heading_level = int(token.tag[1])
         elif token_type == "heading_close":
             heading_level = None
-        elif token_type == "list_item_open":
-            in_list_item = True
-        elif token_type == "list_item_close":
-            in_list_item = False
-        elif token_type == "fence":
+        elif token_type in ("bullet_list_open", "ordered_list_open"):
+            parent = list_groups[-1] if list_groups else None
+            list_groups.append(document.add_list_group(parent=parent))
+        elif token_type in ("bullet_list_close", "ordered_list_close"):
+            list_groups.pop()
+        elif token_type in ("fence", "code_block"):
             document.add_code(token.content)
+        elif token_type == "html_block":
+            # Deliberate drop, see module docstring.
+            logger.debug("dropping html_block in %s", filename)
         elif token_type == "inline":
             text = token.content.strip()
             if not text:
                 continue
             if heading_level is not None:
                 document.add_heading(text, level=heading_level)
-            elif in_list_item:
-                document.add_text(label=DocItemLabel.LIST_ITEM, text=text)
+            elif list_groups:
+                document.add_list_item(text, parent=list_groups[-1])
             else:
                 document.add_text(label=DocItemLabel.PARAGRAPH, text=text)
     return document
@@ -125,9 +151,16 @@ def rag_chunks(document: DoclingDocument, max_tokens: int = DEFAULT_CHUNK_MAX_TO
     return [chunk.text for chunk in chunker.chunk(document)]
 
 
-def chunk_filename(filename: str, index: int) -> str:
-    """OGX filename for chunk ``index`` of source ``filename``."""
-    return f"{filename}{CHUNK_FILENAME_INFIX}{index:04d}"
+def chunk_digest(chunk_text: str) -> str:
+    """Short content digest for chunk identity (not a security hash)."""
+    digest = hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()
+    return digest[:CHUNK_DIGEST_LENGTH]
+
+
+def chunk_filename(filename: str, index: int, digest: str) -> str:
+    """OGX filename for chunk ``index`` (0-based) of source ``filename``."""
+    base, extension = os.path.splitext(filename)
+    return f"{base}{CHUNK_FILENAME_INFIX}{index:04d}-{digest}{extension}"
 
 
 def domain_for(filename: str) -> str:

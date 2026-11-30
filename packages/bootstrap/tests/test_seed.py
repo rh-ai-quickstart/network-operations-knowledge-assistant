@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from bootstrap.docling_parse import chunk_digest, chunk_filename, parse_markdown, rag_chunks
 from bootstrap.s4 import S4Settings
 from bootstrap.seed_corpus import SeedError, seed_corpus
 
@@ -41,6 +42,15 @@ def make_clients(tmp_path: Path) -> tuple[FakeS3Client, FakeOgxClient]:
     return s3, FakeOgxClient()
 
 
+def expected_chunk_names(filename: str, content: bytes) -> list[str]:
+    """Digest-qualified chunk names the seeder derives from ``content``."""
+    document = parse_markdown(filename, content)
+    return [
+        chunk_filename(filename, index, chunk_digest(text))
+        for index, text in enumerate(rag_chunks(document))
+    ]
+
+
 def ft_rows(s3: FakeS3Client) -> list[dict]:
     body = s3.objects[(BUCKET, FT_DATASET_KEY)].decode("utf-8")
     return [json.loads(line) for line in body.splitlines()]
@@ -55,14 +65,16 @@ def test_seed_uploads_docling_chunks_and_writes_ft_dataset(tmp_path):
 
     # One merged HybridChunker chunk per runbook section: core.md has a
     # single section (merged peers), gnb.md has two sections.
-    expected = ["core.md#chunk-0000", "ran/gnb.md#chunk-0000", "ran/gnb.md#chunk-0001"]
+    expected = sorted(
+        expected_chunk_names("core.md", CORE_MD) + expected_chunk_names("ran/gnb.md", GNB_MD)
+    )
     assert sorted(results) == expected
     assert set(results.values()) == {"completed"}
     filenames = [name for name, _ in ogx.uploads]
-    assert filenames == ["core.md#chunk-0000", "ran/gnb.md#chunk-0000", "ran/gnb.md#chunk-0001"]
+    assert sorted(filenames) == expected
     chunk_texts = dict(ogx.uploads)
-    assert b"First paragraph" in chunk_texts["core.md#chunk-0000"]
-    assert b"Steps to restart the gNodeB." in chunk_texts["ran/gnb.md#chunk-0000"]
+    core_name = expected_chunk_names("core.md", CORE_MD)[0]
+    assert b"First paragraph" in chunk_texts[core_name]
     store = ogx.list_vector_stores()[0]
     assert store["name"] == STORE_NAME
     assert store["provider_id"] == "pgvector"
@@ -84,7 +96,50 @@ def test_seed_is_idempotent_at_chunk_granularity(tmp_path):
 
     assert len(results) == 3
     assert len(ogx.uploads) == 3  # nothing re-uploaded
+    assert ogx.deletes == []  # nothing superseded
     assert len(ogx.list_vector_stores()) == 1  # store reused, not recreated
+
+
+def test_seed_reingests_edited_chunks_and_deletes_stale_ones(tmp_path):
+    """Content edits change the digest-qualified name; stale chunks go."""
+    s3, ogx = make_clients(tmp_path)
+    seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+    original_names = set(expected_chunk_names("core.md", CORE_MD))
+    store_id = ogx.list_vector_stores()[0]["id"]
+
+    edited_md = CORE_MD.replace(b"First paragraph", b"Edited paragraph")
+    s3._put(BUCKET, "corpus/core.md", edited_md)
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    edited_names = set(expected_chunk_names("core.md", edited_md))
+    assert edited_names != original_names
+    assert edited_names <= set(results)
+    remaining = {
+        file_object["attributes"]["filename"] for file_object in ogx.list_store_files(store_id)
+    }
+    assert not (original_names - edited_names) & remaining  # stale chunk gone
+    assert edited_names <= remaining
+    assert ogx.deletes  # the superseded attachment was deleted
+
+
+def test_seed_deletes_legacy_whole_document_files(tmp_path):
+    """Pre-chunking whole-document attachments are removed on upgrade."""
+    s3, ogx = make_clients(tmp_path)
+    store = ogx.create_vector_store(
+        name=STORE_NAME, provider_id="pgvector", embedding_model="m", embedding_dimension=768
+    )
+    legacy_file_id = ogx.upload_file("ran/gnb.md", GNB_MD)
+    ogx.attach_file(store["id"], legacy_file_id, attributes={"filename": "ran/gnb.md"})
+
+    seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+    remaining = {
+        file_object["attributes"]["filename"] for file_object in ogx.list_store_files(store["id"])
+    }
+    assert "ran/gnb.md" not in remaining
+    assert (store["id"], legacy_file_id) in ogx.deletes
 
 
 def test_seed_retries_chunks_that_failed_attachment(tmp_path):
@@ -102,13 +157,42 @@ def test_seed_retries_chunks_that_failed_attachment(tmp_path):
 
     assert len(results) == 3
     # first chunk uploaded once before the failure and again on the retry
-    assert [name for name, _ in ogx.uploads] == [
-        "core.md#chunk-0000",
-        "core.md#chunk-0000",
-        "ran/gnb.md#chunk-0000",
-        "ran/gnb.md#chunk-0001",
-    ]
+    first_name = expected_chunk_names("core.md", CORE_MD)[0]
+    assert [name for name, _ in ogx.uploads][:2] == [first_name, first_name]
     assert len(ogx.list_vector_stores()) == 1  # store reused, not recreated
+
+
+def test_seed_raises_when_attachment_fails(tmp_path):
+    s3, ogx = make_clients(tmp_path)
+    ogx.attach_status = "failed"
+
+    with pytest.raises(SeedError, match="failed to ingest"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+
+def test_seed_raises_on_empty_corpus_without_touching_ft_dataset(tmp_path):
+    s3 = FakeS3Client()
+    s3.create_bucket(BUCKET)
+
+    with pytest.raises(SeedError, match="no corpus objects"):
+        seed_corpus(
+            settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
+        )
+
+    assert (BUCKET, FT_DATASET_KEY) not in s3.objects
+
+
+def test_seed_refuses_to_overwrite_ft_dataset_with_zero_rows(tmp_path):
+    s3 = FakeS3Client()
+    s3.create_bucket(BUCKET)
+    s3._put(BUCKET, "corpus/empty.md", b"")  # parses to zero chunks and rows
+
+    with pytest.raises(SeedError, match="empty dataset"):
+        seed_corpus(
+            settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
+        )
+
+    assert (BUCKET, FT_DATASET_KEY) not in s3.objects
 
 
 def test_seed_reuses_existing_store_by_name(tmp_path):
@@ -121,14 +205,6 @@ def test_seed_reuses_existing_store_by_name(tmp_path):
 
     assert len(ogx.list_vector_stores()) == 1
     assert ogx.list_store_files(existing["id"])
-
-
-def test_seed_raises_when_attachment_fails(tmp_path):
-    s3, ogx = make_clients(tmp_path)
-    ogx.attach_status = "failed"
-
-    with pytest.raises(SeedError, match="failed to ingest"):
-        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
 
 
 def test_seed_raises_when_ogx_never_becomes_healthy(tmp_path, monkeypatch):

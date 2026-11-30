@@ -8,8 +8,13 @@ dependencies = [
     # Docling document model + Hierarchical/HybridChunker (docling_parse).
     "docling-core>=2.108.0",
     "huggingface_hub>=0.34",
-    # Both required by docling-core's HybridChunker at runtime but not
-    # declared by it (packaging gap in the chunking extra); pinned here.
+    # Directly imported by docling_parse (commonmark token stream).
+    "markdown-it-py>=4.0",
+    # Pinned directly instead of via docling-core's ``chunking`` extra:
+    # that extra caps semchunk<4 / tree-sitter<0.27, below the versions
+    # used here. semchunk backs HybridChunker; tree-sitter is imported
+    # at docling_core.transforms.chunker import time by the
+    # code_chunking submodules.
     "semchunk>=4.1.1",
     "tree-sitter>=0.27.0",
 ]

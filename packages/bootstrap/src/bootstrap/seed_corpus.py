@@ -10,8 +10,12 @@ output is written to S4 as the SDG seed dataset
 The attach request stamps the chunk-qualified filename into the file's
 attributes; files whose attachment already reached ``completed`` are
 skipped, so re-running the seed is idempotent at chunk granularity.
-Attachments left in ``failed`` (e.g. by a server-side processing error)
-are re-uploaded and re-attached on the next run.
+The chunk name carries a content digest, so an edited chunk is
+re-ingested under its new name and the superseded attachment (stale
+chunk of the same source, or a legacy whole-document file from the
+pre-chunking seeding path) is deleted from the store. Attachments left
+in ``failed`` (e.g. by a server-side processing error) are re-uploaded
+and re-attached on the next run.
 """
 
 import logging
@@ -20,6 +24,7 @@ import time
 
 from bootstrap.docling_parse import (
     FT_DATASET_S3_KEY,
+    chunk_digest,
     chunk_filename,
     domain_for,
     ft_dataset_jsonl,
@@ -27,7 +32,7 @@ from bootstrap.docling_parse import (
     parse_markdown,
     rag_chunks,
 )
-from bootstrap.ogx import OgxClient
+from bootstrap.ogx import OgxClient, OgxError
 from bootstrap.s4 import CORPUS_S3_PREFIX, S4Settings, s4_client
 
 logger = logging.getLogger(__name__)
@@ -44,7 +49,7 @@ DEFAULT_WAIT_TIMEOUT_SECONDS = 900
 
 
 class SeedError(Exception):
-    """Seeding failed (store attachment error or timeout)."""
+    """Seeding failed (store attachment error, empty corpus, or timeout)."""
 
 
 def seed_corpus(
@@ -67,23 +72,29 @@ def seed_corpus(
 
     _wait_for_ogx(ogx)
     store_id = _find_or_create_store(ogx, vector_store_name)
-    attached = _completed_filenames(ogx, store_id)
+    # Snapshot of completed attachments: identity for the skip check and
+    # candidates for superseded-file cleanup.
+    store_files = ogx.list_store_files(store_id)
+    attached = _completed_filenames(store_files)
+
+    corpus_keys = _corpus_keys(client, settings.bucket)
+    if not corpus_keys:
+        raise SeedError(
+            f"no corpus objects under s3://{settings.bucket}/{CORPUS_S3_PREFIX}/ "
+            "(run 'python -m bootstrap upload-corpus' first)"
+        )
 
     results: dict[str, str] = {}
     ft_rows: list[dict] = []
-    for key in _corpus_keys(client, settings.bucket):
+    for key in corpus_keys:
         filename = key.removeprefix(f"{CORPUS_S3_PREFIX}/")
         content = client.get_object(Bucket=settings.bucket, Key=key)["Body"].read()
         # The single parse both downstream paths derive from.
         document = parse_markdown(filename, content)
         ft_rows.extend(ft_dataset_rows(document, domain_for(filename)))
-        for index, chunk_text in enumerate(rag_chunks(document)):
-            name = chunk_filename(filename, index)
-            if name in attached:
-                logger.info("skip (already attached): %s", name)
-                results[name] = FILE_COMPLETED
-                continue
-            results[name] = _seed_chunk(name, chunk_text, filename, ogx, store_id)
+        chunk_statuses = _seed_chunks(filename, document, ogx, store_id, attached)
+        results.update(chunk_statuses)
+        _delete_superseded(ogx, store_id, filename, set(chunk_statuses), store_files)
     _write_ft_dataset(client, settings.bucket, ft_rows)
     logger.info("seeded %d chunks into store %s", len(results), store_id)
     return results
@@ -101,16 +112,17 @@ def _wait_for_ogx(ogx: OgxClient, timeout_seconds: int | None = None) -> None:
         time.sleep(5)
 
 
-def _completed_filenames(ogx: OgxClient, store_id: str) -> set[str]:
+def _completed_filenames(store_files: list[dict]) -> set[str]:
     """Filenames already ingested, from the attach-time attributes.
 
     Only ``completed`` attachments count: a ``failed`` entry (or one
     from a pre-attributes seed run) is re-uploaded and re-attached.
     """
     return {
-        file_object.get("attributes", {}).get("filename")
-        for file_object in ogx.list_store_files(store_id)
+        file_object["attributes"]["filename"]
+        for file_object in store_files
         if file_object.get("status") == FILE_COMPLETED
+        and file_object.get("attributes", {}).get("filename")
     }
 
 
@@ -134,6 +146,21 @@ def _corpus_keys(client, bucket: str) -> list[str]:
     return [item["Key"] for item in response.get("Contents", [])]
 
 
+def _seed_chunks(
+    source_filename: str, document, ogx: OgxClient, store_id: str, attached: set[str]
+) -> dict[str, str]:
+    """Upload + attach every chunk of one source; returns name -> status."""
+    results: dict[str, str] = {}
+    for index, chunk_text in enumerate(rag_chunks(document)):
+        name = chunk_filename(source_filename, index, chunk_digest(chunk_text))
+        if name in attached:
+            logger.info("skip (already attached): %s", name)
+            results[name] = FILE_COMPLETED
+            continue
+        results[name] = _seed_chunk(name, chunk_text, source_filename, ogx, store_id)
+    return results
+
+
 def _seed_chunk(
     chunk_name: str, chunk_text: str, source_filename: str, ogx: OgxClient, store_id: str
 ) -> str:
@@ -145,7 +172,42 @@ def _seed_chunk(
     return _wait_for_file(ogx, store_id, file_id, chunk_name)
 
 
+def _delete_superseded(
+    ogx: OgxClient,
+    store_id: str,
+    source_filename: str,
+    current_names: set[str],
+    store_files: list[dict],
+) -> None:
+    """Delete completed attachments of this source that this run replaced.
+
+    Two cases: a chunk whose content changed (its digest-qualified name
+    is no longer current) and legacy whole-document files from the
+    pre-chunking seeding path (``attributes.filename`` equals the source
+    name). Best effort: a failed delete logs a warning and seeding
+    continues — one stale embedding degrades recall, it does not break
+    the store.
+    """
+    for file_object in store_files:
+        if file_object.get("status") != FILE_COMPLETED:
+            continue
+        attributes = file_object.get("attributes", {})
+        name = attributes.get("filename")
+        from_this_source = attributes.get("source") == source_filename or name == source_filename
+        if not from_this_source or name in current_names:
+            continue
+        try:
+            ogx.delete_store_file(store_id, file_object["file_id"])
+            logger.info("deleted superseded attachment %s", name)
+        except OgxError as error:
+            logger.warning("could not delete superseded attachment %s: %s", name, error)
+
+
 def _write_ft_dataset(client, bucket: str, rows: list[dict]) -> None:
+    if not rows:
+        raise SeedError(
+            f"refusing to overwrite s3://{bucket}/{FT_DATASET_S3_KEY} with an empty dataset"
+        )
     logger.info("writing %d FT dataset rows to s3://%s/%s", len(rows), bucket, FT_DATASET_S3_KEY)
     client.put_object(Bucket=bucket, Key=FT_DATASET_S3_KEY, Body=ft_dataset_jsonl(rows))
 

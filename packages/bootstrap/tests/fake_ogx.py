@@ -13,6 +13,7 @@ class FakeOgxClient:
         # real API's vector_store.file objects (no filename field).
         self.store_files: dict[str, list[dict]] = {}
         self.uploads: list[tuple[str, bytes]] = []
+        self.deletes: list[tuple[str, str]] = []  # (store_id, file_id)
         self.healthy_value = True
         self.attach_status = "completed"
 
@@ -53,6 +54,16 @@ class FakeOgxClient:
         }
         self.store_files.setdefault(vector_store_id, []).append(attached)
         return attached
+
+    def delete_store_file(self, vector_store_id: str, file_id: str) -> dict:
+        self.deletes.append((vector_store_id, file_id))
+        remaining = [
+            file_object
+            for file_object in self.store_files.get(vector_store_id, [])
+            if file_object["file_id"] != file_id
+        ]
+        self.store_files[vector_store_id] = remaining
+        return {}
 
     def store_file_status(self, vector_store_id: str, file_id: str) -> str:
         for file_object in self.store_files.get(vector_store_id, []):
