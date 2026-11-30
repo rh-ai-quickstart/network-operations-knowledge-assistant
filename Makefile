@@ -216,7 +216,6 @@ verify-deploy:
 		curl -sf http://localhost:18000/healthz >/dev/null \
 			|| { echo "guardrails smoke FAILED: /healthz unreachable"; kill $$PFID 2>/dev/null || true; exit 1; }; \
 		echo "guardrails health: OK"; \
-		# /v1/checks validates as an OpenAI chat completion: "model" is required.
 		CHECKS=$$(curl -sf -X POST http://localhost:18000/v1/checks \
 			-H 'Content-Type: application/json' \
 			-d '{"model":"gpt-oss-20b","messages":[{"role":"user","content":"What is the first step when the RAN alarm R-2003 fires?"}],"guardrails":{"config_ids":["noka"]}}') \

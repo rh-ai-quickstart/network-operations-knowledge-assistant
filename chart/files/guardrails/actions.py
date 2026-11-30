@@ -9,8 +9,8 @@ from nemoguardrails.actions import action
 # not PII, and are deliberately NOT matched. Label-anchored patterns
 # (IMSI/IMEI, case-insensitive) avoid false positives on long numeric
 # ticket or serial ids: the label must appear as a word, and the gap to
-# the 15 digits stays short and ends at a sentence boundary (., ?, !, or
-# newline) so separator words ("is", "number") are tolerated without
+# the 15 digits stays short and cannot cross a sentence boundary (., ?, !,
+# or newline) so separator words ("is", "number") are tolerated without
 # drifting into unrelated numbers in a later sentence.
 SENSITIVE_DATA_PATTERNS = {
     "email_address": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),

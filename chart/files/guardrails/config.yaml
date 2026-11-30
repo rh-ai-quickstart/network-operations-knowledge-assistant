@@ -2,9 +2,10 @@
 #
 # The rails are deliberately LLM-free (pattern actions only, see
 # actions.py): checks are deterministic, fast (<100ms), and need no model
-# access. The main model entry is required by the config schema but is
-# never called by these flows — OPENAI_API_KEY is set to a placeholder in
-# the deployment env.
+# access. The main model entry is a defensive placeholder for future
+# LLM-backed rails — these flows never call it, and the server starts and
+# checks correctly with OPENAI_API_KEY unset; deployments set it to a
+# placeholder value anyway.
 #
 # OGX forwards BOTH user prompts and model output through the same
 # moderation call, so the input rails below act as input and output

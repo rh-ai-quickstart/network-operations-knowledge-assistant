@@ -76,8 +76,8 @@ services:
       context: .
       dockerfile: serving/guardrails/Containerfile
     environment:
-      # Required by the guardrails config schema's main model entry; the
-      # pattern-only rails never call it.
+      # Defensive placeholder for the config's main model entry (future
+      # LLM-backed rails); the pattern-only rails never call it.
       OPENAI_API_KEY: not-used
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]

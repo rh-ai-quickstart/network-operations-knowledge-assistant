@@ -41,8 +41,9 @@ spec:
       configMaps:
         - guardrails-config
   env:
-    # Required by the guardrails config schema's main model entry; the
-    # pattern-only rails never call it.
+    # Defensive placeholder for the config's main model entry (future
+    # LLM-backed rails); the pattern-only rails never call it and the
+    # server runs fine with it unset.
     - name: OPENAI_API_KEY
       value: not-used
 ---
