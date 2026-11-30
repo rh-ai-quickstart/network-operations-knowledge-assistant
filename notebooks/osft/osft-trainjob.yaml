@@ -3,8 +3,16 @@
 # Applied by notebooks/osft/osft_finetune.ipynb (or via the OpenShift AI
 # Training Hub UI). Requires the Red Hat Training Operator and a GPU node.
 #
-# OSFT (orthogonal softmax fine-tuning) updates only an orthogonal subspace of
-# the model weights. unfreeze_rank_ratio 0.2-0.3 is the recommended range:
+# NOT runnable as-is (APPENG-7098 / GAP-12): the trainer image is a
+# placeholder — no noka_osft package exists in this repo yet. Everything
+# else in this spec is real: the training data is read straight from the
+# quickstart's S4 bucket (sdg/sdg_output.jsonl, uploaded by the SDG
+# notebook) using the chart's s4-credentials Secret, and the checkpoint
+# lands on the noka-model-output PVC, which the applying notebook creates
+# (the chart deliberately renders no TrainJobs).
+#
+# OSFT (orthogonal softmax fine-tuning) updates only an orthogonal subspace
+# of the model weights. unfreeze_rank_ratio 0.2-0.3 is the recommended range:
 # large enough to absorb the runbook knowledge, small enough to preserve the
 # base model's general telecom knowledge (which the lm-eval MCQ leg measures).
 apiVersion: trainer.kubeflow.org/v1alpha1
@@ -24,7 +32,8 @@ spec:
           cpu: "8"
           memory: 48Gi
           nvidia.com/gpu: "1"
-    # Custom trainer step — replace image with your built OSFT trainer image.
+    # Custom trainer step — replace image with your built OSFT trainer image
+    # (APPENG-7098 tracks making this buildable).
     trainer:
       image: quay.io/example/noka-osft-trainer:latest
       command:
@@ -32,7 +41,9 @@ spec:
         - -m
         - noka_osft.train
         - --base-model=gpt-oss-20b
-        - --train-data-path=/data/sdg/sdg_output.jsonl
+        # $(S4_BUCKET) expands from the env below: the trainer resolves the
+        # s3:// URI with the same S4_* variables the bootstrap jobs use.
+        - --train-data=s3://$(S4_BUCKET)/sdg/sdg_output.jsonl
         - --output-dir=/output/model
         - --unfreeze-rank-ratio=0.25
         - --epochs=3
@@ -41,15 +52,29 @@ spec:
       env:
         - name: HOME
           value: /tmp
+        # S4 access — same contract as the chart's bootstrap/seed jobs
+        # (chart/templates/_helpers.tpl noka.s4Env); the Secret is created
+        # by the aws-compatible-storage subchart.
+        - name: S4_ENDPOINT
+          value: http://s4:7480
+        - name: S4_SECURE
+          value: "false"
+        - name: S4_BUCKET
+          value: noka-artifacts
+        - name: S4_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: s4-credentials
+              key: AWS_ACCESS_KEY_ID
+        - name: S4_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: s4-credentials
+              key: AWS_SECRET_ACCESS_KEY
       volumeMounts:
-        - name: artifacts
-          mountPath: /data
         - name: model-output
           mountPath: /output
   volumes:
-    - name: artifacts
-      persistentVolumeClaim:
-        claimName: noka-artifacts   # holds sdg/sdg_output.jsonl (from S4)
     - name: model-output
       persistentVolumeClaim:
-        claimName: noka-model-output
+        claimName: noka-model-output   # created by the applying notebook

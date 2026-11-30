@@ -4,7 +4,12 @@ from pathlib import Path
 
 import bootstrap.mlflow_registry as mlflow_registry
 import pytest
-from bootstrap.artifacts import SERVED_MODEL_KEY, ArtifactError, fetch_artifacts
+from bootstrap.artifacts import (
+    DEFAULT_ARTIFACTS,
+    SERVED_MODEL_KEY,
+    ArtifactError,
+    fetch_artifacts,
+)
 from bootstrap.mlflow_registry import resolve_model_version
 from bootstrap.s4 import S4Settings
 from bootstrap.upload_corpus import corpus_files, upload_corpus
@@ -22,6 +27,15 @@ def make_settings(tmp_path: Path) -> S4Settings:
         bucket=BUCKET,
         secure=False,
     )
+
+
+def test_default_artifacts_only_fetches_what_in_cluster_consumes():
+    """APPENG-7096: fetch-artifacts must not download dead copies. Every
+    DEFAULT_ARTIFACTS entry needs an in-cluster consumer — sdg_output.jsonl
+    (GPU-path TrainJob reads it straight from S4) and the eval questions
+    (CI reads the fixtures shipped in packages/evals) once landed on the
+    shared volume unread."""
+    assert DEFAULT_ARTIFACTS == {SERVED_MODEL_KEY: "models/gpt-oss-20b.gguf"}
 
 
 def test_fetch_artifacts_downloads_missing_files(tmp_path):

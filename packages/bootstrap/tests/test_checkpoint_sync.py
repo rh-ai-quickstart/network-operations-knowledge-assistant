@@ -42,7 +42,7 @@ def make_checkpoint(tmp_path: Path) -> Path:
 def make_lineage() -> CheckpointLineage:
     return CheckpointLineage(
         base_model=BASE_MODEL,
-        training_data="s3://noka-artifacts/data/sdg_output.jsonl",
+        training_data="s3://noka-artifacts/sdg/sdg_output.jsonl",
         training_samples=1250,
     )
 
@@ -194,14 +194,14 @@ def test_sync_checks_gate_before_staging(tmp_path):
 def test_lineage_tags_carry_the_poc_step5_metadata():
     tags = CheckpointLineage(
         base_model=BASE_MODEL,
-        training_data="s3://noka-artifacts/data/sdg_output.jsonl",
+        training_data="s3://noka-artifacts/sdg/sdg_output.jsonl",
         training_samples=1250,
     ).to_tags(0.8234)
 
     assert tags == {
         "base_model": "openai/gpt-oss-20b",
         "training_algorithm": "osft",
-        "training_data": "s3://noka-artifacts/data/sdg_output.jsonl",
+        "training_data": "s3://noka-artifacts/sdg/sdg_output.jsonl",
         "training_samples": "1250",
         "evaluation_score": "0.8234",
     }

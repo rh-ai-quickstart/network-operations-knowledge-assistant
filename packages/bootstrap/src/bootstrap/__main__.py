@@ -1,7 +1,8 @@
 """CLI entry point: ``python -m bootstrap <command>``.
 
 Commands:
-    fetch-artifacts      download pre-built artifacts from S4 (CPU path)
+    fetch-artifacts      download the pre-built served model from S4
+                         (CPU path)
     fetch-gsma           fetch GSMA telecom-standards subsets from
                          HuggingFace into the S4 corpus prefix
                          (GSMA_SOURCES / GSMA_PER_SOURCE /

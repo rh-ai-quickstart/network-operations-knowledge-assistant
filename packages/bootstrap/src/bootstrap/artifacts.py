@@ -1,8 +1,12 @@
 """Fetch pre-built artifacts from the S4 bucket (CPU-path bootstrap).
 
 On a fresh no-GPU cluster this pulls the once-trained fine-tuned student
-model (pre-converted GGUF), pre-generated SDG outputs, and eval fixtures so
-the full demo runs without reproducing the training pipeline.
+model (pre-converted GGUF) so the full demo runs without reproducing the
+training pipeline. Only artifacts with an in-cluster consumer belong here:
+the SDG outputs and eval questions are deliberately NOT fetched — the SDG
+and OSFT stages are notebook/GPU-path only and evals run in CI against the
+fixtures shipped inside the evals package, so nothing in-cluster read the
+copies this job used to download (APPENG-7096).
 
 When MLFLOW_MODEL_NAME is set (chart: serving.cpu.modelRegistry), the
 served GGUF is resolved through the platform MLflow model registry instead
@@ -27,10 +31,13 @@ from bootstrap.s4 import S4Settings, file_md5_etag, remote_etag, s4_client
 logger = logging.getLogger(__name__)
 
 # S3 key -> default local destination (relative to ARTIFACTS_DIR).
+# Every entry must have an in-cluster consumer: the served GGUF is read by
+# llama-server off the shared models volume. sdg/sdg_output.jsonl (SDG
+# notebook output, consumed by the GPU-path TrainJob) and the eval
+# questions (CI reads the fixtures shipped in packages/evals) have none —
+# do not re-add them.
 DEFAULT_ARTIFACTS = {
     "models/gpt-oss-20b.gguf": "models/gpt-oss-20b.gguf",
-    "sdg/sdg_output.jsonl": "data/sdg_output.jsonl",
-    "evals/noc_questions.jsonl": "data/noc_questions.jsonl",
 }
 # The served-model entry of DEFAULT_ARTIFACTS. In registry mode its S3
 # location comes from the registered version's source instead, and the

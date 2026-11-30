@@ -65,7 +65,7 @@ flowchart TB
   BOOT["Bootstrap / Artifact Fetch — Python script"]
   BOOT -->|"S3 🔒"| S4
   BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| DEV
-  BOOT -->|"eval fixtures"| EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
+  EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
 
   S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub Workbench notebook, gpt-oss-120b teacher via vLLM TP2"]
   SDG -->|"SDG outputs 🔒"| S4
@@ -305,7 +305,7 @@ GPT-OSS 20B (MXFP4, ~13 GB weights). On the GPU path it is served by vLLM 0.11.x
 | Generation (GPU) | vLLM + KServe | Full-fidelity serving of GPT-OSS 20B |
 | Generation (CPU) | vLLM CPU + KServe | Operator-managed serving of GPT-OSS 20B on GPU-less clusters |
 | Generation (CPU dev flag) | `noka-llama-server` (llama.cpp) | Self-serve GGUF serving for local/dev iteration |
-| Object store | aws-compatible-storage (S4) | Demo corpus, model artifacts, eval fixtures |
+| Object store | aws-compatible-storage (S4) | Demo corpus, model artifacts, FT datasets |
 | Bootstrap/seed | `noka-bootstrap` | Idempotent helm-hook jobs: artifact fetch, corpus chunk+embed+register, model sync |
 
 Post-install jobs (bootstrap, seed, model-sync) are Helm hooks that short-circuit on completion markers, so re-deploys and upgrades are fast.
