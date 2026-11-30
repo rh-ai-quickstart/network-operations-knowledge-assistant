@@ -1,0 +1,211 @@
+"""GSMA fetch unit tests (FakeS3Client + fake HF readers, no network)."""
+
+import pytest
+from bootstrap.gsma_fetch import (
+    GsmaFetchError,
+    doc_id,
+    fetch_gsma,
+    parse_manifest,
+    tcc_rows,
+)
+from bootstrap.s4 import S4Settings
+
+from tests.fake_s3 import FakeS3Client
+
+BUCKET = "test-bucket"
+
+ETSI_MANIFEST = (
+    # OK rows, out of order — parse_manifest sorts by path
+    b'{"marked_path": "marked/EN/en_300002v010101p/raw.md", "parse_status": "OK"}\n'
+    b'{"marked_path": "marked/EN/en_300001v010501p/raw.md", "parse_status": "OK"}\n'
+    # skipped: not parsed successfully / not a markdown twin
+    b'{"marked_path": "marked/EN/en_300003v010101p/raw.md", "parse_status": "SKIPPED"}\n'
+    b'{"marked_path": "original/EN/en_300004v010101p.pdf", "parse_status": "OK"}\n'
+)
+
+
+def make_settings() -> S4Settings:
+    return S4Settings(
+        endpoint="http://s4-test",
+        access_key="key",
+        secret_key="secret",
+        bucket=BUCKET,
+        secure=False,
+    )
+
+
+class FakeHfReader:
+    """In-memory double for HfHubReader (manifest + raw.md downloads)."""
+
+    def __init__(self, files: dict[tuple[str, str], bytes]) -> None:
+        self.files = files
+
+    def file_bytes(self, dataset_id: str, filename: str) -> bytes:
+        return self.files[(dataset_id, filename)]
+
+    def raw_md_paths(self, dataset_id: str, path_prefix: str, limit: int) -> list[str]:
+        paths = sorted(path for _, path in self.files if path.startswith(path_prefix))
+        return [path for path in paths if path.endswith("/raw.md")][:limit]
+
+
+class FakeResponse:
+    def __init__(self, payload: dict, status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class FakeRowsSession:
+    """In-memory double for the datasets-server rows API session."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.calls: list[dict] = []
+
+    def get(self, url: str, params: dict | None = None, timeout: int | None = None):
+        self.calls.append(dict(params or {}))
+        offset = params["offset"]
+        page = self.rows[offset : offset + params["length"]]
+        payload = {"rows": [{"row": row} for row in page], "num_rows_per_page": params["length"]}
+        return FakeResponse(payload)
+
+
+def etsi_files() -> dict[tuple[str, str], bytes]:
+    return {
+        ("GSMA/etsi", "manifest.jsonl"): ETSI_MANIFEST,
+        ("GSMA/etsi", "marked/EN/en_300001v010501p/raw.md"): b"# en_300001 spec",
+        ("GSMA/etsi", "marked/EN/en_300002v010101p/raw.md"): b"# en_300002 spec",
+    }
+
+
+def test_parse_manifest_keeps_ok_raw_md_sorted():
+    assert parse_manifest(ETSI_MANIFEST) == [
+        "marked/EN/en_300001v010501p/raw.md",
+        "marked/EN/en_300002v010101p/raw.md",
+    ]
+
+
+def test_doc_id_is_the_marked_directory_name():
+    assert doc_id("marked/EN/en_300001v010501p/raw.md") == "en_300001v010501p"
+
+
+def test_fetch_gsma_stores_mirror_documents_under_corpus_prefix():
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    results = fetch_gsma(
+        settings=make_settings(),
+        sources=["etsi"],
+        per_source_limit=5,
+        client=client,
+        hf=FakeHfReader(etsi_files()),
+    )
+
+    assert results == {
+        "etsi/en_300001v010501p": "corpus/etsi/en_300001v010501p.md",
+        "etsi/en_300002v010101p": "corpus/etsi/en_300002v010101p.md",
+    }
+    assert client.objects[(BUCKET, "corpus/etsi/en_300001v010501p.md")] == b"# en_300001 spec"
+
+
+def test_fetch_gsma_respects_the_per_source_limit():
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    results = fetch_gsma(
+        settings=make_settings(),
+        sources=["etsi"],
+        per_source_limit=1,
+        client=client,
+        hf=FakeHfReader(etsi_files()),
+    )
+
+    assert list(results) == ["etsi/en_300001v010501p"]  # manifest order, first only
+
+
+def test_fetch_gsma_is_idempotent():
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+    hf = FakeHfReader(etsi_files())
+
+    fetch_gsma(settings=make_settings(), sources=["etsi"], client=client, hf=hf)
+    fetch_gsma(settings=make_settings(), sources=["etsi"], client=client, hf=hf)
+
+    assert len(client.put_calls) == 2  # unchanged documents are not re-stored
+
+
+def test_fetch_gsma_enumerates_the_tree_when_no_manifest(monkeypatch):
+    monkeypatch.setenv("GSMA_3GPP_RELEASE", "Rel-19")
+    files = {
+        ("GSMA/3GPP", "marked/Rel-19/21_series/21101/raw.md"): b"# spec 21101",
+        ("GSMA/3GPP", "marked/Rel-19/21_series/21102/raw.md"): b"# spec 21102",
+    }
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    results = fetch_gsma(
+        settings=make_settings(),
+        sources=["3gpp"],
+        per_source_limit=1,
+        client=client,
+        hf=FakeHfReader(files),
+    )
+
+    assert results == {"3gpp/21101": "corpus/3gpp/21101.md"}
+    assert client.objects[(BUCKET, "corpus/3gpp/21101.md")] == b"# spec 21101"
+
+
+def test_fetch_gsma_stores_tcc_rows():
+    rows = [
+        {"identifier": "RFC8202", "text": "### 9.2 Informative References"},
+        {"identifier": "RFC8200", "text": "# RFC8200 text"},
+    ]
+    session = FakeRowsSession(rows)
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    results = fetch_gsma(
+        settings=make_settings(),
+        sources=["tcc"],
+        per_source_limit=2,
+        client=client,
+        hf=FakeHfReader({}),
+        session=session,
+    )
+
+    assert results == {
+        "tcc/RFC8202": "corpus/tcc/RFC8202.md",
+        "tcc/RFC8200": "corpus/tcc/RFC8200.md",
+    }
+    assert client.objects[(BUCKET, "corpus/tcc/RFC8202.md")] == b"### 9.2 Informative References"
+
+
+def test_tcc_rows_paginates_and_caps_at_the_limit():
+    rows = [{"identifier": f"row-{index}", "text": "text"} for index in range(150)]
+    session = FakeRowsSession(rows)
+
+    fetched = tcc_rows(120, session=session)
+
+    assert len(fetched) == 120
+    assert [call["offset"] for call in session.calls] == [0, 100]
+
+
+def test_tcc_rows_raises_on_api_error():
+    class ErrorSession:
+        def get(self, url, params=None, timeout=None):
+            return FakeResponse({}, status_code=503)
+
+    with pytest.raises(GsmaFetchError, match="503"):
+        tcc_rows(5, session=ErrorSession())
+
+
+def test_fetch_gsma_rejects_unknown_sources():
+    with pytest.raises(GsmaFetchError, match="unknown GSMA source 'nope'"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["nope"],
+            client=FakeS3Client(),
+            hf=FakeHfReader({}),
+        )

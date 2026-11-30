@@ -1,7 +1,8 @@
-# Corpus seeding: a single Docling parse of the S4 demo corpus feeds both
-# downstream paths — HybridChunker chunks are embedded into the OGX vector
-# store (one pre-chunked file per attach), and the HierarchicalChunker
-# output is written to S4 as the SDG FT dataset (sdg/ft_dataset.jsonl).
+# Corpus seeding: a single Docling parse of the S4 corpus prefixes (demo
+# corpus + proprietary documents) feeds both downstream paths —
+# HybridChunker chunks are embedded into the OGX vector store (one
+# pre-chunked file per attach), and the HierarchicalChunker output is
+# written to S4 as the SDG FT dataset (sdg/ft_dataset.jsonl).
 # Replaces the ingestion-pipeline subchart, which requires a full Data
 # Science Pipeline Application. Runs after the bootstrap job (hook weight 5 > 0).
 apiVersion: batch/v1

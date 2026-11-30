@@ -33,7 +33,12 @@ from bootstrap.docling_parse import (
     rag_chunks,
 )
 from bootstrap.ogx import OgxClient, OgxError
-from bootstrap.s4 import CORPUS_S3_PREFIX, S4Settings, s4_client
+from bootstrap.s4 import (
+    CORPUS_S3_PREFIX,
+    DOCUMENTS_S3_PREFIX,
+    S4Settings,
+    s4_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +51,14 @@ FILE_COMPLETED = "completed"
 FILE_FAILED = "failed"
 POLL_INTERVAL_SECONDS = 2
 DEFAULT_WAIT_TIMEOUT_SECONDS = 900
+# Ingested S3 prefixes: the demo corpus (bootstrap job writes) and the
+# proprietary documents (operator writes). Both flow through the same
+# single Docling parse.
+INGEST_S3_PREFIXES = (CORPUS_S3_PREFIX, DOCUMENTS_S3_PREFIX)
+# parse_markdown is the only format adapter, so only markdown is
+# ingestable today; other formats (e.g. operator PDFs) are skipped with
+# a warning instead of breaking the seed job.
+INGESTED_EXTENSIONS = (".md",)
 
 
 class SeedError(Exception):
@@ -77,17 +90,16 @@ def seed_corpus(
     store_files = ogx.list_store_files(store_id)
     attached = _completed_filenames(store_files)
 
-    corpus_keys = _corpus_keys(client, settings.bucket)
-    if not corpus_keys:
+    ingest_sources = _ingest_sources(client, settings.bucket)
+    if not ingest_sources:
+        prefixes = ", ".join(f"s3://{settings.bucket}/{prefix}/" for prefix in INGEST_S3_PREFIXES)
         raise SeedError(
-            f"no corpus objects under s3://{settings.bucket}/{CORPUS_S3_PREFIX}/ "
-            "(run 'python -m bootstrap upload-corpus' first)"
+            f"no corpus objects under {prefixes} (run 'python -m bootstrap upload-corpus' first)"
         )
 
     results: dict[str, str] = {}
     ft_rows: list[dict] = []
-    for key in corpus_keys:
-        filename = key.removeprefix(f"{CORPUS_S3_PREFIX}/")
+    for filename, key in ingest_sources.items():
         content = client.get_object(Bucket=settings.bucket, Key=key)["Body"].read()
         # The single parse both downstream paths derive from.
         document = parse_markdown(filename, content)
@@ -141,9 +153,31 @@ def _find_or_create_store(ogx: OgxClient, name: str) -> str:
     return store["id"]
 
 
-def _corpus_keys(client, bucket: str) -> list[str]:
-    response = client.list_objects_v2(Bucket=bucket, Prefix=f"{CORPUS_S3_PREFIX}/")
-    return [item["Key"] for item in response.get("Contents", [])]
+def _ingest_sources(client, bucket: str) -> dict[str, str]:
+    """Ingestable documents across the corpus prefixes.
+
+    Returns relative filename -> S3 key. Only markdown is ingestable
+    (see ``INGESTED_EXTENSIONS``); a document appearing under more than
+    one prefix with the same relative name is an error — the OGX chunk
+    identity is the relative name, so the prefixes would silently
+    supersede each other's chunks.
+    """
+    sources: dict[str, str] = {}
+    for prefix in INGEST_S3_PREFIXES:
+        response = client.list_objects_v2(Bucket=bucket, Prefix=f"{prefix}/")
+        for item in response.get("Contents", []):
+            key = item["Key"]
+            if not key.endswith(INGESTED_EXTENSIONS):
+                logger.warning("skip (not markdown, unsupported yet): s3://%s/%s", bucket, key)
+                continue
+            relative = key.removeprefix(f"{prefix}/")
+            if relative in sources:
+                raise SeedError(
+                    f"s3://{bucket}/{sources[relative]} and s3://{bucket}/{key} "
+                    f"map to the same document name {relative!r}: rename one of them"
+                )
+            sources[relative] = key
+    return dict(sorted(sources.items()))
 
 
 def _seed_chunks(

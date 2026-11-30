@@ -1,4 +1,4 @@
-"""Upload the demo corpus runbooks to S4 (idempotent).
+"""Upload markdown document trees to S4 (idempotent).
 
 Only files whose content changed are re-uploaded — the S3 ETag is compared
 against the local MD5 before each put.
@@ -32,8 +32,9 @@ def upload_corpus(
     settings: S4Settings | None = None,
     corpus_dir: str | Path | None = None,
     client=None,
+    prefix: str = CORPUS_S3_PREFIX,
 ) -> dict[str, str]:
-    """Upload changed runbooks; returns local path -> S3 key for everything."""
+    """Upload changed documents under ``prefix``; returns local path -> S3 key."""
     settings = settings or S4Settings.from_env()
     corpus_dir = Path(corpus_dir or DEFAULT_CORPUS_DIR)
     client = client or s4_client(settings)
@@ -41,7 +42,7 @@ def upload_corpus(
 
     uploaded: dict[str, str] = {}
     for path in corpus_files(corpus_dir):
-        key = f"{CORPUS_S3_PREFIX}/{path.relative_to(corpus_dir).as_posix()}"
+        key = f"{prefix}/{path.relative_to(corpus_dir).as_posix()}"
         etag = remote_etag(client, settings.bucket, key)
         if etag is not None and etag == file_md5_etag(path):
             logger.info("skip (unchanged): %s", key)

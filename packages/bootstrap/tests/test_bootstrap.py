@@ -251,3 +251,46 @@ def test_upload_corpus_creates_missing_bucket(tmp_path):
 
     assert client.create_bucket_calls == [BUCKET]
     assert len(client.upload_calls) == 2
+
+
+def test_upload_corpus_writes_documents_under_the_documents_prefix(tmp_path):
+    corpus_dir = write_runbooks(tmp_path)
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    upload_corpus(
+        settings=make_settings(tmp_path),
+        corpus_dir=corpus_dir,
+        client=client,
+        prefix="documents",
+    )
+
+    assert client.objects[(BUCKET, "documents/ran/gnb.md")] == b"# gnb runbook"
+    assert (BUCKET, "corpus/ran/gnb.md") not in client.objects
+
+
+def test_cli_upload_documents_uses_the_documents_prefix(tmp_path, monkeypatch):
+    """``python -m bootstrap upload-documents DIR`` wiring."""
+    from bootstrap.__main__ import main
+
+    corpus_dir = write_runbooks(tmp_path)
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+    import bootstrap.upload_corpus as upload_corpus_module
+
+    monkeypatch.setenv("S4_BUCKET", BUCKET)
+    monkeypatch.setattr(upload_corpus_module, "s4_client", lambda settings: client)
+
+    exit_code = main(["upload-documents", str(corpus_dir)])
+
+    assert exit_code == 0
+    assert (BUCKET, "documents/core.md") in client.objects
+
+
+def test_cli_rejects_unknown_and_malformed_commands():
+    from bootstrap.__main__ import main
+
+    assert main([]) == 2
+    assert main(["nope"]) == 2
+    assert main(["upload-documents"]) == 2  # requires a directory
+    assert main(["upload-corpus", "extra"]) == 2

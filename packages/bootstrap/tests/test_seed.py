@@ -214,3 +214,42 @@ def test_seed_raises_when_ogx_never_becomes_healthy(tmp_path, monkeypatch):
 
     with pytest.raises(SeedError, match="not healthy"):
         seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+
+VENDOR_MD = b"# vendor escalation\n\nOpen a TAC case per the contract.\n"
+
+
+def test_seed_ingests_documents_prefix(tmp_path):
+    """Proprietary documents under documents/ flow through the same parse."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/escalation/vendor.md", VENDOR_MD)
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    vendor_names = expected_chunk_names("escalation/vendor.md", VENDOR_MD)
+    assert set(vendor_names) <= set(results)
+    assert {row["domain"] for row in ft_rows(s3)} == {"general", "ran", "escalation"}
+
+
+def test_seed_skips_non_markdown_objects(tmp_path):
+    """Formats parse_markdown cannot handle are skipped, not fatal."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/escalation/manual.pdf", b"%PDF-1.7 binary")
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    assert "manual.pdf" not in {name.split("#")[0] for name in results}
+    assert len(results) == 3  # only the runbooks
+
+
+def test_seed_raises_on_cross_prefix_name_collision(tmp_path):
+    """Same relative name under two prefixes would supersede chunks — refuse."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/core.md", b"# some other document")
+
+    with pytest.raises(SeedError, match="same document name"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)

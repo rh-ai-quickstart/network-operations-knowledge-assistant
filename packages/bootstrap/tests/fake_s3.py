@@ -18,6 +18,7 @@ class FakeS3Client:
         self.objects: dict[tuple[str, str], bytes] = {}
         self.exceptions = Exceptions()
         self.upload_calls: list[tuple[str, str]] = []
+        self.put_calls: list[tuple[str, str]] = []
         self.download_calls: list[tuple[str, str]] = []
         self.buckets: set[str] = set()
         self.create_bucket_calls: list[str] = []
@@ -54,6 +55,7 @@ class FakeS3Client:
         self._put(Bucket, Key, Path(Filename).read_bytes())
 
     def put_object(self, Bucket: str, Key: str, Body: bytes = b"") -> None:  # noqa: N803
+        self.put_calls.append((Bucket, Key))
         self._put(Bucket, Key, Body)
 
     def download_file(self, Bucket: str, Key: str, Filename: str) -> None:  # noqa: N803

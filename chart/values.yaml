@@ -113,6 +113,25 @@ bootstrap:
   # -- Bucket for the demo corpus and pre-built artifacts
   bucket: noka-artifacts
 
+# ─── GSMA corpus subsets ─────────────────────────────────────────
+# Optional in-cluster fetch of public GSMA telecom-standards subsets
+# from HuggingFace (the 3GPP/ETSI/O-RAN/ITU markdown mirrors and the
+# Telco-Common-Corpus), stored under the corpus S3 prefix and ingested
+# by the seed job through the same single Docling parse as the
+# runbooks. Disabled by default: the in-repo runbooks keep the demo
+# self-contained; enabling requires cluster egress to huggingface.co
+# and datasets-server.huggingface.co.
+corpus:
+  gsma:
+    enabled: false
+    # -- Comma-separated source list (3gpp,etsi,oran,itu,tcc)
+    sources: "3gpp,etsi,oran,itu,tcc"
+    # -- Documents fetched per source. Keep small: every fetched
+    # document is chunked and embedded by the seed job.
+    perSource: 5
+    # -- 3GPP mirror release the raw.md twins are fetched from
+    threeGppRelease: "Rel-19"
+
 # ─── NeMo Guardrails (chat safety filtering) ────────────────────
 # Optional input/output moderation for the live chat flow (APPENG-7101).
 # When enabled, OGX's responses provider sends user prompts and model

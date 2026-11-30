@@ -12,7 +12,17 @@ DEFAULT_BUCKET = "network-operations-knowledge-assistant"
 # S3 key prefix shared by the corpus uploader (write side) and the
 # OGX seeder (read side).
 CORPUS_S3_PREFIX = "corpus"
+# S3 key prefix for proprietary operator documents: same ingestion
+# (seed job) as the demo corpus, but populated by the operator instead
+# of the bootstrap job.
+DOCUMENTS_S3_PREFIX = "documents"
 READ_CHUNK_BYTES = 1024 * 1024
+
+
+def bytes_md5_etag(content: bytes) -> str:
+    """MD5 of in-memory content, quoted like an S3 ETag (content comparison only)."""
+    digest = hashlib.md5(content)  # noqa: S324 - ETag comparison, not security
+    return f'"{digest.hexdigest()}"'
 
 
 def file_md5_etag(path: Path) -> str:

@@ -33,11 +33,22 @@ spec:
             - |
               set -e
               python -m bootstrap upload-corpus
+              {{- if .Values.corpus.gsma.enabled }}
+              python -m bootstrap fetch-gsma
+              {{- end }}
               {{- if eq .Values.serving.device "cpu-dev" }}
               python -m bootstrap fetch-artifacts || echo "no pre-built artifacts in S4 yet (llama-server will fall back to MODEL_URL)"
               {{- end }}
           env:
             {{- include "noka.s4Env" . | nindent 12 }}
+            {{- if .Values.corpus.gsma.enabled }}
+            - name: GSMA_SOURCES
+              value: {{ .Values.corpus.gsma.sources | quote }}
+            - name: GSMA_PER_SOURCE
+              value: {{ .Values.corpus.gsma.perSource | quote }}
+            - name: GSMA_3GPP_RELEASE
+              value: {{ .Values.corpus.gsma.threeGppRelease | quote }}
+            {{- end }}
             {{- if eq .Values.serving.device "cpu-dev" }}
             - name: ARTIFACTS_DIR
               value: /artifacts
