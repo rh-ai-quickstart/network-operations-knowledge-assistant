@@ -92,6 +92,28 @@ Always exits 0 when the report is produced — pass/fail stays with
 llama-server until a separate tuned endpoint is deployed) and writes
 `comparison.json` next to `gate.json`.
 
+### MLflow mode (EvalHub results)
+
+`evals-gate` can also build the composite from the platform MLflow instead
+of local JSON artifacts — the input mode the RHOAI Evaluation Hub migration
+(APPENG-7103) converges on, where the eval legs run in-cluster and log
+their scores as MLflow runs:
+
+```bash
+MLFLOW_TRACKING_URI=https://mlflow.redhat-ods-applications.svc:8443 \
+MLFLOW_WORKSPACE=<namespace> \
+evals-gate --experiment noka-evals --output eval-results/gate-report.json
+```
+
+`--experiment` reads the metrics of the latest `FINISHED` run (a crashed
+latest attempt does not shadow the last good result). Metric names may
+carry a task/provider prefix (`telecom_qa/acc`, `ragas/faithfulness`); the
+bare name after the last `/` is matched against the lm-eval accuracy keys
+(`acc,none`, `acc` — averaged across tasks) and the RAGAS metric names.
+Auth is the platform-MLflow kubernetes-auth protocol (SA JWT bearer +
+`X-MLFLOW-WORKSPACE`, optional `MLFLOW_CA_FILE`), mirroring the bootstrap
+registry client. See `src/evals/mlflow_results.py`.
+
 ## Tests
 
 ```bash

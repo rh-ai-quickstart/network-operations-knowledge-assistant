@@ -1,7 +1,14 @@
 """Promotion gate CLI: combine lm-eval + RAGAS results, exit 1 below threshold.
 
-Usage:
+Two input modes:
+
     evals-gate --lm-eval eval-results/lm-eval/results.json --ragas eval-results/ragas.json
+    evals-gate --experiment noka-evals --mlflow-run-id <run>
+
+The file mode reads the local JSON artifacts the custom harness wrote; the
+experiment mode reads the latest finished run of a platform-MLflow
+experiment (where RHOAI Evaluation Hub logs its scores) via
+MLFLOW_TRACKING_URI / MLFLOW_WORKSPACE — see ``evals.mlflow_results``.
 """
 
 import argparse
@@ -9,24 +16,46 @@ import json
 import sys
 
 from evals.composite import composite_score, load_lm_eval_accuracy, load_ragas_scores
+from evals.mlflow_results import MlflowEvalsClient, gate_inputs_from_metrics
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lm-eval", required=True, help="lm-eval results JSON path")
-    parser.add_argument("--ragas", required=True, help="RAGAS scores JSON path")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
+        "--lm-eval",
+        help="lm-eval results JSON path (file mode; requires --ragas)",
+    )
+    inputs.add_argument(
+        "--experiment",
+        help="platform-MLflow experiment name (MLflow mode; latest finished run)",
+    )
+    parser.add_argument(
+        "--ragas", help="RAGAS scores JSON path (file mode; required with --lm-eval)"
+    )
     parser.add_argument("--output", default=None, help="Optional report JSON path")
     args = parser.parse_args(argv)
 
-    report = composite_score(
-        lm_eval_accuracy=load_lm_eval_accuracy(args.lm_eval),
-        ragas_scores=load_ragas_scores(args.ragas),
-    )
+    if args.experiment:
+        accuracy, ragas_scores = _mlflow_inputs(args.experiment)
+    else:
+        if not args.ragas:
+            parser.error("--lm-eval requires --ragas (or use --experiment)")
+        accuracy = load_lm_eval_accuracy(args.lm_eval)
+        ragas_scores = load_ragas_scores(args.ragas)
+
+    report = composite_score(lm_eval_accuracy=accuracy, ragas_scores=ragas_scores)
+    report.setdefault("source", args.experiment or "files")
     print(json.dumps(report, indent=2))
     if args.output:
         with open(args.output, "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2)
     return 0 if report["passed"] else 1
+
+
+def _mlflow_inputs(experiment: str) -> tuple[float, dict[str, float]]:
+    metrics = MlflowEvalsClient.from_env().latest_run_metrics(experiment)
+    return gate_inputs_from_metrics(metrics)
 
 
 if __name__ == "__main__":
