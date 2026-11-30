@@ -92,6 +92,31 @@ Always exits 0 when the report is produced — pass/fail stays with
 llama-server until a separate tuned endpoint is deployed) and writes
 `comparison.json` next to `gate.json`.
 
+### Checkpoint promotion (gate-consuming workflow)
+
+The gate report is consumed, not just reported: the nightly runner ends in
+an opt-in promotion step that stages the tuned OSFT checkpoint to S4 and
+registers it in the platform MLflow registry (with lineage tags: base
+model, training algorithm, training data, training samples, evaluation
+score) — **only when the gate passed**. A failed, missing, or malformed
+gate report is a refused promotion (exit 1, nothing staged or registered),
+so serving — which resolves the served model through the MLflow registry —
+keeps the previously promoted checkpoint.
+
+```bash
+PROMOTE_CHECKPOINT_DIR=<osft-checkpoint-dir> make evals-run
+```
+
+Lineage and registration knobs (`PROMOTE_BASE_MODEL`,
+`PROMOTE_TRAINING_DATA`, `PROMOTE_TRAINING_SAMPLES`, `MLFLOW_*`,
+`MLFLOW_CHECKPOINT_MODEL_NAME`) and the S4 env are documented in the
+script header. The underlying CLI is also directly usable:
+
+```bash
+python -m bootstrap promote-checkpoint <checkpoint-dir> \
+  --gate-report eval-results/gate.json --base-model openai/gpt-oss-20b
+```
+
 ### MLflow mode (EvalHub results)
 
 `evals-gate` can also build the composite from the platform MLflow instead

@@ -1,0 +1,90 @@
+"""Promotion workflow CLI: consume the gate report, promote passing checkpoints.
+
+This is the GAP-14 seam between the eval gate and the model registry: the
+nightly eval run writes ``gate.json`` via ``evals-gate --output``; this
+command consumes that report and promotes the OSFT checkpoint it evaluated
+— stage to S4, register in the platform MLflow with lineage tags — only
+when the gate passed. A failed, missing, or malformed gate report is a
+refused promotion: exit code 1, nothing staged or registered, so serving
+(which resolves the served model through the registry) keeps the
+previously promoted checkpoint.
+
+    python -m bootstrap promote-checkpoint <checkpoint-dir> \
+        --gate-report eval-results/gate.json \
+        --base-model openai/gpt-oss-20b
+
+S4 credentials come from the same S4_* env model-sync reads; MLFLOW_*
+env (optional) enables registry registration, MLFLOW_CHECKPOINT_MODEL_NAME
+overrides the registered name.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from bootstrap.checkpoint_sync import CheckpointGateError, CheckpointLineage, sync_checkpoint
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="promote-checkpoint", description=__doc__)
+    parser.add_argument("checkpoint_dir", help="OSFT checkpoint directory to promote")
+    parser.add_argument(
+        "--gate-report",
+        required=True,
+        help="gate report JSON written by ``evals-gate --output``",
+    )
+    parser.add_argument(
+        "--base-model",
+        required=True,
+        help="model the checkpoint was tuned from (recorded as lineage)",
+    )
+    parser.add_argument(
+        "--training-data",
+        default="",
+        help="training dataset URI (recorded as lineage)",
+    )
+    parser.add_argument(
+        "--training-samples",
+        type=int,
+        default=0,
+        help="training sample count (recorded as lineage)",
+    )
+    args = parser.parse_args(argv)
+
+    lineage = CheckpointLineage(
+        base_model=args.base_model,
+        training_data=args.training_data,
+        training_samples=args.training_samples,
+    )
+    try:
+        report = load_gate_report(args.gate_report)
+        results = sync_checkpoint(
+            checkpoint_dir=args.checkpoint_dir, lineage=lineage, gate_report=report
+        )
+    except CheckpointGateError as error:
+        print(f"promotion refused: {error}", file=sys.stderr)
+        return 1
+    for source, destination in results.items():
+        print(f"{source} -> {destination}")
+    return 0
+
+
+def load_gate_report(path: str | Path) -> dict:
+    """Load a gate report JSON; unreadable or non-JSON input is a refusal.
+
+    Fail-closed on purpose: a promotion workflow whose gate report went
+    missing (or was corrupted in transit) must not fall back to promoting
+    without a gate.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except OSError as error:
+        raise CheckpointGateError(f"cannot read gate report {path}: {error}") from error
+    except ValueError as error:
+        raise CheckpointGateError(f"gate report {path} is not valid JSON: {error}") from error
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -28,6 +28,15 @@
 # Results land under packages/evals/eval-results/ (lm-eval-base/,
 # lm-eval-tuned/, ragas.json, gate.json, comparison.json); the nightly
 # workflow uploads that directory as an artifact.
+#
+# Checkpoint promotion (GAP-14), opt-in after the gate:
+#   - PROMOTE_CHECKPOINT_DIR — OSFT checkpoint directory to promote on a
+#     passing gate (staged to S4 + registered in the platform MLflow);
+#     unset (default) skips promotion
+#   - PROMOTE_BASE_MODEL / PROMOTE_TRAINING_DATA / PROMOTE_TRAINING_SAMPLES
+#     — lineage metadata (base model defaults to the base MCQ leg's model)
+#   - S4_* env (as model-sync) for staging; MLFLOW_* env for registration
+#     (skipped without it), MLFLOW_CHECKPOINT_MODEL_NAME for the name
 set -euo pipefail
 
 NAMESPACE="${NAMESPACE:?NAMESPACE must be set}"
@@ -167,7 +176,42 @@ uv run evals-compare \
     --output "$RESULTS_DIR/comparison.json"
 
 echo "== Promotion gate (deployed configuration) =="
+# The gate must write gate.json even when it fails (the promotion step
+# below and the artifact upload consume it), so capture the status
+# instead of letting set -e abort the script here.
+gate_status=0
 uv run evals-gate \
     --lm-eval "$RESULTS_DIR/lm-eval-tuned/results.json" \
     --ragas "$RESULTS_DIR/ragas.json" \
-    --output "$RESULTS_DIR/gate.json"
+    --output "$RESULTS_DIR/gate.json" || gate_status=$?
+
+if [ "$gate_status" -ne 0 ]; then
+    echo "ERROR: promotion gate failed — checkpoint promotion blocked (report: $RESULTS_DIR/gate.json)" >&2
+    exit 1
+fi
+
+# Checkpoint promotion (GAP-14): the gate report this run just produced is
+# consumed here, so a tuned checkpoint is only staged to S4 and registered
+# in the platform MLflow on a passing gate — a failing gate exits above and
+# serving keeps the previously promoted checkpoint. Opt-in: set
+# PROMOTE_CHECKPOINT_DIR to the OSFT checkpoint directory to promote.
+# Needs the S4_* env model-sync uses; MLFLOW_* env enables registry
+# registration (skipped without it), MLFLOW_CHECKPOINT_MODEL_NAME overrides
+# the registered name. Lineage defaults: base model = the base MCQ leg's
+# model; override with PROMOTE_BASE_MODEL / PROMOTE_TRAINING_DATA /
+# PROMOTE_TRAINING_SAMPLES.
+if [ -n "${PROMOTE_CHECKPOINT_DIR:-}" ]; then
+    echo "== Checkpoint promotion (gate passed) =="
+    promote_flags=()
+    if [ -n "${PROMOTE_TRAINING_DATA:-}" ]; then
+        promote_flags+=(--training-data "$PROMOTE_TRAINING_DATA")
+    fi
+    if [ -n "${PROMOTE_TRAINING_SAMPLES:-}" ]; then
+        promote_flags+=(--training-samples "$PROMOTE_TRAINING_SAMPLES")
+    fi
+    uv run --project ../bootstrap python -m bootstrap promote-checkpoint \
+        "$PROMOTE_CHECKPOINT_DIR" \
+        --gate-report "$RESULTS_DIR/gate.json" \
+        --base-model "${PROMOTE_BASE_MODEL:-$BASE_MODEL_NAME}" \
+        "${promote_flags[@]}"
+fi
