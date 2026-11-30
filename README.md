@@ -260,7 +260,8 @@ To remove the deployment:
 ├── agent-fleet/               # Optional multi-agent code-review fleet
 ├── docs/
 │   ├── images/                # Architecture diagram (Mermaid source)
-│   └── demo-script.md         # ~10-minute demo walkthrough
+│   ├── demo-script.md         # ~10-minute demo walkthrough
+│   └── openshift-ai-component-decisions.md  # Advisor-scan dispositions (keep/adopt/park)
 └── README.md
 ```
 
