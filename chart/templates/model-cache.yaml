@@ -5,9 +5,10 @@
        without this PVC every predictor restart would re-download the
        ~13GB model from HuggingFace. The predictor's model args append
        --download-dir /model-cache (argparse last-wins over the
-       ServingRuntime's /vllm/model); the model-sync hook job mounts the
-       same volume to mirror the snapshot into S4. Restoring from S4 is
-       manual (RWO volume races a running predictor) — see README.
+       ServingRuntime's /vllm/model). The model-sync hook deliberately
+       does NOT mount this volume (see model-sync.yaml) — it fetches its
+       own snapshot from HuggingFace into scratch space. Restoring from
+       S4 is manual (RWO volume races a running predictor) — see README.
        Never garbage-collected with the release. */}}
 apiVersion: v1
 kind: PersistentVolumeClaim

@@ -3,8 +3,7 @@
 #
 # Used only by `make helm-install-test`, layered on chart/values-dev.yaml
 # (Kind has no OpenShift AI serving operators, so E2E runs the dev-flag
-# llama.cpp path; this overlay only adds runner sizing). Differences from
-# the dev-flag values:
+# llama.cpp path). Differences from the dev-flag values:
 #   - No OpenShift Routes (Kind has no Route CRD) — tests run in-cluster
 #     via `helm test`.
 #   - No MLflow RBAC (no RHOAI platform MLflow on Kind; the model-sync

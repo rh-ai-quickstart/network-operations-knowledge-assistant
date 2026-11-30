@@ -8,12 +8,13 @@
 #   - HF_TOKEN in the environment (read scope) for the GSMA/ot-lite
 #     dataset pull done by lm-eval
 # Consumed by the eval harness:
-#   - EVAL_MODEL_NAME (default: gpt-oss-20b) — served model id for both
-#     lm-eval MCQ legs and the RAGAS judge (unless BASE_MODEL_NAME /
-#     TUNED_MODEL_NAME override a leg)
+#   - EVAL_MODEL_NAME (default: the deployed stack's served model id —
+#     openai/gpt-oss-20b on the vLLM paths, gpt-oss-20b on the cpu-dev
+#     llama-server) for both lm-eval MCQ legs and the RAGAS judge (unless
+#     BASE_MODEL_NAME / TUNED_MODEL_NAME override a leg)
 #   - BASE_MODEL_URL / BASE_MODEL_NAME — base (pre-OSFT) model endpoint
 #   - TUNED_MODEL_URL / TUNED_MODEL_NAME — tuned model endpoint
-#     Both default to the port-forwarded llama-server: until a separate
+#     Both default to the port-forwarded model server: until a separate
 #     tuned endpoint is deployed (see APPENG-7098) the two legs coincide
 #     and the OSFT delta reports as 0. Point them at different endpoints
 #     (e.g. a second port-forward on another local port) to measure the
@@ -29,7 +30,25 @@ set -euo pipefail
 
 NAMESPACE="${NAMESPACE:?NAMESPACE must be set}"
 HELM_RELEASE="${HELM_RELEASE:-noka}"
-EVAL_MODEL_NAME="${EVAL_MODEL_NAME:-gpt-oss-20b}"
+
+# Which model-server Service the release exposes: the real serving paths
+# (cpu/gpu) serve the vLLM/KServe predictor as gpt-oss-20b-vllm (port 80);
+# the cpu-dev flag keeps the self-serve llama-server (port 8080). vLLM
+# validates the requested model name on every call (404 on mismatch), so
+# the default eval model id must follow the deployed stack's
+# --served-model-name (openai/gpt-oss-20b); llama.cpp ignores the model
+# field, so its fallback keeps the bare gpt-oss-20b.
+if oc get svc -n "$NAMESPACE" gpt-oss-20b-vllm >/dev/null 2>&1; then
+    MODEL_SVC=gpt-oss-20b-vllm
+    MODEL_SVC_PORT=80
+    DEFAULT_EVAL_MODEL_NAME=openai/gpt-oss-20b
+else
+    MODEL_SVC=llama-server
+    MODEL_SVC_PORT=8080
+    DEFAULT_EVAL_MODEL_NAME=gpt-oss-20b
+fi
+
+EVAL_MODEL_NAME="${EVAL_MODEL_NAME:-$DEFAULT_EVAL_MODEL_NAME}"
 DEFAULT_MODEL_URL="http://localhost:8080"
 BASE_MODEL_URL="${BASE_MODEL_URL:-$DEFAULT_MODEL_URL}"
 BASE_MODEL_NAME="${BASE_MODEL_NAME:-$EVAL_MODEL_NAME}"
@@ -59,26 +78,17 @@ cd "$evals_dir"
 UI_HOST="$(oc get route ui -n "$NAMESPACE" -o jsonpath='{.spec.host}')"
 echo "BFF via UI route: https://${UI_HOST}"
 
-# The model-server Service is cluster-internal: port-forward it locally
-# only when some consumer actually targets the default local endpoint
-# (an MCQ leg, or the RAGAS judge default, which follows the tuned URL).
-# Endpoints overridden via BASE_MODEL_URL / TUNED_MODEL_URL (e.g. a second
-# port-forward on another local port) bypass the port-forward entirely.
-# Real serving paths (cpu/gpu) expose the vLLM/KServe predictor; the
-# cpu-dev flag keeps the self-serve llama-server.
+# The model-server Service ($MODEL_SVC, detected above) is
+# cluster-internal: port-forward it locally only when some consumer
+# actually targets the default local endpoint (an MCQ leg, or the RAGAS
+# judge default, which follows the tuned URL). Endpoints overridden via
+# BASE_MODEL_URL / TUNED_MODEL_URL (e.g. a second port-forward on another
+# local port) bypass the port-forward entirely.
 needs_port_forward() {
     [ "$BASE_MODEL_URL" = "$DEFAULT_MODEL_URL" ] ||
         [ "$TUNED_MODEL_URL" = "$DEFAULT_MODEL_URL" ] ||
         [ "${EVAL_MODEL_API_URL:-}" = "$DEFAULT_MODEL_URL/v1" ]
 }
-
-if oc get svc -n "$NAMESPACE" gpt-oss-20b-vllm >/dev/null 2>&1; then
-    MODEL_SVC=gpt-oss-20b-vllm
-    MODEL_SVC_PORT=80
-else
-    MODEL_SVC=llama-server
-    MODEL_SVC_PORT=8080
-fi
 
 if needs_port_forward; then
     oc port-forward -n "$NAMESPACE" "svc/${MODEL_SVC}" "8080:${MODEL_SVC_PORT}" >/dev/null 2>&1 &

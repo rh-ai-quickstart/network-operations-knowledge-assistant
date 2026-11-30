@@ -64,7 +64,7 @@ serving:
     # register). Set false for the plain S4/modelUrl path (CI does).
     modelRegistry:
       enabled: true
-      # -- Registered-model name for the CPU-path GGUF.
+      # -- Registered-model name for the cpu-dev-path GGUF.
       modelName: gpt-oss-20b-gguf
 
 # ─── Application components ─────────────────────────────────────
