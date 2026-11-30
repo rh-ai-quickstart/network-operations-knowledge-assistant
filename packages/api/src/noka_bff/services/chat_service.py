@@ -78,7 +78,8 @@ class ChatService:
                 return
             if verdict["flagged"]:
                 # Not persisted, not proxied to OGX. Guardrails itself is
-                # healthy (the canary passed), so deps report ok.
+                # healthy (the canary passed), so guardrails is not
+                # reported unavailable — model/vector-store still can be.
                 for event in self._blocked(checks):
                     yield event
                 return

@@ -27,9 +27,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # clients exist by startup time.
     yield
     # Both service clients own an httpx.AsyncClient; without a shutdown
-    # hook their connection pools were never released.
-    await app.state.ogx.aclose()
-    await app.state.guardrails.aclose()
+    # hook their connection pools were never released. try/finally so a
+    # failure closing one does not leak the other's pool.
+    try:
+        await app.state.ogx.aclose()
+    finally:
+        await app.state.guardrails.aclose()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

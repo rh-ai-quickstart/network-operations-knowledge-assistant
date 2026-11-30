@@ -290,6 +290,44 @@ def test_chat_blocks_flagged_user_message_without_persisting():
 
 
 @respx.mock
+def test_chat_fails_closed_when_guardrails_dies_after_canary():
+    # The canary passes but the message check itself errors — guardrails
+    # died mid-request. Chat must degrade gracefully (not crash the SSE
+    # stream), the message must not be proxied, and it must not be
+    # persisted: a benign followup in the same session must see a clean
+    # history with no trace of the dropped message.
+    from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
+
+    def respond(request):
+        text = json.loads(request.content)["messages"][0]["content"]
+        if text in (HEALTH_CANARY_TEXT, "benign followup"):
+            return Response(200, json={"status": "passed"})
+        raise httpx.ConnectError("guardrails died mid-request")
+
+    respx.post(GUARDRAILS_CHECK_URL).mock(side_effect=respond)
+    body = "\n".join(["data: [DONE]", ""])
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+    with _client_with_guardrails() as client:
+        dropped = client.post("/api/chat", json={"message": "IMSI is 123456789012345"})
+        # Nothing was proxied to OGX while moderation could not be enforced.
+        assert route.calls.call_count == 0
+        session_id = parse_sse(dropped.text)[0]["session_id"]
+        client.post("/api/chat", json={"message": "benign followup", "session_id": session_id})
+        sent = json.loads(route.calls.last.request.content)
+
+    events = parse_sse(dropped.text)
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "unavailable" in deltas[0]["text"].lower()
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["deps"] == {"status": "degraded", "unavailable": ["guardrails"]}
+    # The dropped message was never persisted: the followup's history
+    # holds only itself.
+    assert route.calls.call_count == 1
+    assert [m["role"] for m in sent["input"]] == ["system", "user"]
+    assert sent["input"][1]["content"] == "benign followup"
+
+
+@respx.mock
 def test_chat_omits_guardrails_flag_when_disabled(client):
     body = "\n".join(
         [
