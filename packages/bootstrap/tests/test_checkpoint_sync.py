@@ -8,6 +8,8 @@ from bootstrap.checkpoint_sync import (
     CheckpointGateError,
     CheckpointLineage,
     parse_gate_report,
+    promoted_checkpoints,
+    resolve_training_base,
     sync_checkpoint,
 )
 from bootstrap.mlflow_registry import MlflowRegistryError
@@ -313,8 +315,67 @@ def test_lineage_tags_carry_the_poc_step5_metadata():
         "training_algorithm": "osft",
         "training_data": "s3://noka-artifacts/sdg/sdg_output.jsonl",
         "training_samples": "1250",
+        "parent_checkpoint": "",
         "evaluation_score": "0.8234",
     }
+
+
+def test_lineage_tags_record_the_incremental_parent():
+    tags = CheckpointLineage(
+        base_model=BASE_MODEL,
+        training_data="s3://noka-artifacts/data/sdg_output.jsonl",
+        training_samples=300,
+        parent_checkpoint=f"s3://{BUCKET}/{PREFIX}",
+    ).to_tags(0.81)
+
+    assert tags["parent_checkpoint"] == f"s3://{BUCKET}/{PREFIX}"
+
+
+def stage_checkpoint(client: FakeS3Client, name: str, complete: bool = True) -> None:
+    """Stage a promoted (or partial, when complete=False) checkpoint in S4."""
+    prefix = f"models/{BASE_MODEL}/osft/{name}"
+    client._put(BUCKET, f"{prefix}/model.safetensors", b"weights")
+    if complete:
+        client._put(BUCKET, f"{prefix}/_complete", b"")
+
+
+def test_promoted_checkpoints_lists_only_complete_ones():
+    client = FakeS3Client()
+    stage_checkpoint(client, "osft-20261130-1200")
+    stage_checkpoint(client, "osft-20261201-0900")
+    # A partial upload (job died mid-staging) must not be resumable from.
+    stage_checkpoint(client, "osft-20261202-1500", complete=False)
+
+    assert promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client) == [
+        "osft-20261130-1200",
+        "osft-20261201-0900",
+    ]
+
+
+def test_promoted_checkpoints_empty_when_chain_is_empty():
+    client = FakeS3Client()
+
+    assert promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client) == []
+
+
+def test_resolve_training_base_reuses_previous_checkpoint():
+    client = FakeS3Client()
+    stage_checkpoint(client, "osft-20261130-1200")
+    stage_checkpoint(client, "osft-20261201-0900")
+
+    training_base = resolve_training_base(BASE_MODEL, settings=make_settings(), client=client)
+
+    assert training_base.incremental is True
+    assert training_base.source == f"s3://{BUCKET}/models/{BASE_MODEL}/osft/osft-20261201-0900"
+
+
+def test_resolve_training_base_falls_back_to_bare_model():
+    client = FakeS3Client()
+
+    training_base = resolve_training_base(BASE_MODEL, settings=make_settings(), client=client)
+
+    assert training_base.incremental is False
+    assert training_base.source == BASE_MODEL
 
 
 def test_parse_gate_report_returns_composite():

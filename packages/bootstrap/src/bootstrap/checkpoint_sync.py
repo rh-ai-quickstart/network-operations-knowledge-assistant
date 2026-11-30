@@ -7,6 +7,12 @@ passed, and every MLflow version it creates carries the lineage metadata
 step-5 checks demand: base model, training algorithm, training data,
 training samples, evaluation score.
 
+It is also the incremental-training seam (GAP-05): re-training on new
+corpus documents starts from the previous promoted checkpoint, not the
+base model. ``resolve_training_base`` finds that checkpoint in S4 and
+``CheckpointLineage.parent_checkpoint`` records the chain so every MLflow
+version states which checkpoint it was trained from.
+
 The checkpoint producer (in-cluster OSFT TrainJob, GAP-12) and the
 in-cluster gate run (GAP-11/14) remain separate work; this module is the
 library those deferred pieces will invoke.
@@ -38,6 +44,9 @@ class CheckpointLineage:
     training_algorithm: str = DEFAULT_TRAINING_ALGORITHM
     training_data: str = ""
     training_samples: int = 0
+    # S3 URL of the checkpoint this run resumed from (GAP-05 incremental
+    # chain); empty means the run trained from the base model directly.
+    parent_checkpoint: str = ""
 
     def to_tags(self, evaluation_score: float) -> dict[str, str]:
         """Lineage as string tags, with the gate's composite score attached."""
@@ -46,8 +55,22 @@ class CheckpointLineage:
             "training_algorithm": self.training_algorithm,
             "training_data": self.training_data,
             "training_samples": str(self.training_samples),
+            "parent_checkpoint": self.parent_checkpoint,
             "evaluation_score": f"{evaluation_score:.4f}",
         }
+
+
+@dataclass(frozen=True)
+class TrainingBase:
+    """Starting point of the next OSFT run (GAP-05 incremental refresh).
+
+    ``source`` is the S3 URL of the previous promoted checkpoint when one
+    exists, or the bare base-model id when the chain is empty — the value
+    a training job passes wherever it takes its starting weights.
+    """
+
+    source: str
+    incremental: bool
 
 
 def checkpoint_s3_prefix(base_model: str, checkpoint_name: str) -> str:
@@ -149,4 +172,58 @@ def _register_mlflow(lineage: CheckpointLineage, source: str, evaluation_score: 
     version = register_model_version(name=name, source=source, tags=tags)
     logger.info(
         "registered MLflow model %s version %s -> %s (lineage %s)", name, version, source, tags
+    )
+
+
+def promoted_checkpoints(
+    base_model: str, settings: S4Settings | None = None, client=None
+) -> list[str]:
+    """Names of the promoted (complete) OSFT checkpoints of ``base_model``.
+
+    Promoted means staged by ``sync_checkpoint``: the completion marker is
+    present, so the checkpoint passed the eval gate. Names are returned
+    oldest-first and must sort chronologically — timestamped names
+    (e.g. ``osft-20261201-0234``) satisfy this by construction.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    parent_prefix = checkpoint_s3_prefix(base_model, "")
+    listed = client.list_objects_v2(Bucket=settings.bucket, Prefix=parent_prefix).get(
+        "Contents", []
+    )
+    names = {entry["Key"][len(parent_prefix) :].split("/")[0] for entry in listed}
+    return sorted(
+        name
+        for name in names
+        if f"{parent_prefix}{name}/{COMPLETE_MARKER}" in {entry["Key"] for entry in listed}
+    )
+
+
+def latest_promoted_checkpoint(
+    base_model: str, settings: S4Settings | None = None, client=None
+) -> str | None:
+    """Name of the newest promoted OSFT checkpoint, or None when the chain is empty."""
+    checkpoints = promoted_checkpoints(base_model, settings=settings, client=client)
+    return checkpoints[-1] if checkpoints else None
+
+
+def resolve_training_base(
+    base_model: str, settings: S4Settings | None = None, client=None
+) -> TrainingBase:
+    """Where the next OSFT run on new corpus documents starts from (GAP-05).
+
+    Reuses the previous promoted checkpoint when the chain is non-empty
+    (incremental refresh), and falls back to the bare base-model id for
+    the first run. Pass ``TrainingBase.source`` wherever the training job
+    takes its starting weights, and mirror it into
+    ``CheckpointLineage.parent_checkpoint`` at promotion time.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    latest = latest_promoted_checkpoint(base_model, settings=settings, client=client)
+    if latest is None:
+        return TrainingBase(source=base_model, incremental=False)
+    return TrainingBase(
+        source=f"s3://{settings.bucket}/{checkpoint_s3_prefix(base_model, latest)}",
+        incremental=True,
     )
