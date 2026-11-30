@@ -32,6 +32,10 @@ SERVING_DEVICE ?= cpu # cpu | gpu (gpu adds -f chart/values-gpu.yaml)
 HELM_SET ?=
 CREATE_NAMESPACE ?= --create-namespace
 
+# -- Chat smoke budget (seconds); keep >= bff.modelTimeoutSeconds so the
+# smoke curl does not cut the stream before the BFF's own model timeout.
+CHAT_SMOKE_TIMEOUT ?= 300
+
 
 PY_PACKAGES := packages/api packages/bootstrap packages/evals
 UI_PACKAGE := noka-ui
@@ -199,7 +203,7 @@ verify-deploy:
 	OGX_HOST=$$(oc get route ogx-ai -n $(NAMESPACE) -o jsonpath='{.spec.host}'); \
 	curl -sf "https://$$OGX_HOST/v1/health"; echo; \
 	echo "== chat smoke test =="; \
-	CHAT=$$(curl -sf --max-time 240 -N -X POST "https://$$UI_HOST/api/chat" \
+	CHAT=$$(curl -sf --max-time $(CHAT_SMOKE_TIMEOUT) -N -X POST "https://$$UI_HOST/api/chat" \
 		-H 'Content-Type: application/json' \
 		-d '{"message":"A cell site reports SITE_DOWN with three correlated alarms in five minutes. What is the triage procedure?"}'); \
 	echo "$$CHAT" | head -c 400; echo; \
