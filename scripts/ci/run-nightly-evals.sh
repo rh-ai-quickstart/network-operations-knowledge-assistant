@@ -5,6 +5,8 @@
 # Run via `make evals-run` from the repo root. Prerequisites:
 #   - oc logged in to the cluster holding the release
 #   - NAMESPACE (required), HELM_RELEASE (default: noka)
+#   - helm logged in to the same cluster (reads the release's values to
+#     detect the deployed serving stack)
 #   - HF_TOKEN in the environment (read scope) for the GSMA/ot-lite
 #     dataset pull done by lm-eval
 # Consumed by the eval harness:
@@ -31,21 +33,47 @@ set -euo pipefail
 NAMESPACE="${NAMESPACE:?NAMESPACE must be set}"
 HELM_RELEASE="${HELM_RELEASE:-noka}"
 
-# Which model-server Service the release exposes: the real serving paths
-# (cpu/gpu) serve the vLLM/KServe predictor as gpt-oss-20b-vllm (port 80);
-# the cpu-dev flag keeps the self-serve llama-server (port 8080). vLLM
-# validates the requested model name on every call (404 on mismatch), so
-# the default eval model id must follow the deployed stack's
-# --served-model-name (openai/gpt-oss-20b); llama.cpp ignores the model
-# field, so its fallback keeps the bare gpt-oss-20b.
-if oc get svc -n "$NAMESPACE" gpt-oss-20b-vllm >/dev/null 2>&1; then
-    MODEL_SVC=gpt-oss-20b-vllm
-    MODEL_SVC_PORT=80
-    DEFAULT_EVAL_MODEL_NAME=openai/gpt-oss-20b
-else
-    MODEL_SVC=llama-server
-    MODEL_SVC_PORT=8080
-    DEFAULT_EVAL_MODEL_NAME=gpt-oss-20b
+# Which model-server Service the release exposes, resolved from the
+# release itself — NOT from a namespace-wide Service probe: a cpu/gpu
+# release and a cpu-dev release render disjoint Service sets, so two
+# releases can share a namespace and a probe would silently target the
+# other release's stack. The real serving paths (cpu/gpu) serve the
+# vLLM/KServe predictor as gpt-oss-20b-vllm (port 80); the cpu-dev flag
+# keeps the self-serve llama-server (port 8080). vLLM validates the
+# requested model name on every call (404 on mismatch), so the default
+# eval model id must follow the deployed stack's --served-model-name
+# (openai/gpt-oss-20b); llama.cpp ignores the model field, so its
+# fallback keeps the bare gpt-oss-20b. helm is already a prerequisite of
+# every deploy target that produced the release.
+if ! RELEASE_VALUES="$(helm get values "$HELM_RELEASE" -n "$NAMESPACE" -a -o json)"; then
+    echo "ERROR: cannot read Helm release ${HELM_RELEASE} in namespace ${NAMESPACE} — is the release deployed?" >&2
+    exit 1
+fi
+SERVING_DEVICE="$(printf '%s' "$RELEASE_VALUES" | python3 -c \
+    'import json,sys; print(json.load(sys.stdin).get("serving",{}).get("device","cpu"))')"
+case "$SERVING_DEVICE" in
+    cpu|gpu)
+        MODEL_SVC=gpt-oss-20b-vllm
+        MODEL_SVC_PORT=80
+        DEFAULT_EVAL_MODEL_NAME=openai/gpt-oss-20b
+        ;;
+    cpu-dev)
+        MODEL_SVC=llama-server
+        MODEL_SVC_PORT=8080
+        DEFAULT_EVAL_MODEL_NAME=gpt-oss-20b
+        ;;
+    *)
+        echo "ERROR: release ${HELM_RELEASE} has unsupported serving.device '${SERVING_DEVICE}'" >&2
+        exit 1
+        ;;
+esac
+# Fail early and loudly (not at the first eval request) when the expected
+# Service is missing; re-run oc with stderr shown so an auth failure is
+# distinguishable from a plain NotFound.
+if ! oc get svc -n "$NAMESPACE" "$MODEL_SVC" >/dev/null 2>&1; then
+    echo "ERROR: expected Service ${MODEL_SVC} (serving.device=${SERVING_DEVICE}) not found in namespace ${NAMESPACE}:" >&2
+    oc get svc -n "$NAMESPACE" "$MODEL_SVC" >&2 || true
+    exit 1
 fi
 
 EVAL_MODEL_NAME="${EVAL_MODEL_NAME:-$DEFAULT_EVAL_MODEL_NAME}"

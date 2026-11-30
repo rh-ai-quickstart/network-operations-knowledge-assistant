@@ -9,6 +9,8 @@ flowchart TB
   BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, fine-tuned GPT OSS 20B"}}
   OGX -->|"OpenAI chat/completions 🔒"| CPUSERV
   OGX -->|"OpenAI chat/completions 🔒"| GPUSERV
+  DEV["Generation Serving CPU dev — llama.cpp llama-server, GPT OSS 20B GGUF (cpu-dev flag)"]
+  BFF -.->|"OpenAI chat/completions (cpu-dev flag only)"| DEV
 
   S4{{"Object Storage — S4-backed S3 (aws-compatible-storage)"}}
   S4 -->|"S3 demo corpus 🔒"| ING{{"Document Ingestion — Docling parse, chunking, embedding"}}
@@ -16,7 +18,7 @@ flowchart TB
 
   BOOT["Bootstrap / Artifact Fetch — Python script"]
   BOOT -->|"S3 🔒"| S4
-  BOOT -->|"pre-converted fine-tuned GGUF checkpoint (cpu-dev flag)"| CPUSERV
+  BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| DEV
   BOOT -->|"eval fixtures"| EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
 
   S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub Workbench notebook, gpt-oss-120b teacher via vLLM TP2"]

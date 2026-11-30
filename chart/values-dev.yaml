@@ -28,6 +28,9 @@ ogx-ai:
     noka-llm:
       # llama-server Service rendered by this chart. The llama.cpp
       # context window (serving.cpu.ctxSize) is 8192: keep the
-      # completion budget well under it (subchart default).
+      # completion budget well under it. The value matches the
+      # subchart's current default on purpose — pinned here so a
+      # subchart upgrade that raises the default cannot silently
+      # push the dev path past the context window.
       url: http://llama-server:8080/v1
       maxTokens: 4096

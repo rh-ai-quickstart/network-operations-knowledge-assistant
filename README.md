@@ -55,6 +55,8 @@ flowchart TB
   BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, fine-tuned GPT OSS 20B"}}
   OGX -->|"OpenAI chat/completions 🔒"| CPUSERV
   OGX -->|"OpenAI chat/completions 🔒"| GPUSERV
+  DEV["Generation Serving CPU dev — llama.cpp llama-server, GPT OSS 20B GGUF (cpu-dev flag)"]
+  BFF -.->|"OpenAI chat/completions (cpu-dev flag only)"| DEV
 
   S4{{"Object Storage — S4-backed S3 (aws-compatible-storage)"}}
   S4 -->|"S3 demo corpus 🔒"| ING{{"Document Ingestion — Docling parse, chunking, embedding"}}
@@ -62,7 +64,7 @@ flowchart TB
 
   BOOT["Bootstrap / Artifact Fetch — Python script"]
   BOOT -->|"S3 🔒"| S4
-  BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| CPUSERV
+  BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| DEV
   BOOT -->|"eval fixtures"| EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
 
   S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub Workbench notebook, gpt-oss-120b teacher via vLLM TP2"]
@@ -115,7 +117,7 @@ The runtime answer path is the left column: the user reaches the React chat UI t
 - Storage: 30 GiB persistent model-cache PVC (holds the ~13 GB GPT-OSS 20B snapshot across restarts) plus 10 GiB ephemeral scratch
 
 **LLM — CPU dev flag (`SERVING_DEVICE=cpu-dev`, llama.cpp):**
-- CPU: 2 vCPU (request) / 8 vCPU (limit)
+- CPU: 1 vCPU (request) / 4 vCPU (limit)
 - Memory: 12 GiB (request) / 16 GiB (limit)
 - Storage: 25 GiB shared volume for the GGUF checkpoint
 
@@ -288,7 +290,7 @@ To remove the deployment:
 
 GPT-OSS 20B (MXFP4, ~13 GB weights). On the GPU path it is served by vLLM 0.11.x behind a KServe `InferenceService` (rawDeployment mode, 32768-token context) and on the CPU path (the chart default) by the vLLM CPU ServingRuntime behind the same KServe `InferenceService` (8192-token context) — both downloaded once to a persistent 30 Gi `model-cache` PVC. The dev flag (`cpu-dev`) instead serves the pre-converted GGUF checkpoint with llama.cpp's `llama-server` in a 16 Gi pod. The model id is registered in the OGX orchestrator as `noka-llm/openai/gpt-oss-20b` and in the platform MLflow registry with its S3 artifact source.
 
-**CPU-path model source.** The GGUF is resolved through the platform MLflow model registry (registered model `gpt-oss-20b-gguf`, `serving.cpu.modelRegistry.modelName`): the bootstrap job looks up the highest registered version, takes its `s3://` source, and fetches the object onto the shared models volume — skipping the download entirely when the local file already matches (ETag check). On a fresh cluster with an empty registry, the first deploy self-stages once: the job downloads the GGUF from `serving.cpu.modelUrl`, uploads it to S4, and registers the version, so every later deploy resolves it from the registry. Set `serving.cpu.modelRegistry.enabled=false` for the plain S4/`modelUrl` path (the Kind CI overlay does — it has no platform MLflow).
+**cpu-dev-path model source.** The GGUF is resolved through the platform MLflow model registry (registered model `gpt-oss-20b-gguf`, `serving.cpu.modelRegistry.modelName`): the bootstrap job looks up the highest registered version, takes its `s3://` source, and fetches the object onto the shared models volume — skipping the download entirely when the local file already matches (ETag check). On a fresh cluster with an empty registry, the first deploy self-stages once: the job downloads the GGUF from `serving.cpu.modelUrl`, uploads it to S4, and registers the version, so every later deploy resolves it from the registry. Set `serving.cpu.modelRegistry.enabled=false` for the plain S4/`modelUrl` path (the Kind CI overlay does — it has no platform MLflow).
 
 **Serving a different model.** `make deploy MODEL_URL=https://.../other.gguf` (or `MODEL_URL` in `.env`) switches the served GGUF: the shared-volume path, the S4 key, and the MLflow registry name all derive from the URL's filename, so the new model stages and registers under its own name (`other`) instead of mixing versions into the default `gpt-oss-20b-gguf` entry. `MODEL_NAME` overrides the derived registry name.
 
@@ -318,7 +320,7 @@ User-facing configuration lives in `.env` (see `.env.example`) and is picked up 
 | `NAMESPACE` | Makefile | Target namespace (default `noka-ofridman`) |
 | `SERVING_DEVICE` | Makefile | `cpu` (vLLM CPU + KServe, default), `gpu` (vLLM GPU + KServe, layers `chart/values-gpu.yaml`), or `cpu-dev` (self-serve llama.cpp, layers `chart/values-dev.yaml`) |
 | `HF_TOKEN` | Makefile | Optional HuggingFace token, passed as `serving.hfToken` at deploy time; only needed for gated models |
-| `MODEL_URL` | Makefile | CPU path: GGUF to serve — path, S4 key, and MLflow registry name derive from the filename |
+| `MODEL_URL` | Makefile | cpu-dev path: GGUF to serve — path, S4 key, and MLflow registry name derive from the filename |
 | `MODEL_NAME` | Makefile | Optional override of the MLflow registered-model name derived from `MODEL_URL` |
 | `VITE_API_BASE_URL` | UI | BFF base URL for local dev; leave empty in-cluster (same-origin `/api`) |
 | `OGX_BASE_URL` | BFF | OGX orchestrator endpoint (set in-cluster by Helm) |
