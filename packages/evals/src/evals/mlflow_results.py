@@ -7,7 +7,8 @@ seam: given an experiment name, fetch the metrics of its latest finished
 run.
 
 Speaks the same platform-MLflow protocol as the bootstrap registry client
-(``bootstrap.mlflow_registry``): ``Authorization: Bearer <SA JWT>``,
+(``bootstrap.mlflow_registry``): ``Authorization: Bearer <SA JWT>`` (from
+``MLFLOW_TRACKING_TOKEN``, falling back to the service-account token file),
 ``X-MLFLOW-WORKSPACE: <namespace>`` on every request, the ``/mlflow``
 static prefix on the tracking URL, and a per-connection CA from
 ``MLFLOW_CA_FILE`` (never ``SSL_CERT_FILE``, which would poison every
@@ -60,6 +61,16 @@ class MlflowEvalsClient:
             verify=_ssl_context(ca_file),
         )
 
+    def close(self) -> None:
+        """Close the underlying HTTP client (also a context manager)."""
+        self._client.close()
+
+    def __enter__(self) -> "MlflowEvalsClient":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
     def latest_run_metrics(self, experiment_name: str) -> dict[str, float]:
         """Metrics of the most recent FINISHED run in ``experiment_name``.
 
@@ -69,9 +80,10 @@ class MlflowEvalsClient:
         and the result window cannot be filled with non-finished runs.
         """
         experiment_id = self._experiment_id(experiment_name)
-        response = self._post(
+        response = self._request(
+            "POST",
             RUNS_SEARCH,
-            {
+            json_body={
                 "experiment_ids": [experiment_id],
                 "max_results": MAX_RUNS_PER_SEARCH,
                 "filter": FINISHED_RUN_FILTER,
@@ -84,15 +96,26 @@ class MlflowEvalsClient:
         raise MlflowResultsError(f"no finished run in experiment {experiment_name!r}")
 
     def _experiment_id(self, experiment_name: str) -> str:
-        response = self._post(EXPERIMENT_BY_NAME, {"experiment_name": experiment_name})
+        # experiments/get-by-name is a GET-only route in MLflow's service
+        # registration; POSTing it fails with HTTP 405 on a real server.
+        response = self._request(
+            "GET", EXPERIMENT_BY_NAME, params={"experiment_name": experiment_name}
+        )
         experiment = response.get("experiment") or {}
         experiment_id = experiment.get("experiment_id")
         if not experiment_id:
             raise MlflowResultsError(f"MLflow experiment not found: {experiment_name!r}")
         return experiment_id
 
-    def _post(self, path: str, body: dict) -> dict:
-        request = httpx.Request("POST", f"{self._base_url}{path}", json=body)
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict | None = None,
+        params: dict | None = None,
+    ) -> dict:
+        request = httpx.Request(method, f"{self._base_url}{path}", json=json_body, params=params)
         request.headers["Authorization"] = f"Bearer {self._token}"
         request.headers["X-MLFLOW-WORKSPACE"] = self._workspace
         try:
@@ -118,6 +141,12 @@ class MlflowEvalsClient:
                 "MLFLOW_TRACKING_URI and MLFLOW_WORKSPACE are both required "
                 "to read eval results from MLflow"
             )
+        if not _load_token():
+            raise MlflowResultsError(
+                "a token is required to read eval results from MLflow: set "
+                "MLFLOW_TRACKING_TOKEN or run where the service-account token "
+                "file is mounted"
+            )
         return cls(
             tracking_uri,
             workspace,
@@ -134,9 +163,12 @@ def _metrics_by_name(run: dict) -> dict[str, float]:
     Metric metrics``); a plain dict is tolerated as an alternate shape.
     """
     metrics = run.get("data", {}).get("metrics", [])
-    if isinstance(metrics, dict):
-        return {key: float(value) for key, value in metrics.items()}
-    return {metric["key"]: float(metric["value"]) for metric in metrics}
+    try:
+        if isinstance(metrics, dict):
+            return {key: float(value) for key, value in metrics.items()}
+        return {metric["key"]: float(metric["value"]) for metric in metrics}
+    except (KeyError, TypeError, ValueError) as error:
+        raise MlflowResultsError(f"malformed metric entry in MLflow run: {error!r}") from error
 
 
 def gate_inputs_from_metrics(metrics: dict[str, float]) -> tuple[float, dict[str, float]]:
@@ -144,8 +176,9 @@ def gate_inputs_from_metrics(metrics: dict[str, float]) -> tuple[float, dict[str
 
     Metric names may carry a task/provider prefix (EvalHub jobs log
     ``<prefix>/<metric>``, e.g. ``telecom_qa/acc`` or ``ragas/faithfulness``);
-    the bare name after the last ``/`` is what is matched, falling back to
-    the full name. MCQ accuracy keeps the file-mode loader's semantics:
+    the bare name after the last ``/`` is what is matched (an unprefixed
+    name is its own bare name). MCQ accuracy keeps the file-mode loader's
+    semantics:
     each task (prefix) contributes one accuracy — lm-eval key precedence
     (``acc,none`` then ``acc``) applies per task — and the per-task values
     are averaged, so a run mixing both key families counts every task.

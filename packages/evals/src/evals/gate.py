@@ -37,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.experiment:
+        if args.ragas:
+            parser.error("--ragas applies to file mode only; not valid with --experiment")
         accuracy, ragas_scores = _mlflow_inputs(args.experiment)
     else:
         if not args.ragas:
@@ -54,7 +56,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _mlflow_inputs(experiment: str) -> tuple[float, dict[str, float]]:
-    metrics = MlflowEvalsClient.from_env().latest_run_metrics(experiment)
+    with MlflowEvalsClient.from_env() as client:
+        metrics = client.latest_run_metrics(experiment)
     return gate_inputs_from_metrics(metrics)
 
 

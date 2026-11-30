@@ -39,6 +39,12 @@ def test_experiment_mode_reads_latest_mlflow_run(result_files, monkeypatch):
     _, _, report = result_files
 
     class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
         def latest_run_metrics(self, experiment_name):
             assert experiment_name == "noka-evals"
             return {"acc": 0.6, **{name: 0.8 for name in RAGAS_METRICS}}
@@ -56,6 +62,12 @@ def test_experiment_mode_fails_below_threshold(result_files, monkeypatch):
     _, _, report = result_files
 
     class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
         def latest_run_metrics(self, experiment_name):
             return {"acc": 0.0, **{name: 0.0 for name in RAGAS_METRICS}}
 
@@ -69,3 +81,9 @@ def test_input_modes_are_mutually_exclusive(result_files):
     lm_eval, ragas, _ = result_files
     with pytest.raises(SystemExit):
         gate.main(["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "x"])
+
+
+def test_experiment_mode_rejects_ragas_flag(result_files):
+    _, ragas, _ = result_files
+    with pytest.raises(SystemExit):
+        gate.main(["--experiment", "noka-evals", "--ragas", str(ragas)])

@@ -1,6 +1,8 @@
 """Tests for the MLflow results reader (promotion gate, MLflow input mode)."""
 
 import json
+import ssl
+from pathlib import Path
 
 import httpx
 import pytest
@@ -30,7 +32,10 @@ def experiment_handler(runs_for_search):
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments/get-by-name"):
-            assert json.loads(request.content) == {"experiment_name": "noka-evals"}
+            # experiments/get-by-name is a GET-only route (MLflow registers it
+            # with method GET only); the name travels as a query parameter.
+            assert request.method == "GET"
+            assert dict(request.url.params) == {"experiment_name": "noka-evals"}
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
         return search_response(runs_for_search)
 
@@ -64,6 +69,7 @@ def test_latest_run_metrics_returns_latest_finished_run():
     def handler(request: httpx.Request) -> httpx.Response:
         seen_requests.append(request)
         if request.url.path.endswith("/experiments/get-by-name"):
+            assert request.method == "GET"
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
         body = json.loads(request.content)
         assert body["experiment_ids"] == [EXPERIMENT_ID]
@@ -139,7 +145,18 @@ def test_latest_run_metrics_wraps_non_json_body():
 def test_from_env_requires_both_env_vars(monkeypatch):
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
     monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "test-token")
     with pytest.raises(MlflowResultsError, match="MLFLOW_TRACKING_URI and MLFLOW_WORKSPACE"):
+        MlflowEvalsClient.from_env()
+
+
+def test_from_env_requires_a_token(monkeypatch):
+    # A missing token must fail fast here, not as an opaque HTTP 401 later.
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    monkeypatch.setattr(mlflow_results, "SA_TOKEN_FILE", Path("/nonexistent-serviceaccount-token"))
+    with pytest.raises(MlflowResultsError, match="a token is required"):
         MlflowEvalsClient.from_env()
 
 
@@ -148,13 +165,14 @@ def test_from_env_appends_mlflow_prefix_and_reads_a_run(monkeypatch):
     # and the resulting client must complete a full experiment read.
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
     monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "test-token")
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path.startswith("/mlflow/api/2.0/mlflow/")
         return experiment_handler([finished_run({"acc": 0.7})])(request)
 
-    client = MlflowEvalsClient.from_env(transport=httpx.MockTransport(handler))
-    assert client.latest_run_metrics("noka-evals") == {"acc": pytest.approx(0.7)}
+    with MlflowEvalsClient.from_env(transport=httpx.MockTransport(handler)) as client:
+        assert client.latest_run_metrics("noka-evals") == {"acc": pytest.approx(0.7)}
 
 
 def test_token_loaded_from_sa_file_and_stripped(monkeypatch, tmp_path):
@@ -181,6 +199,69 @@ def test_token_env_overrides_sa_file(monkeypatch, tmp_path):
         return experiment_handler([finished_run({"acc": 0.7})])(request)
 
     assert make_client(handler, token=None).latest_run_metrics("noka-evals")
+
+
+def test_latest_run_metrics_tolerates_dict_shaped_metrics():
+    # Alternate shape: data.metrics as a plain name→value dict.
+    run = {
+        "info": {"status": "FINISHED", "start_time": 1},
+        "data": {"metrics": {"acc": 0.6, "faithfulness": 0.8}},
+    }
+    assert make_client(experiment_handler([run])).latest_run_metrics("noka-evals") == {
+        "acc": pytest.approx(0.6),
+        "faithfulness": pytest.approx(0.8),
+    }
+
+
+def test_latest_run_metrics_wraps_malformed_metric_entries():
+    # A metric object missing its value must surface as MlflowResultsError,
+    # not a raw KeyError.
+    run = {
+        "info": {"status": "FINISHED", "start_time": 1},
+        "data": {"metrics": [{"key": "acc"}]},
+    }
+    with pytest.raises(MlflowResultsError, match="malformed metric entry"):
+        make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
+
+
+def test_ssl_context_uses_ca_file(tmp_path, monkeypatch):
+    # MLFLOW_CA_FILE must produce a CA-specific ssl context (never
+    # SSL_CERT_FILE, which would poison every other TLS client).
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("dummy")  # never parsed: create_default_context is stubbed
+    seen = {}
+    sentinel = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    def fake_create_default_context(*, cafile=None):
+        seen["cafile"] = cafile
+        return sentinel
+
+    monkeypatch.setattr(mlflow_results.ssl, "create_default_context", fake_create_default_context)
+    assert mlflow_results._ssl_context(str(ca_file)) is sentinel
+    assert seen["cafile"] == str(ca_file)
+    # The client accepts the CA-specific context as its verification setting.
+    with MlflowEvalsClient(BASE_URL, workspace="noka", token="t", ca_file=str(ca_file)):
+        pass
+
+
+def test_from_env_passes_ca_file(monkeypatch):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "test-token")
+    monkeypatch.setenv("MLFLOW_CA_FILE", "/tmp/custom-ca.pem")
+    seen = {}
+
+    def fake_ssl_context(ca_file):
+        seen["ca_file"] = ca_file
+        return True
+
+    monkeypatch.setattr(mlflow_results, "_ssl_context", fake_ssl_context)
+    MlflowEvalsClient.from_env()
+    assert seen["ca_file"] == "/tmp/custom-ca.pem"
+
+
+def test_ssl_context_defaults_to_builtin_verification():
+    assert mlflow_results._ssl_context(None) is True
 
 
 def test_gate_inputs_from_metrics_strips_prefixes():
