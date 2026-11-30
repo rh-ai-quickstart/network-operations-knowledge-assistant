@@ -90,9 +90,15 @@ def seed_corpus(
     store_files = ogx.list_store_files(store_id)
     attached = _completed_filenames(store_files)
 
-    ingest_sources = _ingest_sources(client, settings.bucket)
+    ingest_sources, listed_keys = _ingest_sources(client, settings.bucket)
+    prefixes = ", ".join(f"s3://{settings.bucket}/{prefix}/" for prefix in INGEST_S3_PREFIXES)
+    if listed_keys and not ingest_sources:
+        # Objects exist but none are ingestable — uploading more won't help.
+        raise SeedError(
+            f"found {listed_keys} object(s) under {prefixes} but none are markdown "
+            f"(supported extensions: {', '.join(INGESTED_EXTENSIONS)})"
+        )
     if not ingest_sources:
-        prefixes = ", ".join(f"s3://{settings.bucket}/{prefix}/" for prefix in INGEST_S3_PREFIXES)
         raise SeedError(
             f"no corpus objects under {prefixes} (run 'python -m bootstrap upload-corpus' first)"
         )
@@ -172,18 +178,22 @@ def _list_prefix_keys(client, bucket: str, prefix: str):
             return
 
 
-def _ingest_sources(client, bucket: str) -> dict[str, str]:
+def _ingest_sources(client, bucket: str) -> tuple[dict[str, str], int]:
     """Ingestable documents across the corpus prefixes.
 
-    Returns relative filename -> S3 key. Only markdown is ingestable
-    (see ``INGESTED_EXTENSIONS``); a document appearing under more than
-    one prefix with the same relative name is an error — the OGX chunk
-    identity is the relative name, so the prefixes would silently
-    supersede each other's chunks.
+    Returns (relative filename -> S3 key, number of listed keys). Only
+    markdown is ingestable (see ``INGESTED_EXTENSIONS``); a document
+    appearing under more than one prefix with the same relative name is
+    an error — the OGX chunk identity is the relative name, so the
+    prefixes would silently supersede each other's chunks. The key count
+    lets the caller tell "empty prefixes" from "objects exist but none
+    are ingestable".
     """
     sources: dict[str, str] = {}
+    listed_keys = 0
     for prefix in INGEST_S3_PREFIXES:
         for key in _list_prefix_keys(client, bucket, f"{prefix}/"):
+            listed_keys += 1
             if not key.endswith(INGESTED_EXTENSIONS):
                 logger.warning("skip (not markdown, unsupported yet): s3://%s/%s", bucket, key)
                 continue
@@ -194,7 +204,7 @@ def _ingest_sources(client, bucket: str) -> dict[str, str]:
                     f"map to the same document name {relative!r}: rename one of them"
                 )
             sources[relative] = key
-    return dict(sorted(sources.items()))
+    return dict(sorted(sources.items())), listed_keys
 
 
 def _seed_chunks(

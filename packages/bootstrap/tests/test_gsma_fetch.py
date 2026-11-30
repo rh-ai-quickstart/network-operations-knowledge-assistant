@@ -349,3 +349,77 @@ def test_tcc_rows_raises_on_a_malformed_payload():
 
     with pytest.raises(GsmaFetchError, match="malformed payload"):
         tcc_rows(5, session=MalformedSession())
+
+
+def test_fetch_gsma_rejects_a_mirror_yielding_no_documents():
+    """A zero-document mirror fetch must fail loudly, not exit 0."""
+    # Everything filtered out of the manifest (e.g. schema drift).
+    manifest = b'{"marked_path": "marked/EN/en_x/raw.md", "parse_status": "SKIPPED"}\n'
+    files = {("GSMA/etsi", "manifest.jsonl"): manifest}
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    with pytest.raises(GsmaFetchError, match="source 'etsi' yielded 0 documents"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["etsi"],
+            per_source_limit=5,
+            client=client,
+            hf=FakeHfReader(files),
+        )
+
+    assert client.put_calls == []
+
+
+def test_fetch_gsma_rejects_an_empty_tcc_first_page():
+    """A TCC rows API returning an empty first page must fail loudly."""
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    with pytest.raises(GsmaFetchError, match="source 'tcc' yielded 0 documents"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["tcc"],
+            per_source_limit=5,
+            client=client,
+            hf=FakeHfReader({}),
+            session=FakeRowsSession([]),
+        )
+
+    assert client.put_calls == []
+
+
+def test_fetch_gsma_allows_a_zero_limit_to_yield_nothing():
+    """limit=0 is the blessed empty fetch — unlike a zero-document drift."""
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    results = fetch_gsma(
+        settings=make_settings(),
+        sources=["tcc"],
+        per_source_limit=0,
+        client=client,
+        hf=FakeHfReader({}),
+        session=FakeRowsSession([]),
+    )
+
+    assert results == {}
+
+
+def test_store_documents_warns_on_empty_content(caplog):
+    """An empty document parses to zero chunks — say so instead of hiding it."""
+    rows = [{"identifier": "empty-doc", "text": ""}]
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    with caplog.at_level("WARNING", logger="bootstrap.gsma_fetch"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["tcc"],
+            per_source_limit=1,
+            client=client,
+            hf=FakeHfReader({}),
+            session=FakeRowsSession(rows),
+        )
+
+    assert "document tcc/empty-doc is empty" in caplog.text

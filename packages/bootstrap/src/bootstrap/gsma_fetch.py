@@ -194,12 +194,18 @@ def fetch_gsma(
     fetched: dict[str, str] = {}
     for name in requested:
         if name == TCC_SOURCE:
-            fetched.update(fetch_tcc(limit, client, settings.bucket, session=session))
+            source_results = fetch_tcc(limit, client, settings.bucket, session=session)
         elif name in mirrors:
-            fetched.update(fetch_mirror(name, mirrors[name], limit, hf, client, settings.bucket))
+            source_results = fetch_mirror(name, mirrors[name], limit, hf, client, settings.bucket)
         else:
             known = sorted([*mirrors, TCC_SOURCE])
             raise GsmaFetchError(f"unknown GSMA source {name!r} (expected one of {known})")
+        if limit > 0 and not source_results:
+            # A source that stores nothing while documents were requested is
+            # upstream drift (manifest schema change, mirror restructuring,
+            # empty rows page) — it must not exit 0 with a smaller corpus.
+            raise GsmaFetchError(f"source {name!r} yielded 0 documents (expected up to {limit})")
+        fetched.update(source_results)
     return fetched
 
 
@@ -241,6 +247,8 @@ def _store_documents(
     """Store documents under the corpus prefix; returns source/doc-id -> S3 key."""
     stored: dict[str, str] = {}
     for document_id, content in documents:
+        if not content:
+            logger.warning("document %s/%s is empty (parses to zero chunks)", source, document_id)
         if f"{source}/{document_id}" in stored:
             # Two documents of one source mapping to the same S3 key would
             # silently overwrite each other (e.g. duplicate TCC identifiers

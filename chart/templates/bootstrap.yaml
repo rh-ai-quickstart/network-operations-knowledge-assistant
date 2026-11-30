@@ -1,6 +1,8 @@
 # One-shot bootstrap: uploads the demo corpus (baked into the image) to S4;
-# on the cpu-dev path it also fetches pre-built artifacts (model GGUF) onto
-# the shared models volume. Runs as a Helm hook on install and upgrade.
+# when corpus.gsma.enabled it also fetches GSMA telecom-standards subsets
+# into the S4 corpus prefix; on the cpu-dev path it also fetches pre-built
+# artifacts (model GGUF) onto the shared models volume. Runs as a Helm hook
+# on install and upgrade.
 apiVersion: batch/v1
 kind: Job
 metadata:

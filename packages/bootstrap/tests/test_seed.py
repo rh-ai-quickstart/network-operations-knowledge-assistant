@@ -182,6 +182,20 @@ def test_seed_raises_on_empty_corpus_without_touching_ft_dataset(tmp_path):
     assert (BUCKET, FT_DATASET_KEY) not in s3.objects
 
 
+def test_seed_raises_when_objects_exist_but_none_are_markdown(tmp_path):
+    """The remedy for non-markdown objects is not 'run upload-corpus'."""
+    s3 = FakeS3Client()
+    s3.create_bucket(BUCKET)
+    s3._put(BUCKET, "corpus/ran/gnb.pdf", b"%PDF-1.4")
+
+    with pytest.raises(SeedError, match="none are markdown"):
+        seed_corpus(
+            settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
+        )
+
+    assert (BUCKET, FT_DATASET_KEY) not in s3.objects
+
+
 def test_seed_refuses_to_overwrite_ft_dataset_with_zero_rows(tmp_path):
     s3 = FakeS3Client()
     s3.create_bucket(BUCKET)

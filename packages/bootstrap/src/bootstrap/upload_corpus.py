@@ -23,7 +23,11 @@ RUNBOOK_GLOB = "*.md"
 
 
 def corpus_files(corpus_dir: str | Path) -> list[Path]:
-    """All runbook markdown files, including domain subdirectories."""
+    """All markdown files under the tree, including domain subdirectories.
+
+    Serves both ``upload-corpus`` (demo runbooks) and ``upload-documents``
+    (proprietary document trees).
+    """
     root = Path(corpus_dir)
     if not root.is_dir():
         # rglob on a missing directory silently yields nothing; an operator

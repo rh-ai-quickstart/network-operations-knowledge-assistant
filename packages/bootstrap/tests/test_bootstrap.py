@@ -309,6 +309,19 @@ def test_cli_upload_documents_uses_the_documents_prefix(tmp_path, monkeypatch):
     assert (BUCKET, "documents/core.md") in client.objects
 
 
+def test_cli_fetch_gsma_dispatches_and_prints_results(monkeypatch, capsys):
+    """``python -m bootstrap fetch-gsma`` wiring."""
+    import bootstrap.__main__ as main_module
+    from bootstrap.__main__ import main
+
+    monkeypatch.setattr(main_module, "fetch_gsma", lambda: {"etsi/en_x": "corpus/etsi/en_x.md"})
+
+    exit_code = main(["fetch-gsma"])
+
+    assert exit_code == 0
+    assert "etsi/en_x -> corpus/etsi/en_x.md" in capsys.readouterr().out
+
+
 def test_cli_rejects_unknown_and_malformed_commands():
     from bootstrap.__main__ import main
 
