@@ -1,6 +1,6 @@
 # One-shot bootstrap: uploads the demo corpus (baked into the image) to S4;
-# on the CPU path it also fetches pre-built artifacts (model GGUF) onto the
-# shared models volume. Runs as a Helm hook on install and upgrade.
+# on the cpu-dev path it also fetches pre-built artifacts (model GGUF) onto
+# the shared models volume. Runs as a Helm hook on install and upgrade.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -33,12 +33,12 @@ spec:
             - |
               set -e
               python -m bootstrap upload-corpus
-              {{- if eq .Values.serving.device "cpu" }}
+              {{- if eq .Values.serving.device "cpu-dev" }}
               python -m bootstrap fetch-artifacts || echo "no pre-built artifacts in S4 yet (llama-server will fall back to MODEL_URL)"
               {{- end }}
           env:
             {{- include "noka.s4Env" . | nindent 12 }}
-            {{- if eq .Values.serving.device "cpu" }}
+            {{- if eq .Values.serving.device "cpu-dev" }}
             - name: ARTIFACTS_DIR
               value: /artifacts
             # Where the served GGUF lands on the shared volume (relative
@@ -76,7 +76,7 @@ spec:
                   name: hf-token
                   key: HF_TOKEN
             {{- end }}
-          {{- if eq .Values.serving.device "cpu" }}
+          {{- if eq .Values.serving.device "cpu-dev" }}
           volumeMounts:
             - name: models
               mountPath: /artifacts
@@ -93,7 +93,7 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
-      {{- if eq .Values.serving.device "cpu" }}
+      {{- if eq .Values.serving.device "cpu-dev" }}
       volumes:
         - name: models
           persistentVolumeClaim:

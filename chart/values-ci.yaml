@@ -1,12 +1,14 @@
 # ═══════════════════════════════════════════════════════════════
 # CI overlay for Kind-based PR E2E (GitHub-hosted runners).
 #
-# Used only by `make helm-install-test`. Differences from the default
-# (CPU demo) values:
+# Used only by `make helm-install-test`, layered on chart/values-dev.yaml
+# (Kind has no OpenShift AI serving operators, so E2E runs the dev-flag
+# llama.cpp path; this overlay only adds runner sizing). Differences from
+# the dev-flag values:
 #   - No OpenShift Routes (Kind has no Route CRD) — tests run in-cluster
 #     via `helm test`.
 #   - No MLflow RBAC (no RHOAI platform MLflow on Kind; the model-sync
-#     hook is GPU-path-only and never renders here).
+#     hook is llm-service-path-only and never renders here).
 #   - A small public instruct GGUF (~470MB) instead of gpt-oss-20b
 #     (~13GB): GitHub runners have 16GB RAM and limited disk. Chat
 #     quality is not asserted in CI — the E2E checks wiring: deploy,

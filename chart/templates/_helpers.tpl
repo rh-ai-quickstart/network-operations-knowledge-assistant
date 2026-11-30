@@ -7,13 +7,13 @@
 {{- printf "%s/%s:%s" .root.Values.global.imageRegistry $component.image ($component.imageTag | default .root.Values.global.imageTag) -}}
 {{- end -}}
 
-{{/* True when the CPU serving path resolves its GGUF through the
-      platform MLflow model registry (serving.cpu.modelRegistry; needs
+{{/* True when the cpu-dev (llama-server) path resolves its GGUF through
+      the platform MLflow model registry (serving.cpu.modelRegistry; needs
       mlflow.enabled — the registry is the platform MLflow service).
       Emits "true" or empty (never the string "false", which if would
       treat as truthy). */}}
 {{- define "noka.cpuModelRegistry" -}}
-{{- if and (eq .Values.serving.device "cpu") .Values.mlflow.enabled .Values.serving.cpu.modelRegistry.enabled -}}
+{{- if and (eq .Values.serving.device "cpu-dev") .Values.mlflow.enabled .Values.serving.cpu.modelRegistry.enabled -}}
 true
 {{- end -}}
 {{- end -}}

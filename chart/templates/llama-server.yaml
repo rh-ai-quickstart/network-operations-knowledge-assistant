@@ -1,7 +1,11 @@
-{{- if eq .Values.serving.device "cpu" }}
-# CPU demo path: llama.cpp llama-server serving the gpt-oss-20b GGUF
-# (MXFP4). The GGUF comes from the shared models volume, populated by the
-# bootstrap fetch-artifacts job, or falls back to MODEL_URL download.
+{{- if eq .Values.serving.device "cpu-dev" }}
+# Development flag (serving.device: cpu-dev, chart/values-dev.yaml):
+# llama.cpp llama-server serving the gpt-oss-20b GGUF (MXFP4). Real
+# serving on every path is vLLM + KServe (llm-service subchart); this
+# self-serve stack exists for quick local iteration and the Kind CI E2E,
+# which have no OpenShift AI serving operators. The GGUF comes from the
+# shared models volume, populated by the bootstrap fetch-artifacts job,
+# or falls back to MODEL_URL download.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

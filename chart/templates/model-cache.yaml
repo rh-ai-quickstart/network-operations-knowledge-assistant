@@ -1,6 +1,7 @@
 {{- if index .Values "llm-service" "enabled" }}
 {{- /* Persistent HuggingFace download cache for the vLLM predictor
-       (GPU path). The subchart's vllm-home volume is an emptyDir, so
+       (real serving paths: CPU default and GPU). The subchart's
+       vllm-home volume is an emptyDir, so
        without this PVC every predictor restart would re-download the
        ~13GB model from HuggingFace. The predictor's model args append
        --download-dir /model-cache (argparse last-wins over the

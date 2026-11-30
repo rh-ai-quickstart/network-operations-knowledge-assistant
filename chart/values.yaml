@@ -2,11 +2,14 @@
 # ═══════════════════════════════════════════════════════════════
 # Network Operations Knowledge Assistant — chart values
 #
-# Device-keyed serving: the chart default is the CPU demo path
-# (serving.device: cpu, fully wired below). Deploy the GPU path with
-#   helm upgrade --install ... -f chart/values-gpu.yaml
-# (or make deploy SERVING_DEVICE=gpu). Both the base and the GPU
-# overlay render cleanly under `helm template`.
+# Device-keyed serving: every path used for real serving is vLLM +
+# KServe (llm-service subchart). The chart default is the CPU path
+# (serving.device: cpu — vLLM CPU ServingRuntime). Deploy the GPU
+# path with   helm upgrade --install ... -f chart/values-gpu.yaml
+# (or make deploy SERVING_DEVICE=gpu). The self-serve llama.cpp
+# stack is a development flag only: serving.device: cpu-dev via
+# chart/values-dev.yaml (local iteration / Kind CI — no KServe
+# needed). All three render cleanly under `helm template`.
 # ═══════════════════════════════════════════════════════════════
 
 global:
@@ -20,8 +23,10 @@ global:
 
 # ─── Serving (device-keyed) ────────────────────────────────────
 serving:
-  # -- "cpu" (llama.cpp llama-server) or "gpu" (vLLM + KServe via the
-  # llm-service subchart). Device-keyed values files switch everything.
+  # -- "cpu" (vLLM CPU ServingRuntime + KServe InferenceService — the
+  # chart default), "gpu" (vLLM GPU via values-gpu.yaml), or "cpu-dev"
+  # (self-serve llama.cpp llama-server via values-dev.yaml — local/dev
+  # flag, never used for real serving).
   device: cpu
   # -- Model id registered in OGX and served by the backend. On the GPU
   # path this is also the KServe InferenceService model id.
@@ -32,7 +37,8 @@ serving:
   # ungated). Only mounted into serving/ingestion pods, never the BFF or UI.
   hfToken: ""
 
-  # CPU path (llama.cpp llama-server, gpt-oss-20b GGUF MXFP4)
+  # CPU dev path (llama.cpp llama-server, gpt-oss-20b GGUF MXFP4).
+  # Rendered only when serving.device: cpu-dev (chart/values-dev.yaml).
   cpu:
     # -- Where the llama-server container expects the GGUF (shared volume).
     modelPath: /artifacts/models/gpt-oss-20b.gguf
@@ -68,10 +74,11 @@ bff:
   replicas: 1
   # -- OGX vector store name (the seed job creates it; OGX assigns the id)
   ogxVectorStoreName: noc-corpus
-  # -- Health URL of the model server probed by GET /api/status. CPU default
-  # points at the llama-server Service; values-gpu.yaml repoints it at the
-  # vLLM/KServe predictor.
-  modelHealthUrl: http://llama-server:8080/health
+  # -- Health URL of the model server probed by GET /api/status. Both real
+  # serving paths (cpu/gpu) point at the vLLM/KServe predictor Service
+  # rendered by the llm-service subchart; values-dev.yaml repoints it at
+  # the llama-server Service.
+  modelHealthUrl: http://gpt-oss-20b-vllm:80/health
   # -- BFF timeout (seconds) for a full OGX chat completion. CPU-served
   # models generate at single-digit tokens/s: a RAG prompt (~350 tokens)
   # plus a few hundred answer tokens runs well past the BFF's 60s code
@@ -174,12 +181,17 @@ ogx-ai:
     enabled: true
   models:
     # Custom model key: registered in OGX as remote::vllm provider.
-    # CPU default points at the llama-server Service rendered by this
-    # chart; values-gpu.yaml repoints it at the llm-service InferenceService.
+    # Both real serving paths (cpu/gpu) point at the llm-service
+    # InferenceService Service; values-dev.yaml repoints it at the
+    # llama-server Service.
     noka-llm:
       id: openai/gpt-oss-20b
       enabled: true
-      url: http://llama-server:8080/v1
+      url: http://gpt-oss-20b-vllm:80/v1
+      # OGX derives the vLLM completion cap as max_tokens minus prompt
+      # tokens; must stay <= the vLLM --max-model-len (llm-service args
+      # below). The GPU overlay raises both to 32768.
+      maxTokens: 8192
   # The image's HOME is /opt/app-root/src, but the subchart mounts the
   # writable dirs elsewhere (cache emptyDir at /.cache, ogx-ai-data PVC
   # at /.llama). Redirect the three path-resolving envs so the
@@ -244,10 +256,17 @@ aws-compatible-storage:
     data:
       size: 20Gi
 
-# ─── Subchart: llm-service (GPU path only) ──────────────────────
+# ─── Subchart: llm-service (vLLM + KServe — real serving paths) ──
+# The chart default is the vLLM CPU ServingRuntime + KServe
+# InferenceService (device: cpu, image from the subchart's cpu
+# deviceConfig); values-gpu.yaml flips device to gpu. One serving
+# technology, operator-managed, for anything beyond local development.
+# The self-serve llama.cpp stack never runs here — it is dev-flag only
+# (serving.device: cpu-dev, chart/values-dev.yaml disables this
+# subchart).
 llm-service:
-  enabled: false # enabled by values-gpu.yaml
-  device: gpu
+  enabled: true # disabled only by the dev overlay (values-dev.yaml) and CI
+  device: cpu
   rawDeploymentMode: true
   secret:
     enabled: false # gpt-oss-20b is ungated; no HF token needed for serving
@@ -290,22 +309,10 @@ llm-service:
       id: openai/gpt-oss-20b
       enabled: true
       # Ephemeral scratch only — the model weights download to the
-      # model-cache PVC, not the pod's writable layer.
+      # model-cache PVC, not the pod's writable layer. gpt-oss-20b is
+      # safetensors (MXFP4): vLLM pulls it from HuggingFace, the same
+      # artifact the GPU path serves (no GGUF conversion involved).
       storageSize: 10Gi
-      # GPU nodes on the target cluster carry NoSchedule taints keyed by
-      # instance family (g5-gpu = A10G, g6e-gpu = L40S); the subchart's
-      # default toleration only covers nvidia.com/gpu. Tolerate all three
-      # so the predictor can land on any free GPU node.
-      tolerations:
-        - key: nvidia.com/gpu
-          effect: NoSchedule
-          operator: Exists
-        - key: g5-gpu
-          effect: NoSchedule
-          operator: Exists
-        - key: g6e-gpu
-          effect: NoSchedule
-          operator: Exists
       args:
         - --tool-call-parser
         - openai
@@ -313,21 +320,22 @@ llm-service:
         # Context window served by vLLM. OGX derives the completion cap it
         # sends as provider max_tokens minus prompt tokens, so the effective
         # total (prompt + completion) equals the maxTokens budget — this must
-        # be at least that budget (see ogx-ai.models.noka-llm.maxTokens in
-        # values-gpu.yaml). The 8k default left no room for generation once
-        # file-search results inflated RAG prompts past ~7k tokens.
+        # be at least that budget (see ogx-ai.models.noka-llm.maxTokens).
+        # CPU envelope: the same 8k budget the llama.cpp dev path served;
+        # the GPU overlay raises this to 32768.
         - --max-model-len
-        - "32768"
-        - --gpu-memory-utilization
-        - "0.9"
+        - "8192"
         # Overrides the ServingRuntime's --download-dir /vllm/model so the
         # HF snapshot lands on the persistent model-cache PVC.
         - --download-dir
         - /model-cache
+      # vLLM CPU memory envelope vs the llama.cpp dev pod's 16Gi: the
+      # MXFP4 dequant scratch plus KV cache live in host memory, so the
+      # limit is raised while the request keeps the dev pod's 12Gi floor.
       resources:
         limits:
           cpu: "8"
-          memory: 16Gi
+          memory: 24Gi
         requests:
           cpu: "4"
-          memory: 8Gi
+          memory: 12Gi

@@ -1,10 +1,12 @@
-# llama-server (model serving)
+# llama-server (model serving — development flag)
 
 OpenAI-compatible model server for local development, built from
 [llama.cpp](https://github.com/ggml-org/llama.cpp) with the `llama-server`
-binary. CPU is the quickstart's development default; the GGUF file
-(`gpt-oss-20b.gguf`) is fetched by `python -m bootstrap fetch-artifacts` or
-downloaded at container start when `MODEL_URL` is set.
+binary. This is the quickstart's dev-flag path (`SERVING_DEVICE=cpu-dev`,
+`chart/values-dev.yaml`, and the local compose stack): every path used for
+real serving is vLLM + KServe. The GGUF file (`gpt-oss-20b.gguf`) is
+fetched by `python -m bootstrap fetch-artifacts` or downloaded at container
+start when `MODEL_URL` is set.
 
 ## Build
 

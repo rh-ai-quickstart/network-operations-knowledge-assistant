@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Nightly LLM evals against a deployed NOKA release (CPU path).
+# Nightly LLM evals against a deployed NOKA release (vLLM serving paths;
+# falls back to the cpu-dev llama-server when it is the deployed stack).
 #
 # Run via `make evals-run` from the repo root. Prerequisites:
 #   - oc logged in to the cluster holding the release
@@ -58,30 +59,40 @@ cd "$evals_dir"
 UI_HOST="$(oc get route ui -n "$NAMESPACE" -o jsonpath='{.spec.host}')"
 echo "BFF via UI route: https://${UI_HOST}"
 
-# The llama-server Service is cluster-internal: port-forward it locally
+# The model-server Service is cluster-internal: port-forward it locally
 # only when some consumer actually targets the default local endpoint
 # (an MCQ leg, or the RAGAS judge default, which follows the tuned URL).
 # Endpoints overridden via BASE_MODEL_URL / TUNED_MODEL_URL (e.g. a second
 # port-forward on another local port) bypass the port-forward entirely.
+# Real serving paths (cpu/gpu) expose the vLLM/KServe predictor; the
+# cpu-dev flag keeps the self-serve llama-server.
 needs_port_forward() {
     [ "$BASE_MODEL_URL" = "$DEFAULT_MODEL_URL" ] ||
         [ "$TUNED_MODEL_URL" = "$DEFAULT_MODEL_URL" ] ||
         [ "${EVAL_MODEL_API_URL:-}" = "$DEFAULT_MODEL_URL/v1" ]
 }
 
+if oc get svc -n "$NAMESPACE" gpt-oss-20b-vllm >/dev/null 2>&1; then
+    MODEL_SVC=gpt-oss-20b-vllm
+    MODEL_SVC_PORT=80
+else
+    MODEL_SVC=llama-server
+    MODEL_SVC_PORT=8080
+fi
+
 if needs_port_forward; then
-    oc port-forward -n "$NAMESPACE" svc/llama-server 8080:8080 >/dev/null 2>&1 &
+    oc port-forward -n "$NAMESPACE" "svc/${MODEL_SVC}" "8080:${MODEL_SVC_PORT}" >/dev/null 2>&1 &
     PORT_FORWARD_PID=$!
     trap 'kill $PORT_FORWARD_PID 2>/dev/null || true' EXIT
 
-    echo "Waiting for llama-server on ${DEFAULT_MODEL_URL} ..."
+    echo "Waiting for ${MODEL_SVC} on ${DEFAULT_MODEL_URL} ..."
     ready=0
     for _ in $(seq 1 30); do
         if curl -sf "$DEFAULT_MODEL_URL/health" >/dev/null; then ready=1; break; fi
         sleep 2
     done
     if [ "$ready" -ne 1 ]; then
-        echo "ERROR: llama-server not reachable via port-forward" >&2
+        echo "ERROR: ${MODEL_SVC} not reachable via port-forward" >&2
         exit 1
     fi
 fi

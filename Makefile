@@ -25,12 +25,16 @@ VERSION ?= ci
 # Deploy settings (override in gitignored .env for personal deployments)
 NAMESPACE ?= noka-ofridman
 HELM_RELEASE ?= noka
-SERVING_DEVICE ?= cpu # cpu | gpu (gpu adds -f chart/values-gpu.yaml)
-# CPU path: GGUF to serve. Setting MODEL_URL switches the served model —
-# the shared-volume path (serving.cpu.modelPath) and the MLflow registry
-# name both derive from the URL's filename, so a different model stages
-# and registers under its own name instead of mixing versions into the
-# default gpt-oss-20b-gguf entry. MODEL_NAME overrides the derived name.
+# cpu = vLLM CPU + KServe (chart default); gpu = vLLM GPU + KServe
+# (-f chart/values-gpu.yaml); cpu-dev = self-serve llama.cpp
+# (-f chart/values-dev.yaml, local/dev flag — no serving operators).
+SERVING_DEVICE ?= cpu
+# GGUF served on the cpu-dev path (llama-server). Setting MODEL_URL
+# switches the served model — the shared-volume path
+# (serving.cpu.modelPath) and the MLflow registry name both derive from
+# the URL's filename, so a different model stages and registers under its
+# own name instead of mixing versions into the default gpt-oss-20b-gguf
+# entry. MODEL_NAME overrides the derived name.
 MODEL_URL ?=
 MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
 # Extra helm args appended to deploy (e.g. HELM_SET=--set foo=bar) and
@@ -155,24 +159,28 @@ build-and-deploy:
 # verify-deploy to discover route hosts.
 
 GPU_VALUES := $(if $(filter gpu,$(SERVING_DEVICE)),-f chart/values-gpu.yaml,)
+DEV_VALUES := $(if $(filter cpu-dev,$(SERVING_DEVICE)),-f chart/values-dev.yaml,)
+DEVICE_VALUES := $(GPU_VALUES) $(DEV_VALUES)
 
 ## helm-dep: refresh chart subchart dependencies (ai-architecture-charts)
 helm-dep:
 	helm dependency update chart/
 
-## helm-lint: lint the chart for both device paths (plus guardrails on)
+## helm-lint: lint the chart for all serving paths (plus guardrails on)
 helm-lint: helm-dep
 	helm lint chart/
 	helm lint chart/ -f chart/values-gpu.yaml
+	helm lint chart/ -f chart/values-dev.yaml
 	helm lint chart/ --set guardrails.enabled=true
 
-## helm-template: render manifests for both device paths and the
+## helm-template: render manifests for all serving paths and the
 ## guardrails-enabled path (no TrustyAI needed to render, only to deploy)
 helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true > /dev/null
-	@echo "chart renders cleanly (cpu + gpu + guardrails)"
+	@echo "chart renders cleanly (cpu + gpu + cpu-dev + guardrails)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point)
 deploy: helm-dep
@@ -181,7 +189,7 @@ deploy: helm-dep
 		--timeout 30m \
 		--set global.imageRegistry=$(IMAGE_REGISTRY) \
 		--set global.imageTag=$(IMAGE_TAG) \
-		$(GPU_VALUES) \
+		$(DEVICE_VALUES) \
 		$(if $(HF_TOKEN),--set serving.hfToken=$${HF_TOKEN},) \
 		$(if $(MODEL_URL),--set serving.cpu.modelUrl=$(MODEL_URL) --set serving.cpu.modelPath=/artifacts/models/$(notdir $(MODEL_URL)),) \
 		$(if $(MODEL_NAME),--set serving.cpu.modelRegistry.modelName=$(MODEL_NAME),) \
@@ -245,8 +253,10 @@ verify-deploy:
 		kill $$PFID 2>/dev/null || true; \
 	fi
 
-## helm-install-test: install the release for Kind PR E2E (chart/values-ci.yaml:
-## no Routes, no MLflow, small CI model; images from REGISTRY:VERSION)
+## helm-install-test: install the release for Kind PR E2E (chart/values-ci.yaml
+## layered on chart/values-dev.yaml: dev-flag llama.cpp path — Kind has no
+## serving operators — plus no Routes, no MLflow, small CI model; images from
+## REGISTRY:VERSION)
 helm-install-test: helm-dep
 	helm upgrade --install $(HELM_RELEASE) chart/ \
 		--namespace $(NAMESPACE) $(CREATE_NAMESPACE) \
@@ -255,6 +265,7 @@ helm-install-test: helm-dep
 		--set global.imageTag=$(VERSION) \
 		--set bff.imageTag=$(VERSION) \
 		--set bootstrap.imageTag=$(VERSION) \
+		-f chart/values-dev.yaml \
 		-f chart/values-ci.yaml
 
 ## test-short-e2e: PR E2E smoke on Kind — workloads ready, post-install

@@ -1,6 +1,6 @@
 apiVersion: v2
 name: network-operations-knowledge-assistant
-description: RAG chatbot for telecom NOC engineers — OGX RAG over pgvector, gpt-oss-20b serving (GPU vLLM via KServe / CPU llama.cpp)
+description: RAG chatbot for telecom NOC engineers — OGX RAG over pgvector, gpt-oss-20b serving (vLLM via KServe on GPU and CPU; llama.cpp dev flag)
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
@@ -23,7 +23,8 @@ dependencies:
     version: 0.2.0
     repository: https://rh-ai-quickstart.github.io/ai-architecture-charts
     condition: aws-compatible-storage.enabled
-  # vLLM + KServe InferenceService — GPU serving path only.
+  # vLLM + KServe InferenceService — real serving paths (CPU default,
+  # GPU via values-gpu.yaml). The llama.cpp stack is dev-flag only.
   - name: llm-service
     version: 0.5.13
     repository: https://rh-ai-quickstart.github.io/ai-architecture-charts

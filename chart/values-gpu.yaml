@@ -5,24 +5,58 @@ serving:
   device: gpu
 
 llm-service:
-  enabled: true
+  device: gpu
 
-# llama-server (CPU) templates are not rendered when device != cpu.
+  models:
+    gpt-oss-20b:
+      # GPU nodes on the target cluster carry NoSchedule taints keyed by
+      # instance family (g5-gpu = A10G, g6e-gpu = L40S); the subchart's
+      # default toleration only covers nvidia.com/gpu. Tolerate all three
+      # so the predictor can land on any free GPU node.
+      tolerations:
+        - key: nvidia.com/gpu
+          effect: NoSchedule
+          operator: Exists
+        - key: g5-gpu
+          effect: NoSchedule
+          operator: Exists
+        - key: g6e-gpu
+          effect: NoSchedule
+          operator: Exists
+      # Args and resources are replaced wholesale (Helm lists), so the
+      # GPU overlay restates the base CPU args and adds the GPU ones.
+      args:
+        - --tool-call-parser
+        - openai
+        - --enable-auto-tool-choice
+        # Context window served by vLLM. OGX derives the completion cap it
+        # sends as provider max_tokens minus prompt tokens, so the effective
+        # total (prompt + completion) equals the maxTokens budget — this must
+        # be at least that budget (see ogx-ai.models.noka-llm.maxTokens
+        # below). The 8k default left no room for generation once
+        # file-search results inflated RAG prompts past ~7k tokens.
+        - --max-model-len
+        - "32768"
+        - --gpu-memory-utilization
+        - "0.9"
+        # Overrides the ServingRuntime's --download-dir /vllm/model so the
+        # HF snapshot lands on the persistent model-cache PVC.
+        - --download-dir
+        - /model-cache
+      resources:
+        limits:
+          cpu: "8"
+          memory: 16Gi
+        requests:
+          cpu: "4"
+          memory: 8Gi
 
 ogx-ai:
   models:
     noka-llm:
-      enabled: true
-      # InferenceService Service created by the llm-service subchart
-      url: http://gpt-oss-20b-vllm:80/v1
-      # OGX derives the vLLM completion cap as max_tokens minus prompt
-      # tokens; the subchart default (4096) goes negative once file-search
-      # results inflate RAG prompts past ~7k tokens. Must stay <= the vLLM
-      # --max-model-len (llm-service.models.gpt-oss-20b.args, base values).
-      # GPU overlay only: the CPU demo path (llama-server, 8k ctx) keeps the
-      # subchart default.
+      # Must stay <= the vLLM --max-model-len above; the base (CPU) value
+      # is 8192 and is raised here together with the vLLM context window.
       maxTokens: 32768
 
-bff:
-  # vLLM/KServe predictor health endpoint (replaces llama-server /health)
-  modelHealthUrl: http://gpt-oss-20b-vllm:80/health
+# bff.modelHealthUrl needs no override: both real serving paths point at
+# the same predictor Service (gpt-oss-20b-vllm:80/health).

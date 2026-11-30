@@ -51,7 +51,7 @@ flowchart TB
   BFF -->|"Responses API /v1/responses + file_search"| OGX{{"RAG Orchestration — OGX, OTel-Embedding-109M inline"}}
   OGX -->|"vector_io provider binding, content + embedding + metadata rows"| VEC{{"Vector Store — PostgreSQL + pgvector"}}
 
-  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| CPUSERV["Generation Serving CPU — llama.cpp llama-server, gpt-oss-20b GGUF MXFP4, 16GB pod"]
+  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| CPUSERV["Generation Serving CPU — vLLM CPU ServingRuntime + KServe, GPT OSS 20B"]
   BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, fine-tuned GPT OSS 20B"}}
   OGX -->|"OpenAI chat/completions 🔒"| CPUSERV
   OGX -->|"OpenAI chat/completions 🔒"| GPUSERV
@@ -89,7 +89,7 @@ flowchart TB
   end
 ```
 
-The runtime answer path is the left column: the user reaches the React chat UI through an OpenShift Route, the UI calls the FastAPI BFF, and the BFF forwards the query to the OGX RAG orchestrator, which retrieves passages from the PostgreSQL + pgvector vector store and augments the prompt sent to the generation backend. The generation backend is device-keyed: vLLM behind a KServe InferenceService on the GPU path, or llama.cpp serving the pre-quantized GGUF on the CPU path. The S4 object store holds the demo corpus, which a seed job parses (Docling), chunks, embeds, and registers into the vector store at install time. The right side shows the build-time pipeline (synthetic data generation, OSFT fine-tuning, MLflow model registry, and the evaluation quality gate) that produced the served model; the deployment pulls its pre-built artifacts from S4, so none of those steps needs to re-run for the demo.
+The runtime answer path is the left column: the user reaches the React chat UI through an OpenShift Route, the UI calls the FastAPI BFF, and the BFF forwards the query to the OGX RAG orchestrator, which retrieves passages from the PostgreSQL + pgvector vector store and augments the prompt sent to the generation backend. The generation backend is device-keyed, and every path used for real serving is vLLM behind a KServe InferenceService: the GPU path uses the standard vLLM ServingRuntime, the CPU path (the chart default) a vLLM CPU ServingRuntime. A development flag (`SERVING_DEVICE=cpu-dev`) keeps the self-serve llama.cpp stack for quick local iteration without the serving operators. The S4 object store holds the demo corpus, which a seed job parses (Docling), chunks, embeds, and registers into the vector store at install time. The right side shows the build-time pipeline (synthetic data generation, OSFT fine-tuning, MLflow model registry, and the evaluation quality gate) that produced the served model; the deployment pulls its pre-built artifacts from S4, so none of those steps needs to re-run for the demo.
 
 
 ## Requirements
@@ -109,17 +109,22 @@ The runtime answer path is the left column: the user reaches the React chat UI t
 - GPU: 1 NVIDIA GPU — verified on L40S; A10G and A100 80GB also work (the predictor tolerates the standard GPU-node taints)
 - Storage: 30 GiB persistent model-cache PVC (holds the ~13 GB GPT-OSS 20B MXFP4 snapshot across restarts) plus 10 GiB ephemeral scratch
 
-**LLM — CPU path (llama.cpp, demo-quality):**
+**LLM — CPU path (vLLM CPU ServingRuntime + KServe, chart default):**
+- CPU: 4 vCPU (request) / 8 vCPU (limit)
+- Memory: 12 GiB (request) / 24 GiB (limit)
+- Storage: 30 GiB persistent model-cache PVC (holds the ~13 GB GPT-OSS 20B snapshot across restarts) plus 10 GiB ephemeral scratch
+
+**LLM — CPU dev flag (`SERVING_DEVICE=cpu-dev`, llama.cpp):**
 - CPU: 2 vCPU (request) / 8 vCPU (limit)
 - Memory: 12 GiB (request) / 16 GiB (limit)
 - Storage: 25 GiB shared volume for the GGUF checkpoint
 
-> **Note**: The CPU path exists so the demo runs on GPU-less clusters; expect demo-grade latency. The GPU path is the verified primary path.
+> **Note**: The dev-flag llama.cpp path exists for quick iteration on clusters without the OpenShift AI serving operators (and for the local compose stack); it is never used for real serving. The GPU path is the verified primary path.
 
 ### Minimum software requirements
 
 - Red Hat OpenShift 4.x with Red Hat OpenShift AI installed (verified on a cluster running the OpenShift AI rhoai-v3.5 components)
-- OpenShift AI Model Serving (KServe) with the vLLM ServingRuntime — required for the GPU path
+- OpenShift AI Model Serving (KServe) with the vLLM ServingRuntime — required for both real serving paths (GPU and CPU)
 - OpenShift AI platform MLflow (operator-managed, used for model registry; the chart creates the consuming RBAC)
 - Client tools: `oc` CLI (4.x), `helm` 3.x, and `podman` (or `docker`) plus `make` for building images from source
 
@@ -190,7 +195,8 @@ make deploy SERVING_DEVICE=gpu NAMESPACE=<your-namespace> \
 The chart deploys its own model — OpenAI's open-weights **GPT-OSS 20B** (MXFP4) — so no external model endpoint or API key is needed:
 
 - **GPU path** (`SERVING_DEVICE=gpu`): vLLM behind a KServe InferenceService, full fidelity. Requires a GPU (see [Minimum hardware requirements](#minimum-hardware-requirements)).
-- **CPU path** (`SERVING_DEVICE=cpu`, the chart default): llama.cpp serving the pre-converted GGUF checkpoint pulled from the in-release object store — runs on GPU-less clusters at demo-quality latency.
+- **CPU path** (`SERVING_DEVICE=cpu`, the chart default): vLLM behind a KServe InferenceService via a vLLM CPU ServingRuntime — one serving technology on every path used for real serving, operator-managed.
+- **CPU dev flag** (`SERVING_DEVICE=cpu-dev`): the self-serve llama.cpp stack serving the pre-converted GGUF checkpoint, for quick iteration on clusters without the OpenShift AI serving operators (and for the local compose stack); never used for real serving.
 
 GPT-OSS 20B is ungated, so no HuggingFace token is required to download it. Model connectivity is verified after deployment by the included Helm test (part of `make verify-deploy`).
 
@@ -243,16 +249,17 @@ To remove the deployment:
 ```
 .
 ├── chart/                     # Helm chart — the sole cluster install entry point
-│   ├── values.yaml            # CPU demo-path defaults
+│   ├── values.yaml            # vLLM CPU + KServe defaults (real serving)
 │   ├── values-gpu.yaml        # GPU overlay (vLLM + KServe via llm-service)
-│   ├── values-ci.yaml         # CI values (Kind E2E: no Routes, small model)
+│   ├── values-dev.yaml        # Dev flag (cpu-dev: self-serve llama.cpp)
+│   ├── values-ci.yaml         # CI values (Kind E2E: dev flag, no Routes, small model)
 │   └── templates/             # BFF/UI/OGX wiring, jobs, RBAC, Helm test
 ├── packages/
 │   ├── api/                   # Chatbot BFF (FastAPI) — /api/chat, health, OGX client
 │   ├── ui/                    # Chat UI (React 19 + TypeScript + Vite)
 │   ├── bootstrap/             # Artifact-fetch, corpus-seed, and model-sync jobs
 │   └── evals/                 # lm-eval telecom-QA + RAGAS evaluation suites
-├── serving/llama-server/      # CPU-path llama.cpp server (Containerfile + entrypoint)
+├── serving/llama-server/      # Dev-flag llama.cpp server (Containerfile + entrypoint)
 ├── corpus/                    # Demo telecom runbooks baked into the bootstrap image
 ├── notebooks/                 # SDG and OSFT workbench notebooks (build-time pipeline)
 ├── compose/                   # Local podman-compose stack (CPU path, no cluster)
@@ -279,7 +286,7 @@ To remove the deployment:
 
 ### Served model
 
-GPT-OSS 20B (MXFP4, ~13 GB weights, 8192-token context). On the GPU path it is served by vLLM 0.11.x behind a KServe `InferenceService` (rawDeployment mode) and downloaded once to a persistent 30 Gi `model-cache` PVC. On the CPU path, a pre-converted GGUF checkpoint is served by llama.cpp's `llama-server` in a 16 Gi pod. The model id is registered in the OGX orchestrator as `noka-llm/openai/gpt-oss-20b` and in the platform MLflow registry with its S3 artifact source.
+GPT-OSS 20B (MXFP4, ~13 GB weights). On the GPU path it is served by vLLM 0.11.x behind a KServe `InferenceService` (rawDeployment mode, 32768-token context) and on the CPU path (the chart default) by the vLLM CPU ServingRuntime behind the same KServe `InferenceService` (8192-token context) — both downloaded once to a persistent 30 Gi `model-cache` PVC. The dev flag (`cpu-dev`) instead serves the pre-converted GGUF checkpoint with llama.cpp's `llama-server` in a 16 Gi pod. The model id is registered in the OGX orchestrator as `noka-llm/openai/gpt-oss-20b` and in the platform MLflow registry with its S3 artifact source.
 
 **CPU-path model source.** The GGUF is resolved through the platform MLflow model registry (registered model `gpt-oss-20b-gguf`, `serving.cpu.modelRegistry.modelName`): the bootstrap job looks up the highest registered version, takes its `s3://` source, and fetches the object onto the shared models volume — skipping the download entirely when the local file already matches (ETag check). On a fresh cluster with an empty registry, the first deploy self-stages once: the job downloads the GGUF from `serving.cpu.modelUrl`, uploads it to S4, and registers the version, so every later deploy resolves it from the registry. Set `serving.cpu.modelRegistry.enabled=false` for the plain S4/`modelUrl` path (the Kind CI overlay does — it has no platform MLflow).
 
@@ -294,7 +301,8 @@ GPT-OSS 20B (MXFP4, ~13 GB weights, 8192-token context). On the GPU path it is s
 | RAG orchestration | `odh-ogx-core` (OGX) | Responses API with `file_search`, inline embedding model, vector-store binding |
 | Vector store | PostgreSQL + pgvector | Content, embedding, and metadata rows for the corpus |
 | Generation (GPU) | vLLM + KServe | Full-fidelity serving of GPT-OSS 20B |
-| Generation (CPU) | `noka-llama-server` (llama.cpp) | GGUF serving for GPU-less clusters |
+| Generation (CPU) | vLLM CPU + KServe | Operator-managed serving of GPT-OSS 20B on GPU-less clusters |
+| Generation (CPU dev flag) | `noka-llama-server` (llama.cpp) | Self-serve GGUF serving for local/dev iteration |
 | Object store | aws-compatible-storage (S4) | Demo corpus, model artifacts, eval fixtures |
 | Bootstrap/seed | `noka-bootstrap` | Idempotent helm-hook jobs: artifact fetch, corpus chunk+embed+register, model sync |
 
@@ -308,7 +316,7 @@ User-facing configuration lives in `.env` (see `.env.example`) and is picked up 
 |----------|-----------|---------|
 | `IMAGE_REGISTRY` | Makefile | Registry for the application images (default `quay.io/rh-ai-quickstart`) |
 | `NAMESPACE` | Makefile | Target namespace (default `noka-ofridman`) |
-| `SERVING_DEVICE` | Makefile | `cpu` or `gpu` — selects the serving path (`gpu` layers `chart/values-gpu.yaml`) |
+| `SERVING_DEVICE` | Makefile | `cpu` (vLLM CPU + KServe, default), `gpu` (vLLM GPU + KServe, layers `chart/values-gpu.yaml`), or `cpu-dev` (self-serve llama.cpp, layers `chart/values-dev.yaml`) |
 | `HF_TOKEN` | Makefile | Optional HuggingFace token, passed as `serving.hfToken` at deploy time; only needed for gated models |
 | `MODEL_URL` | Makefile | CPU path: GGUF to serve — path, S4 key, and MLflow registry name derive from the filename |
 | `MODEL_NAME` | Makefile | Optional override of the MLflow registered-model name derived from `MODEL_URL` |

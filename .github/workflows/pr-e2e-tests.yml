@@ -1,7 +1,8 @@
-# Kind-based PR E2E: deploys the CPU demo path with the CI overlay
-# (chart/values-ci.yaml — no Routes, small public GGUF, no MLflow) into a
-# Kind cluster with a local registry, then runs the in-cluster smoke
-# (`make test-short-e2e`). Needs no repository secrets or variables.
+# Kind-based PR E2E: deploys the dev-flag llama.cpp path with the CI
+# overlay (chart/values-ci.yaml layered on chart/values-dev.yaml — no
+# Routes, small public GGUF, no MLflow; Kind has no serving operators)
+# into a Kind cluster with a local registry, then runs the in-cluster
+# smoke (`make test-short-e2e`). Needs no repository secrets or variables.
 name: Pull Request - Integration + End to End Tests
 
 on:
