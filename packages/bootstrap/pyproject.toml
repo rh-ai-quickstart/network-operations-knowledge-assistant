@@ -5,7 +5,13 @@ description = "Fetch pre-built artifacts from S4 and upload the demo corpus (CPU
 requires-python = ">=3.12"
 dependencies = [
     "boto3>=1.35",
+    # Docling document model + Hierarchical/HybridChunker (docling_parse).
+    "docling-core>=2.108.0",
     "huggingface_hub>=0.34",
+    # Both required by docling-core's HybridChunker at runtime but not
+    # declared by it (packaging gap in the chunking extra); pinned here.
+    "semchunk>=4.1.1",
+    "tree-sitter>=0.27.0",
 ]
 
 [dependency-groups]

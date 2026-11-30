@@ -3,7 +3,9 @@
 Commands:
     fetch-artifacts   download pre-built artifacts from S4 (CPU path)
     upload-corpus     upload demo-corpus runbooks to S4
-    seed-corpus       seed the OGX vector store from the S4 corpus
+    seed-corpus       parse the S4 corpus once with Docling, embed the
+                      HybridChunker chunks into OGX, and write the FT
+                      dataset (sdg/ft_dataset.jsonl) to S4
     sync-model        mirror the model-cache PVC snapshot into S4 (GPU path)
 """
 

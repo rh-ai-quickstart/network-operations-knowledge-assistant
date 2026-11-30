@@ -1,18 +1,32 @@
-"""Seed the OGX vector store with the demo corpus from S4.
+"""Seed OGX + the FT dataset from a single Docling parse of the corpus.
 
-Creates (or reuses) the vector store by name, then uploads each corpus
-object to OGX and attaches it — OGX chunks and embeds on attach. The
-attach request stamps the source filename into the file's attributes;
-files whose attachment already reached ``completed`` are skipped, so
-re-running the seed is idempotent at file granularity. Attachments left
-in ``failed`` (e.g. by a server-side processing error) are re-uploaded
-and re-attached on the next run.
+Creates (or reuses) the vector store by name, then parses every corpus
+object once with Docling (``bootstrap.docling_parse``). From that single
+parse the HybridChunker chunks are uploaded to OGX and attached — OGX
+embeds each pre-chunked file on attach — and the HierarchicalChunker
+output is written to S4 as the SDG seed dataset
+(``sdg/ft_dataset.jsonl``).
+
+The attach request stamps the chunk-qualified filename into the file's
+attributes; files whose attachment already reached ``completed`` are
+skipped, so re-running the seed is idempotent at chunk granularity.
+Attachments left in ``failed`` (e.g. by a server-side processing error)
+are re-uploaded and re-attached on the next run.
 """
 
 import logging
 import os
 import time
 
+from bootstrap.docling_parse import (
+    FT_DATASET_S3_KEY,
+    chunk_filename,
+    domain_for,
+    ft_dataset_jsonl,
+    ft_dataset_rows,
+    parse_markdown,
+    rag_chunks,
+)
 from bootstrap.ogx import OgxClient
 from bootstrap.s4 import CORPUS_S3_PREFIX, S4Settings, s4_client
 
@@ -39,7 +53,7 @@ def seed_corpus(
     ogx: OgxClient | None = None,
     client=None,
 ) -> dict:
-    """Seed OGX from the S4 corpus; returns per-file statuses.
+    """Seed OGX + the FT dataset from one Docling parse; returns per-chunk statuses.
 
     Waits for OGX health first (the pod downloads the embedding model on
     first start), so this is safe to run as a post-install Job.
@@ -56,14 +70,22 @@ def seed_corpus(
     attached = _completed_filenames(ogx, store_id)
 
     results: dict[str, str] = {}
+    ft_rows: list[dict] = []
     for key in _corpus_keys(client, settings.bucket):
         filename = key.removeprefix(f"{CORPUS_S3_PREFIX}/")
-        if filename in attached:
-            logger.info("skip (already attached): %s", filename)
-            results[filename] = FILE_COMPLETED
-            continue
-        results[filename] = _seed_file(client, settings.bucket, key, filename, ogx, store_id)
-    logger.info("seeded %d files into store %s", len(results), store_id)
+        content = client.get_object(Bucket=settings.bucket, Key=key)["Body"].read()
+        # The single parse both downstream paths derive from.
+        document = parse_markdown(filename, content)
+        ft_rows.extend(ft_dataset_rows(document, domain_for(filename)))
+        for index, chunk_text in enumerate(rag_chunks(document)):
+            name = chunk_filename(filename, index)
+            if name in attached:
+                logger.info("skip (already attached): %s", name)
+                results[name] = FILE_COMPLETED
+                continue
+            results[name] = _seed_chunk(name, chunk_text, filename, ogx, store_id)
+    _write_ft_dataset(client, settings.bucket, ft_rows)
+    logger.info("seeded %d chunks into store %s", len(results), store_id)
     return results
 
 
@@ -112,12 +134,20 @@ def _corpus_keys(client, bucket: str) -> list[str]:
     return [item["Key"] for item in response.get("Contents", [])]
 
 
-def _seed_file(client, bucket: str, key: str, filename: str, ogx: OgxClient, store_id: str) -> str:
-    content = client.get_object(Bucket=bucket, Key=key)["Body"].read()
-    logger.info("uploading %s (%d bytes) to OGX", filename, len(content))
-    file_id = ogx.upload_file(filename, content)
-    ogx.attach_file(store_id, file_id, attributes={"filename": filename})
-    return _wait_for_file(ogx, store_id, file_id, filename)
+def _seed_chunk(
+    chunk_name: str, chunk_text: str, source_filename: str, ogx: OgxClient, store_id: str
+) -> str:
+    logger.info("uploading %s (%d chars) to OGX", chunk_name, len(chunk_text))
+    file_id = ogx.upload_file(chunk_name, chunk_text.encode("utf-8"))
+    ogx.attach_file(
+        store_id, file_id, attributes={"filename": chunk_name, "source": source_filename}
+    )
+    return _wait_for_file(ogx, store_id, file_id, chunk_name)
+
+
+def _write_ft_dataset(client, bucket: str, rows: list[dict]) -> None:
+    logger.info("writing %d FT dataset rows to s3://%s/%s", len(rows), bucket, FT_DATASET_S3_KEY)
+    client.put_object(Bucket=bucket, Key=FT_DATASET_S3_KEY, Body=ft_dataset_jsonl(rows))
 
 
 def _wait_for_file(ogx: OgxClient, store_id: str, file_id: str, filename: str) -> str:
