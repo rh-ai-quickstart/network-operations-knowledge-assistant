@@ -16,9 +16,13 @@
 # subchart) — the same s4-credentials Secret and bucket the bootstrap/
 # seed/model-sync jobs use — so no extra MinIO deployment is needed.
 # Pipeline artifacts land in the shared bucket under the `pipelines`
-# basePath. The operator-managed MariaDB backs the metadata database;
-# it is the only additional component the DSPA brings into the
-# namespace.
+# basePath. Namespace footprint: enabling this has the DSPO deploy the
+# DSPA control plane into the namespace — the api-server,
+# persistenceagent, scheduledworkflow, and pipeline UI deployments (each
+# has a `deploy` flag in the CRD if the footprint must shrink) — plus
+# the operator-managed MariaDB that backs the metadata database.
+# MariaDB is the only additional stateful/backing service; object
+# storage is external S4, so no MinIO comes with it.
 apiVersion: datasciencepipelinesapplications.opendatahub.io/v1alpha1
 kind: DataSciencePipelineApplication
 metadata:

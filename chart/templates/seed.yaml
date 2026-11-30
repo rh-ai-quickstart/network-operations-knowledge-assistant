@@ -7,7 +7,7 @@
 # Data Science Pipeline Application for the Data layer. The decision
 # against a DSPA was scoped to this Data/Inference layer and superseded
 # for the fine-tuning chain by APPENG-7105 (chart/templates/dspa.yaml);
-# this Job stays a hook Job — it is verified green.
+# this Job stays a hook Job — the Kind E2E runs it on every PR.
 # Runs after the bootstrap job (hook weight 5 > 0).
 apiVersion: batch/v1
 kind: Job
