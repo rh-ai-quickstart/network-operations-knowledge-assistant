@@ -1,0 +1,43 @@
+flowchart TB
+  User([User]) -->|HTTP| Route["OpenShift Route"]
+  Route -->|HTTP| UI["Chat UI — React 19 + TypeScript + Vite, inline file_citation sources"]
+  UI -->|"REST /api/chat"| BFF["Chatbot BFF — FastAPI, graceful degradation"]
+  BFF -->|"Responses API /v1/responses + file_search"| OGX{{"RAG Orchestration — OGX, OTel-Embedding-109M inline"}}
+  OGX -->|"vector_io provider binding, content + embedding + metadata rows"| VEC{{"Vector Store — PostgreSQL + pgvector"}}
+
+  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| CPUSERV["Generation Serving CPU — llama.cpp llama-server, gpt-oss-20b GGUF MXFP4, 16GB pod"]
+  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, fine-tuned GPT OSS 20B"}}
+  OGX -->|"OpenAI chat/completions 🔒"| CPUSERV
+  OGX -->|"OpenAI chat/completions 🔒"| GPUSERV
+
+  S4{{"Object Storage — S4-backed S3 (aws-compatible-storage)"}}
+  S4 -->|"S3 demo corpus 🔒"| ING{{"Document Ingestion — Docling parse, chunking, embedding"}}
+  ING -->|"idempotent vector store registration"| OGX
+
+  BOOT["Bootstrap / Artifact Fetch — Python script"]
+  BOOT -->|"S3 🔒"| S4
+  BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| CPUSERV
+  BOOT -->|"eval fixtures"| EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
+
+  S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub Workbench notebook, gpt-oss-120b teacher via vLLM TP2"]
+  SDG -->|"SDG outputs 🔒"| S4
+  S4 -->|"synthetic dataset 🔒"| FT["Fine-tuning — OSFT on GPT OSS 20B, Training Hub / Kubeflow TrainJob"]
+  FT -->|"checkpoint + GGUF 🔒"| S4
+  FT -->|"lineage metadata"| REG["Model Registry — MLflow (Postgres backend + S4 artifacts)"]
+  REG -.->|"registered model"| GPUSERV
+
+  EVAL -.->|"composite >= 0.70 quality gate"| GPUSERV
+  PLAY{{"Playground — RHOAI Gen AI Studio (optional, default off)"}} -.->|optional| GPUSERV
+
+  SECRETS["Secrets & Connections — RHOAI Connections: HF token, S4 credentials, model endpoint URLs"]
+  SECRETS -.->|"endpoint URLs 🔒"| BFF
+  SECRETS -.->|"HF token 🔒"| SDG
+  SECRETS -.->|"HF token 🔒"| FT
+  SECRETS -.->|"S4 credentials 🔒"| ING
+
+  subgraph legend ["Legend"]
+    direction LR
+    L_rect["Not a subchart"]
+    L_hex{{"Ready subchart"}}
+    L_sec["🔒 = Auth/secrets"]
+  end

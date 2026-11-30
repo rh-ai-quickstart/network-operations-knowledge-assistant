@@ -1,32 +1,8 @@
-# [INSERT quickstart title here]
+# Network Operations Knowledge Assistant
 
-> **CONTRIBUTOR TODO: update title**
->
-> Replace the H1 title above with your quickstart title
->
-> **TITLE requirements:**
-> - MAX CHAR: 64
-> - Industry use case, e.g.: "Protect patient data with LLM guardrails"
->
-> _TITLE will be extracted for publication._
-
-[Add your short description here - max 160 characters]
-
-> **CONTRIBUTOR TODO: short description**
->
-> Add a SHORT DESCRIPTION of your use case between H1 title and the Table of Contents
->
-> **SHORT DESCRIPTION requirements:**
-> - MAX CHAR: 160
-> - Describe the INDUSTRY use case
->
-> _SHORT DESCRIPTION will be extracted for publication._
+Give telecom NOC engineers grounded, source-cited answers from their runbooks with an on-cluster RAG assistant on OpenShift AI.
 
 ## Table of Contents
-
-> **CONTRIBUTOR TODO: update table of contents links**
->
-> This section is recommended for better navigation. The links below are examples - update them to match your actual README sections.
 
 - [Overview](#overview)
 - [Detailed description](#detailed-description)
@@ -48,69 +24,72 @@
 
 ## Overview
 
-> **CONTRIBUTOR TODO: add overview**
->
-> Write 2-4 sentences that give a high-level summary of what this quickstart does.
->
-> **Focus on:**
-> - What problem does this solve?
-> - Who is this for? (e.g., "Healthcare providers managing patient data")
-> - What will users be able to do after deploying this?
->
-> Keep it non-technical - save technical details for later sections.
+Network Operations Centers at mobile operators maintain hundreds of internal runbooks, vendor equipment manuals, and incident playbooks — and engineers waste precious minutes searching through them during outages, when speed matters most. A general-purpose LLM can't help: it doesn't know the operator's topology, escalation procedures, or vendor-specific configurations. This quickstart deploys a chat assistant that answers telecom operational questions with responses grounded in the operator's own documents, complete with inline source citations. It is aimed at telecom operators and enterprise teams building domain-specific AI assistants, and at ML platform teams evaluating open-model alternatives to proprietary LLM APIs.
 
 ## Detailed description
 
-> **CONTRIBUTOR TODO: add detailed description**
->
-> Write 2-3 paragraphs that expand on the overview.
->
-> **Include:**
-> - The business/industry problem in more detail
-> - How this quickstart addresses that problem
-> - Key features or capabilities users will gain
-> - Real-world scenarios where this would be used
->
-> This is about the USE CASE, not the technology. Don't explain how it works technically yet.
->
-> **Example:** "In healthcare settings, clinicians often need to quickly access patient information while ensuring HIPAA compliance. This quickstart demonstrates how AI can summarize patient records while maintaining strict data privacy through guardrails..."
+During a network incident, a NOC engineer typically needs to recall the exact first-response steps for a specific RAN alarm, the escalation criteria for a BTS failure, or the BGP flap recovery procedure — knowledge spread across runbooks, vendor manuals, and playbooks that predate the engineer and each other. Searching them under pressure is slow and error-prone, and a generic AI assistant asked the same questions will either refuse or hallucinate plausible-but-wrong procedures — which is worse than no answer during an outage.
+
+This quickstart addresses that with a retrieval-augmented assistant built entirely from open components on Red Hat OpenShift AI. The demo corpus ships with telecom runbooks covering alarm triage and incident response, IP/transport troubleshooting, RAN operations, 5G/EPC core network procedures, and escalation and vendor coordination. When an engineer asks a question, the assistant retrieves the relevant passages, generates an answer with the served model, and shows the source documents inline, so every answer can be traced back to the runbook it came from. The served model is OpenAI's open-weights GPT-OSS 20B, running on-cluster — no external AI API is called anywhere in the answer path.
+
+Beyond the deployed assistant, the repository also carries the build-time pipeline that produced the served model: synthetic data generation from the corpus, supervised fine-tuning (OSFT) of GPT-OSS 20B, and an evaluation suite with a promotion gate. Deployment offers two serving paths — a GPU path (vLLM + KServe) for full-fidelity serving, and a CPU path (llama.cpp with a pre-quantized GGUF) for clusters without GPUs — selected with a single Helm values flag.
 
 
 ### See it in action
 
-> **CONTRIBUTOR TODO: add demo links**
->
-> This section is RECOMMENDED but optional.
->
-> **Add links to:**
-> - Arcade interactive demos (preferred)
-> - YouTube/video walkthroughs
-> - Live demo instances (if available)
->
-> This helps users see the value before deploying. Many users don't have immediate access to deployment environments, so demos are crucial.
->
-> **Example:**
-> - [Try the interactive demo](https://arcade.example.com/your-demo)
-> - [Watch the 3-minute walkthrough](https://youtube.com/example)
+- [Demo script](docs/demo-script.md) — a ~10-minute guided walkthrough (setup, primary user journey, architecture callout, cleanup) for presenting this quickstart.
 
 ### Architecture diagrams
 
-> **CONTRIBUTOR TODO: add architecture diagram**
->
-> This section is REQUIRED.
->
-> **Include:**
-> - A clear architecture diagram showing components and data flow
-> - Put image files in `docs/images/` folder
-> - Use descriptive filenames (e.g., `architecture-overview.png`)
-> - Add alt text for accessibility
->
-> **Example:**
-> ```
-> ![Architecture diagram showing data flow from user input through LLM to output](docs/images/architecture-overview.png)
-> ```
->
-> Optionally add a brief explanation of the diagram below the image.
+![Architecture diagram: user traffic through the UI and BFF into OGX RAG orchestration, the pgvector vector store, and the device-keyed CPU/GPU generation backends, with S4 object storage feeding ingestion, and the SDG → fine-tuning → registry → evaluation build-time pipeline](docs/images/architecture-diagram.mmd)
+
+```mermaid
+flowchart TB
+  User([User]) -->|HTTP| Route["OpenShift Route"]
+  Route -->|HTTP| UI["Chat UI — React 19 + TypeScript + Vite, inline file_citation sources"]
+  UI -->|"REST /api/chat"| BFF["Chatbot BFF — FastAPI, graceful degradation"]
+  BFF -->|"Responses API /v1/responses + file_search"| OGX{{"RAG Orchestration — OGX, OTel-Embedding-109M inline"}}
+  OGX -->|"vector_io provider binding, content + embedding + metadata rows"| VEC{{"Vector Store — PostgreSQL + pgvector"}}
+
+  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| CPUSERV["Generation Serving CPU — llama.cpp llama-server, gpt-oss-20b GGUF MXFP4, 16GB pod"]
+  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, fine-tuned GPT OSS 20B"}}
+  OGX -->|"OpenAI chat/completions 🔒"| CPUSERV
+  OGX -->|"OpenAI chat/completions 🔒"| GPUSERV
+
+  S4{{"Object Storage — S4-backed S3 (aws-compatible-storage)"}}
+  S4 -->|"S3 demo corpus 🔒"| ING{{"Document Ingestion — Docling parse, chunking, embedding"}}
+  ING -->|"idempotent vector store registration"| OGX
+
+  BOOT["Bootstrap / Artifact Fetch — Python script"]
+  BOOT -->|"S3 🔒"| S4
+  BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| CPUSERV
+  BOOT -->|"eval fixtures"| EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
+
+  S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub Workbench notebook, gpt-oss-120b teacher via vLLM TP2"]
+  SDG -->|"SDG outputs 🔒"| S4
+  S4 -->|"synthetic dataset 🔒"| FT["Fine-tuning — OSFT on GPT OSS 20B, Training Hub / Kubeflow TrainJob"]
+  FT -->|"checkpoint + GGUF 🔒"| S4
+  FT -->|"lineage metadata"| REG["Model Registry — MLflow (Postgres backend + S4 artifacts)"]
+  REG -.->|"registered model"| GPUSERV
+
+  EVAL -.->|"composite >= 0.70 quality gate"| GPUSERV
+  PLAY{{"Playground — RHOAI Gen AI Studio (optional, default off)"}} -.->|optional| GPUSERV
+
+  SECRETS["Secrets & Connections — RHOAI Connections: HF token, S4 credentials, model endpoint URLs"]
+  SECRETS -.->|"endpoint URLs 🔒"| BFF
+  SECRETS -.->|"HF token 🔒"| SDG
+  SECRETS -.->|"HF token 🔒"| FT
+  SECRETS -.->|"S4 credentials 🔒"| ING
+
+  subgraph legend ["Legend"]
+    direction LR
+    L_rect["Not a subchart"]
+    L_hex{{"Ready subchart"}}
+    L_sec["🔒 = Auth/secrets"]
+  end
+```
+
+The runtime answer path is the left column: the user reaches the React chat UI through an OpenShift Route, the UI calls the FastAPI BFF, and the BFF forwards the query to the OGX RAG orchestrator, which retrieves passages from the PostgreSQL + pgvector vector store and augments the prompt sent to the generation backend. The generation backend is device-keyed: vLLM behind a KServe InferenceService on the GPU path, or llama.cpp serving the pre-quantized GGUF on the CPU path. The S4 object store holds the demo corpus, which a seed job parses (Docling), chunks, embeds, and registers into the vector store at install time. The right side shows the build-time pipeline (synthetic data generation, OSFT fine-tuning, MLflow model registry, and the evaluation quality gate) that produced the served model; the deployment pulls its pre-built artifacts from S4, so none of those steps needs to re-run for the demo.
 
 
 ## Requirements
@@ -119,63 +98,38 @@
 
 ### Minimum hardware requirements
 
-> **CONTRIBUTOR TODO: add minimum hardware requirements**
->
-> This section is REQUIRED. Be SPECIFIC - don't say "GPU", say exactly which GPU.
->
-> **Include:**
-> - CPU: specify cores, requests, and limits
-> - Memory: specify GiB, requests, and limits  
-> - GPU: exact models (e.g., "NVIDIA A10, A100, L40S, or T4")
-> - Storage: if significant storage is needed
->
-> If your quickstart deploys a model, list the model's resource requirements separately.
->
-> **Example:**
->
-> **Application:**
-> - CPU: 2 vCPU (request) / 4 vCPU (limit)
-> - Memory: 4 GiB (request) / 8 GiB (limit)
->
-> **LLM (if deploying a model):**
-> - CPU: 4 vCPU (request) / 8 vCPU (limit)
-> - Memory: 16 GiB (request) / 32 GiB (limit)
-> - GPU: 1 NVIDIA GPU (A10, A100, L40S, T4, or similar)
->
-> > **Note**: If using MaaS (external model endpoint), GPU is not required.
+**Application stack (both paths):**
+- CPU: 1 vCPU (request) / 2 vCPU (limit) — BFF, UI, and OGX combined
+- Memory: 3 GiB (request) / 7 GiB (limit) — BFF 256 Mi/512 Mi, UI 128 Mi/256 Mi, OGX 2 Gi/6 Gi
+- Storage: ~30 GiB persistent — vector store (5 Gi), object store for corpus and artifacts (20 Gi), OGX data (2 Gi)
+
+**LLM — GPU path (vLLM + KServe, verified path):**
+- CPU: 4 vCPU (request) / 8 vCPU (limit)
+- Memory: 8 GiB (request) / 16 GiB (limit)
+- GPU: 1 NVIDIA GPU — verified on L40S; A10G and A100 80GB also work (the predictor tolerates the standard GPU-node taints)
+- Storage: 30 GiB persistent model-cache PVC (holds the ~13 GB GPT-OSS 20B MXFP4 snapshot across restarts) plus 10 GiB ephemeral scratch
+
+**LLM — CPU path (llama.cpp, demo-quality):**
+- CPU: 2 vCPU (request) / 8 vCPU (limit)
+- Memory: 12 GiB (request) / 16 GiB (limit)
+- Storage: 25 GiB shared volume for the GGUF checkpoint
+
+> **Note**: The CPU path exists so the demo runs on GPU-less clusters; expect demo-grade latency. The GPU path is the verified primary path.
 
 ### Minimum software requirements
 
-> **CONTRIBUTOR TODO: add minimum software requirements**
->
-> This section is REQUIRED. Be SPECIFIC about versions.
->
-> **Include:**
-> - OpenShift version (e.g., "OpenShift 4.14 or later")
-> - OpenShift AI version (e.g., "OpenShift AI 2.22 or later")
-> - Other platform dependencies (operators, services)
-> - Client tools (oc CLI, helm, etc.)
->
-> **BAD:** "Requires OpenShift AI"  
-> **GOOD:** "Tested with OpenShift AI 2.22-2.25 on OpenShift 4.14+"
+- Red Hat OpenShift 4.x with Red Hat OpenShift AI installed (verified on a cluster running the OpenShift AI rhoai-v3.5 components)
+- OpenShift AI Model Serving (KServe) with the vLLM ServingRuntime — required for the GPU path
+- OpenShift AI platform MLflow (operator-managed, used for model registry; the chart creates the consuming RBAC)
+- Client tools: `oc` CLI (4.x), `helm` 3.x, and `podman` (or `docker`) plus `make` for building images from source
 
 ### Required user permissions
 
-> **CONTRIBUTOR TODO: add user permissions**
->
-> This section is REQUIRED. Be clear about what permissions are needed.
->
-> **Options:**
-> - Regular user with standard permissions (preferred!)
-> - Namespace admin
-> - Cluster admin (only if absolutely necessary - explain why)
->
-> **Example:**
->
-> This quickstart can be deployed by any user with:
-> - Permission to create projects/namespaces
-> - Permission to deploy applications via Helm
-> - No cluster admin access required
+This quickstart can be deployed by a regular OpenShift user with:
+
+- Permission to create a project (namespace) and deploy into it via Helm
+- Permission to run workloads that consume GPUs in that namespace (GPU path)
+- No cluster-admin access required — the chart creates all of its RBAC (including the namespace-scoped MLflow role binding) inside the release namespace
 
 
 ## Deploy
@@ -184,251 +138,204 @@
 
 ### Prerequisites
 
-> **CONTRIBUTOR TODO: verify and update prerequisites**
->
-> List specific items users must have/do BEFORE running installation commands.
->
-> **Include:**
-> - Access to specific platforms/clusters
-> - CLI tools installed (with version requirements)
-> - Authentication/credentials needed
-> - Network access requirements
->
-> **Example:**
->
-> Before deploying, ensure you have:
-> - Access to a Red Hat OpenShift cluster with OpenShift AI 2.22+ installed
-> - `oc` CLI (version 4.14+) installed and authenticated
-> - `helm` CLI (version 3.12+) installed
-> - API key for your model endpoint (if using MaaS)
+Before deploying, ensure you have:
+
+- Access to a Red Hat OpenShift cluster with OpenShift AI installed (see [Minimum software requirements](#minimum-software-requirements))
+- `oc` CLI installed and logged in to the cluster
+- `helm` CLI (3.x) installed
+- `podman` (or `docker`) and `make`, if you will build the images yourself
+- A container registry you can push to (for example, a personal Quay repository), unless you deploy from the pre-built images in the default `quay.io/rh-ai-quickstart` registry
+- An optional HuggingFace token — only needed for gated models; GPT-OSS 20B and the embedding model are ungated, so most deployments need none
 
 ### Installation
 
-> **CONTRIBUTOR TODO: customize installation steps**
->
-> Provide STEP-BY-STEP instructions. Assume users have limited knowledge.
->
-> **Include:**
-> - Clear numbered steps
-> - Exact commands to run (users should be able to copy/paste)
-> - Explanation of what each major step does
-> - Any configuration choices users need to make
->
-> Test these steps yourself on a fresh environment to ensure they work!
->
-> **Key things to update:**
-> - Replace "my-quickstart" and "YOUR_QUICKSTART_NAME" with your actual names
-> - Add any additional --set flags specific to your quickstart
-> - If your quickstart requires a model, keep the model options section below
-> - If your quickstart does NOT require a model, remove the model options section below entirely
+All cluster operations go through Makefile targets; the targets wrap Helm, which is the sole cluster install entry point.
 
-1. Clone the repository:
-```bash
-git clone https://github.com/rh-ai-quickstart/YOUR_QUICKSTART_NAME.git
-cd YOUR_QUICKSTART_NAME
-```
-
-2. Create a new OpenShift project:
-```bash
-PROJECT="my-quickstart"
-oc new-project ${PROJECT}
-```
-
-3. Install using Helm:
+1. Clone the repository and configure your deployment:
 
 ```bash
-helm install my-quickstart ./chart --namespace ${PROJECT}
+git clone https://github.com/rh-ai-quickstart/network-operations-knowledge-assistant.git
+cd network-operations-knowledge-assistant
+
+cp .env.example .env    # edit: set IMAGE_REGISTRY to your registry (default: quay.io/rh-ai-quickstart)
+set -a; . ./.env; set +a
 ```
 
-#### If your quickstart requires a model
+The `.env` file also holds optional settings such as `NAMESPACE`, `SERVING_DEVICE`, and `HF_TOKEN`.
 
-**Option A: Use your own model (MaaS - Model as a Service)**
-
-If you have an existing model endpoint, provide the model name, endpoint, and API key:
-```bash
-helm install my-quickstart ./chart --namespace ${PROJECT} \
-  --set model.name=YOUR_MODEL_NAME \
-  --set model.endpoint=YOUR_MODEL_ENDPOINT \
-  --set model.api_key=YOUR_API_KEY
-```
-
-> **Note**: The `model.endpoint` should be the full URL including protocol and port if needed (e.g., `https://my-model.example.com` or `http://my-model:8080`).
-
-**Option B: Deploy with a model included in the chart**
-
-If you don't provide any model configuration, the chart will deploy a default model on your cluster:
-```bash
-helm install my-quickstart ./chart --namespace ${PROJECT}
-```
-
-> **Note**: Option B requires a GPU available in your cluster for the LLM deployment. See [Minimum hardware requirements](#minimum-hardware-requirements) for details. You must add your own model InferenceService template under `chart/templates/` for this option to work.
-
-#### Testing model access (before deploying)
-
-If you are bringing your own model (Option A), you can verify the endpoint is reachable **before** installing the chart:
+2. (Only if using your own registry) Build and push the application images:
 
 ```bash
-oc run test-model-access --rm -it --restart=Never \
-  --image=registry.access.redhat.com/ubi9/ubi-minimal:latest \
-  -- /bin/sh -c 'curl -sf --max-time 10 \
-    -H "Authorization: Bearer YOUR_API_KEY" \
-    -H "Content-Type: application/json" \
-    -d "{\"model\": \"YOUR_MODEL_NAME\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hello in one word.\"}], \"max_tokens\": 10}" \
-    "YOUR_MODEL_ENDPOINT/v1/chat/completions" && echo "" && echo "SUCCESS" || echo "FAILED"'
+make containers-build IMAGE_TAG=0.2.4
+make push-all-images REGISTRY=${IMAGE_REGISTRY} VERSION=0.2.4
 ```
 
-Replace `YOUR_API_KEY`, `YOUR_MODEL_NAME`, and `YOUR_MODEL_ENDPOINT` with your actual values.
+This builds the four application images (`noka-bff`, `noka-ui`, `noka-bootstrap`, `noka-llama-server`) and pushes them to your registry.
+
+3. Deploy to your OpenShift cluster:
+
+```bash
+make deploy SERVING_DEVICE=gpu NAMESPACE=<your-namespace>
+```
+
+The target runs `helm upgrade --install`, creates the namespace if needed, pulls subchart dependencies, and waits for post-install jobs (the first install downloads model weights and seeds the corpus, so allow up to 30 minutes on the GPU path). When deploying images you built yourself at a custom tag, pin the chart's image tags to match:
+
+```bash
+make deploy SERVING_DEVICE=gpu NAMESPACE=<your-namespace> \
+  HELM_SET="--set global.imageTag=0.2.4 --set bff.imageTag=0.2.4 --set bootstrap.imageTag=0.2.4"
+```
+
+#### Model
+
+The chart deploys its own model — OpenAI's open-weights **GPT-OSS 20B** (MXFP4) — so no external model endpoint or API key is needed:
+
+- **GPU path** (`SERVING_DEVICE=gpu`): vLLM behind a KServe InferenceService, full fidelity. Requires a GPU (see [Minimum hardware requirements](#minimum-hardware-requirements)).
+- **CPU path** (`SERVING_DEVICE=cpu`, the chart default): llama.cpp serving the pre-converted GGUF checkpoint pulled from the in-release object store — runs on GPU-less clusters at demo-quality latency.
+
+GPT-OSS 20B is ungated, so no HuggingFace token is required to download it. Model connectivity is verified after deployment by the included Helm test (part of `make verify-deploy`).
 
 ### Validating the deployment
 
-> **CONTRIBUTOR TODO: add validation steps**
->
-> Tell users how to verify the deployment was successful.
->
-> **Include:**
-> - Commands to check pod status
-> - How to access the application (routes, URLs)
-> - How to verify functionality (e.g., "run helm test")
-> - Expected output/behavior
->
-> **Example:**
->
-> 1. Check all pods are running:
->    ```bash
->    oc get pods -n ${PROJECT}
->    ```
->    
-> 2. Get the application URL:
->    ```bash
->    echo https://$(oc get route/my-app -n ${PROJECT} --template='{{.spec.host}}')
->    ```
->    
-> 3. Test the endpoint is responding:
->    ```bash
->    curl -s https://$(oc get route/my-app -n ${PROJECT} --template='{{.spec.host}}')/health
->    ```
->
-> If your quickstart uses a model, you can run the included Helm test:
-> ```bash
-> helm test my-quickstart --namespace ${PROJECT}
-> ```
->
-> If your quickstart does not use a model, remove the helm test step and add your own validation steps.
+1. Run the post-install smoke test:
+
+   ```bash
+   make verify-deploy NAMESPACE=<your-namespace>
+   ```
+
+   This checks the Helm release status, the UI and OGX routes, the BFF `/health` and `/ready` endpoints, the OGX `/v1/health` endpoint, sends a chat request end-to-end, and runs the included Helm test (`noka-test-model-access`, which verifies the served model is reachable and registered).
+
+2. Open the application:
+
+   The `verify-deploy` output prints the UI route host. Open `https://<ui-route-host>/` in a browser and ask an operational question, for example:
+
+   > What is the first step when the RAN alarm R-2003 fires?
+
+   Expected behavior: the assistant streams an answer grounded in the seeded runbooks, with the source documents cited inline below the reply.
+
+3. Expected `verify-deploy` output (abridged):
+
+   ```
+   UI: OK (<ui-route-host>)
+   {"status":"ok","service":"noka-bff", ...}
+   {"status":"OK"}
+   == chat smoke test ==
+   ... session ... done ... model noka-llm/openai/gpt-oss-20b ...
+   == helm test ==
+   PHASE: Succeeded
+   ```
+
+   If any check fails, inspect the post-install jobs and pods in the deploy namespace from the OpenShift console — the bootstrap, seed, and model-sync jobs must show `Complete` before the assistant can answer.
 
 ### Delete
 
-> **CONTRIBUTOR TODO: verify deletion steps**
->
-> Provide clear instructions to cleanly remove the deployment.
->
-> **Include:**
-> - Command to uninstall via Helm
-> - Any manual cleanup needed (secrets, PVCs, etc.)
-> - How to verify complete removal
->
-> Users should be able to return their environment to pre-deployment state.
->
-> **Example:**
->
-> To completely remove the deployment:
->
-> 1. Uninstall the Helm release:
->    ```bash
->    helm uninstall my-quickstart --namespace ${PROJECT}
->    ```
->
-> 2. (Optional) Delete the project:
->    ```bash
->    oc delete project ${PROJECT}
->    ```
+To remove the deployment:
+
+1. Uninstall the Helm release:
+
+   ```bash
+   make undeploy NAMESPACE=<your-namespace>
+   ```
+
+2. Persistent volumes created by the release (vector-store data, object store, model cache) are retained after uninstall so a re-deploy can reuse them. To return the cluster fully to its pre-deployment state, delete the project from the OpenShift web console (or with your cluster's standard project-deletion flow), which removes the namespace and everything in it.
 
 ## Repository structure
 
-> **CONTRIBUTOR TODO: update the file tree**
->
-> Show the organization of your repository so contributors understand where things are.
->
-> Update this to reflect your actual structure - add application code directories, additional config folders, etc.
->
-> Keep it concise - don't list every single file, just the important directories and key files.
-
 ```
 .
-├── chart/                    # Helm chart for deploying the quickstart
-│   ├── Chart.yaml            # Chart metadata
-│   ├── values.yaml           # Default configuration values (model info, resources, etc.)
-│   └── templates/            # Kubernetes resource templates
-│       ├── test-model-access.yaml  # Helm test for verifying model connectivity
-│       └── ...               # Add your templates here (deployments, services, etc.)
+├── chart/                     # Helm chart — the sole cluster install entry point
+│   ├── values.yaml            # CPU demo-path defaults
+│   ├── values-gpu.yaml        # GPU overlay (vLLM + KServe via llm-service)
+│   ├── values-ci.yaml         # CI values (Kind E2E: no Routes, small model)
+│   └── templates/             # BFF/UI/OGX wiring, jobs, RBAC, Helm test
+├── packages/
+│   ├── api/                   # Chatbot BFF (FastAPI) — /api/chat, health, OGX client
+│   ├── ui/                    # Chat UI (React 19 + TypeScript + Vite)
+│   ├── bootstrap/             # Artifact-fetch, corpus-seed, and model-sync jobs
+│   └── evals/                 # lm-eval telecom-QA + RAGAS evaluation suites
+├── serving/llama-server/      # CPU-path llama.cpp server (Containerfile + entrypoint)
+├── corpus/                    # Demo telecom runbooks baked into the bootstrap image
+├── notebooks/                 # SDG and OSFT workbench notebooks (build-time pipeline)
+├── compose/                   # Local podman-compose stack (CPU path, no cluster)
+├── scripts/ci/                # CI helpers (Kind E2E, nightly evals)
+├── agent-fleet/               # Optional multi-agent code-review fleet
 ├── docs/
-│   └── images/               # Architecture diagrams and screenshots
+│   ├── images/                # Architecture diagram (Mermaid source)
+│   └── demo-script.md         # ~10-minute demo walkthrough
 └── README.md
 ```
 
-> **EXAMPLE:** If your quickstart includes application source code (e.g., a web UI, API server), add it as a sibling directory to chart/. For example:
-> ```
-> ├── my-app/                 # Application source code
-> │   ├── app.py
-> │   ├── Containerfile
-> │   └── requirements.txt
-> ```
-
 ## References
 
-> **CONTRIBUTOR TODO: add relevant links**
->
-> This section is RECOMMENDED but optional.
->
-> **Include links to:**
-> - Official documentation for technologies used
-> - Blog posts or articles about the use case
-> - Research papers or whitepapers
-> - Related quickstarts or examples
-> - Partner/vendor documentation
->
-> **Example:**
-> - [OpenShift AI Documentation](https://docs.redhat.com/en/openshift-ai)
-> - [LangChain Documentation](https://langchain.com/docs)
-> - [Blog: Building HIPAA-Compliant AI Applications](https://example.com/blog)
->
-> _Remove this section entirely if you have no references to add._
+- [Red Hat OpenShift AI Documentation](https://docs.redhat.com/en/openshift-ai)
+- [OpenAI GPT-OSS models](https://github.com/openai/gpt-oss)
+- [vLLM Documentation](https://docs.vllm.ai)
+- [KServe Documentation](https://kserve.github.io)
+- [pgvector](https://github.com/pgvector/pgvector)
+- [Docling](https://github.com/docling-project/docling)
+- [MLflow](https://mlflow.org)
 
 ## Technical details
 
-> **CONTRIBUTOR TODO: add technical deep dive**
->
-> This section is OPTIONAL.
->
-> **Use this for:**
-> - How the components work together technically
-> - Implementation details developers would want to know
-> - Model details (size, quantization, context window)
-> - API endpoints and integration points
-> - Performance characteristics
->
-> This is where technical depth goes - the earlier sections focus on the use case.
->
-> _Remove this section if not needed._
+### Served model
+
+GPT-OSS 20B (MXFP4, ~13 GB weights, 8192-token context). On the GPU path it is served by vLLM 0.11.x behind a KServe `InferenceService` (rawDeployment mode) and downloaded once to a persistent 30 Gi `model-cache` PVC. On the CPU path, a pre-converted GGUF checkpoint is served by llama.cpp's `llama-server` in a 16 Gi pod. The model id is registered in the OGX orchestrator as `noka-llm/openai/gpt-oss-20b` and in the platform MLflow registry with its S3 artifact source.
+
+### Components
+
+| Component | Image | Role |
+|-----------|-------|------|
+| Chat UI | `noka-ui` (React 19 + Vite) | Chat surface, streams SSE replies, renders inline `file_citation` sources |
+| Chatbot BFF | `noka-bff` (FastAPI) | `/api/chat` proxy, session handling, graceful degradation if a dependency is down |
+| RAG orchestration | `odh-ogx-core` (OGX) | Responses API with `file_search`, inline embedding model, vector-store binding |
+| Vector store | PostgreSQL + pgvector | Content, embedding, and metadata rows for the corpus |
+| Generation (GPU) | vLLM + KServe | Full-fidelity serving of GPT-OSS 20B |
+| Generation (CPU) | `noka-llama-server` (llama.cpp) | GGUF serving for GPU-less clusters |
+| Object store | aws-compatible-storage (S4) | Demo corpus, model artifacts, eval fixtures |
+| Bootstrap/seed | `noka-bootstrap` | Idempotent helm-hook jobs: artifact fetch, corpus chunk+embed+register, model sync |
+
+Post-install jobs (bootstrap, seed, model-sync) are Helm hooks that short-circuit on completion markers, so re-deploys and upgrades are fast.
+
+### Environment variables
+
+User-facing configuration lives in `.env` (see `.env.example`) and is picked up by the Makefile and the containers:
+
+| Variable | Component | Purpose |
+|----------|-----------|---------|
+| `IMAGE_REGISTRY` | Makefile | Registry for the application images (default `quay.io/rh-ai-quickstart`) |
+| `NAMESPACE` | Makefile | Target namespace (default `noka-ofridman`) |
+| `SERVING_DEVICE` | Makefile | `cpu` or `gpu` — selects the serving path (`gpu` layers `chart/values-gpu.yaml`) |
+| `HF_TOKEN` | Makefile | Optional HuggingFace token, passed as `serving.hfToken` at deploy time; only needed for gated models |
+| `VITE_API_BASE_URL` | UI | BFF base URL for local dev; leave empty in-cluster (same-origin `/api`) |
+| `OGX_BASE_URL` | BFF | OGX orchestrator endpoint (set in-cluster by Helm) |
+| `OGX_MODEL` | BFF | Served model id registered in OGX |
+| `OGX_VECTOR_STORE_NAME` | BFF | Vector store holding the demo corpus; resolved to OGX's generated id at runtime |
+| `OGX_VECTOR_STORE_ID` | BFF | Direct vector-store id override |
+| `OGX_API_KEY` | BFF | Optional API key for OGX |
+| `MODEL_TIMEOUT_SECONDS` | BFF | Timeout for model calls (default 60) |
+| `CORS_ORIGINS` | BFF | Comma-separated allowed CORS origins |
+| `S4_ENDPOINT` / `S4_SECURE` | bootstrap/seed | Object-store endpoint and TLS flag |
+| `S4_ACCESS_KEY` / `S4_SECRET_KEY` | bootstrap/seed | Object-store credentials |
+| `S4_BUCKET` | bootstrap/seed | Bucket for corpus and artifacts (default `noka-artifacts`) |
+| `OGX_WAIT_SECONDS` | seed | Seconds to wait for OGX health before seeding (default 900) |
+| `MLFLOW_TRACKING_URI` | jobs | Platform MLflow tracking URL (in-cluster, set by Helm) |
+| `MODEL_PATH` / `MODEL_URL` | llama-server | GGUF location on the shared volume, or download URL when absent |
+| `CTX_SIZE` / `PORT` | llama-server | Context window (default 8192) and listen port |
+| `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` | evals | OpenAI-compatible endpoint of the model under evaluation |
+
+### Security notes
+
+- No external AI API is called in the answer path; the model runs on-cluster, and model endpoints are cluster-local Services with no external Routes.
+- A HuggingFace token is only needed for gated models and is supplied at deploy time (`--set serving.hfToken`), never committed; it is mounted only into serving/ingestion workloads.
+- The chart ships documented demo credentials for its cluster-internal services (pgvector password, object-store key). These services are ClusterIP-only with no external route, but **change them before any use beyond a demo** via the corresponding `--set` flags.
+- The application pods run under a namespace-scoped ServiceAccount; the only cross-namespace RBAC is the chart-created role binding to the platform MLflow, limited to the release namespace.
+- OpenShift Routes use edge TLS termination; in-cluster MLflow traffic uses TLS with the service CA.
 
 ## Tags
 
-> **CONTRIBUTOR TODO: add metadata and tags for publication**
->
-> Tags are REQUIRED for publication to redhat.com catalog.
->
-> **Fill in:**
-> - **Title:** (must match H1 heading, max 64 chars)
-> - **Description:** (must match short description, max 160 chars)
-> - **Industry:** ONE from the list in CONTRIBUTING.md (e.g., Healthcare, Retail, Financial Services)
-> - **Product:** Primary Red Hat product (e.g., OpenShift AI, OpenShift, RHEL)
-> - **Use case:** Optional descriptor (e.g., security, automation, productivity)
-> - **Partner:** Optional, list partners if applicable (e.g., NVIDIA, Intel)
->
-> **Example:**
->
-> **Title:** Protect patient data with LLM guardrails  
-> **Description:** Deploy HIPAA-compliant AI assistants for healthcare with built-in data protection and audit logging  
-> **Industry:** Healthcare provider  
-> **Product:** OpenShift AI  
-> **Use case:** Security, compliance  
-> **Partner:** N/A  
+**Title:** Network Operations Knowledge Assistant
+**Description:** Give telecom NOC engineers grounded, source-cited answers from their runbooks with an on-cluster RAG assistant on OpenShift AI.
+**Industry:** Telecommunications
+**Product:** OpenShift AI
+**Use case:** knowledge management, network operations
+**Partner:** N/A
+**Contributor org:** Red Hat

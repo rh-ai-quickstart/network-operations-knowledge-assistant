@@ -35,7 +35,7 @@ eval-results/
 .codex
 .cursor
 graphify-out
+.qs-factory
 
-# Agent fleet runtime artifacts
-agent-fleet/work/
-agent-fleet/logs/
+# Agent fleet — local-only routine (prompts, settings, work dirs, logs)
+agent-fleet/
