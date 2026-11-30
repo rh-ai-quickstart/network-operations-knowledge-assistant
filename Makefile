@@ -37,9 +37,13 @@ SERVING_DEVICE ?= cpu
 # entry. MODEL_NAME overrides the derived name.
 MODEL_URL ?=
 MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
-# Extra helm args appended to deploy (e.g. HELM_SET=--set foo=bar) and
-# the --create-namespace flag (nightly CI clears it: the pre-provisioned
-# ServiceAccount has no rights to query/create Namespace objects).
+# Extra helm VALUE flags appended to deploy (e.g. HELM_SET=--set foo=bar)
+# and the --create-namespace flag (nightly CI clears it: the
+# pre-provisioned ServiceAccount has no rights to query/create Namespace
+# objects). HELM_SET is also fed to the pre-upgrade chart render that
+# computes the ogx-run-config checksum, so it must be valid for
+# `helm template` too, not just `helm upgrade` (a bad flag fails the
+# deploy loudly).
 HELM_SET ?=
 CREATE_NAMESPACE ?= --create-namespace
 
@@ -162,6 +166,20 @@ GPU_VALUES := $(if $(filter gpu,$(SERVING_DEVICE)),-f chart/values-gpu.yaml,)
 DEV_VALUES := $(if $(filter cpu-dev,$(SERVING_DEVICE)),-f chart/values-dev.yaml,)
 DEVICE_VALUES := $(GPU_VALUES) $(DEV_VALUES)
 
+# Value flags shared by deploy and the ogx-run-config checksum render
+# (APPENG-7108): one definition so the checksum always hashes exactly the
+# values being deployed, on every serving-device path. Recursive (=) so
+# reassignments of the inputs (e.g. target-specific DEVICE_VALUES) are
+# honored at expansion time.
+HELM_VALUE_FLAGS = \
+	--set global.imageRegistry=$(IMAGE_REGISTRY) \
+	--set global.imageTag=$(IMAGE_TAG) \
+	$(DEVICE_VALUES) \
+	$(if $(HF_TOKEN),--set serving.hfToken=$${HF_TOKEN},) \
+	$(if $(MODEL_URL),--set serving.cpu.modelUrl=$(MODEL_URL) --set serving.cpu.modelPath=/artifacts/models/$(notdir $(MODEL_URL)),) \
+	$(if $(MODEL_NAME),--set serving.cpu.modelRegistry.modelName=$(MODEL_NAME),) \
+	$(HELM_SET)
+
 ## helm-dep: refresh chart subchart dependencies (ai-architecture-charts)
 helm-dep:
 	helm dependency update chart/
@@ -177,27 +195,52 @@ helm-lint: helm-dep
 
 ## helm-template: render manifests for all serving paths and the
 ## guardrails- and GSMA-enabled paths (no TrustyAI needed to render,
-## only to deploy)
+## only to deploy), and verify the OGX rollout checksum mechanism
+## (APPENG-7108) through the same script `make deploy` uses: the
+## ogx-run-config checksum must change with the config content and
+## render as a pod annotation on the ogx-ai Deployment.
 helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set corpus.gsma.enabled=true > /dev/null
-	@echo "chart renders cleanly (cpu + gpu + cpu-dev + guardrails + gsma)"
+	@set -e; \
+	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
+	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \
+	test -n "$$SHA_OFF" && test -n "$$SHA_ON" \
+		|| { echo "helm-template FAILED: ogx-run-config checksum not produced (is ogx-ai enabled?)"; exit 1; }; \
+	test "$$SHA_OFF" != "$$SHA_ON" \
+		|| { echo "helm-template FAILED: ogx-run-config checksum unchanged when guardrails.enabled flips"; exit 1; }; \
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true \
+		--set-string "ogx-ai.podAnnotations.noka\.io/ogx-run-config-checksum=$$SHA_ON" \
+		| grep -q "noka.io/ogx-run-config-checksum: $$SHA_ON" \
+		|| { echo "helm-template FAILED: ogx-run-config checksum annotation missing from the ogx-ai Deployment"; exit 1; }; \
+	echo "chart renders cleanly (cpu + gpu + cpu-dev + guardrails + gsma)"; \
+	echo "ogx-run-config checksum verified (changes with config content, renders as ogx-ai pod annotation)"
 
-## deploy: install/upgrade the release (helm-only cluster entry point)
+## deploy: install/upgrade the release (helm-only cluster entry point).
+## Injects a sha256 of the rendered ogx-run-config ConfigMap (plus the
+## ogx-ai-env Secret, see scripts/ogx-run-config-checksum.sh) as the
+## ogx-ai pod annotation noka.io/ogx-run-config-checksum (APPENG-7108):
+## the ogx-ai subchart has no rollout hook of its own, so without it a
+## run-config change (e.g. flipping guardrails.enabled) would leave stale
+## OGX pods serving the old config. A failed checksum render is fatal —
+## it must never be mistaken for "ogx-ai disabled".
 deploy: helm-dep
+	@set -e; \
+	OGX_SHA="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) $(HELM_VALUE_FLAGS))"; \
+	if test -n "$$OGX_SHA"; then \
+		echo "ogx-run-config checksum: $$OGX_SHA"; \
+		OGX_SET="--set-string ogx-ai.podAnnotations.noka\.io/ogx-run-config-checksum=$$OGX_SHA"; \
+	else \
+		echo "ogx-ai disabled — no ogx-run-config in the render, skipping rollout checksum"; \
+	fi; \
 	helm upgrade --install $(HELM_RELEASE) chart/ \
 		--namespace $(NAMESPACE) $(CREATE_NAMESPACE) \
 		--timeout 30m \
-		--set global.imageRegistry=$(IMAGE_REGISTRY) \
-		--set global.imageTag=$(IMAGE_TAG) \
-		$(DEVICE_VALUES) \
-		$(if $(HF_TOKEN),--set serving.hfToken=$${HF_TOKEN},) \
-		$(if $(MODEL_URL),--set serving.cpu.modelUrl=$(MODEL_URL) --set serving.cpu.modelPath=/artifacts/models/$(notdir $(MODEL_URL)),) \
-		$(if $(MODEL_NAME),--set serving.cpu.modelRegistry.modelName=$(MODEL_NAME),) \
-		$(HELM_SET)
+		$(HELM_VALUE_FLAGS) \
+		$$OGX_SET
 	@$(MAKE) --no-print-directory deploy-notes
 
 deploy-notes:

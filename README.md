@@ -202,6 +202,18 @@ The chart deploys its own model — OpenAI's open-weights **GPT-OSS 20B** (MXFP4
 
 GPT-OSS 20B is ungated, so no HuggingFace token is required to download it. Model connectivity is verified after deployment by the included Helm test (part of `make verify-deploy`).
 
+#### Guardrails (optional chat moderation)
+
+Chat input/output moderation (NeMo Guardrails, deployed by the TrustyAI operator) is disabled by default: enabling it requires a TrustyAI operator build that ships the `NemoGuardrails` CR and `trustyai: Managed` on the DataScienceCluster (see the `guardrails` section of `chart/values.yaml`). Enable it with:
+
+```bash
+make deploy HELM_SET="--set guardrails.enabled=true"
+```
+
+This enablement is one-shot: nothing persists the flag, so the next plain `make deploy` re-disables guardrails. To keep it on across deploys, set `HELM_SET` in your gitignored `.env` (same format as `.env.example`).
+
+On the OGX side, flipping `guardrails.enabled` only rewrites the `ogx-run-config` ConfigMap (the moderation endpoint OGX calls); the guardrails stack and the BFF change too, but they roll on their own helm-revision annotations. The ogx-ai subchart carries no rollout annotation of its own, so `make deploy` additionally passes a sha256 checksum of that ConfigMap — plus the `ogx-ai-env` Secret, whose `envFrom`-consumed data does not otherwise change the pod template — as the `noka.io/ogx-run-config-checksum` pod annotation (`scripts/ogx-run-config-checksum.sh`): the OGX pods roll when the config content changes and stay put otherwise. If you upgrade with bare `helm upgrade` instead of `make deploy`, the checksum is not injected: restart OGX manually after any run-config change (`oc rollout restart deployment/ogx-ai -n <namespace>`), otherwise chat streams unmoderated while the health endpoints stay green.
+
 ### Validating the deployment
 
 1. Run the post-install smoke test:

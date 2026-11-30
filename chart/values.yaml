@@ -249,6 +249,19 @@ ogx-ai:
       mountPath: /.llama
     - name: cache
       mountPath: /.cache
+  # OGX pod rollout on run-config changes (APPENG-7108): on the OGX side,
+  # flipping guardrails.enabled (or any other ogx-run-config input) only
+  # rewrites the ogx-run-config ConfigMap, and the subchart has no
+  # checksum or revision rollout hook of its own — podAnnotations come
+  # from static values. `make deploy` therefore renders the chart with
+  # the same value flags, hashes the ogx-run-config ConfigMap plus the
+  # ogx-ai-env Secret (scripts/ogx-run-config-checksum.sh — envFrom
+  # secret data does not otherwise change the pod template), and injects
+  # the hash as the noka.io/ogx-run-config-checksum pod annotation
+  # (--set-string), so the OGX pods roll only when the config content
+  # actually changes. Deploying with bare `helm upgrade` skips that
+  # injection: restart the OGX Deployment manually after changing the
+  # run config.
   resources:
     requests:
       cpu: 500m
