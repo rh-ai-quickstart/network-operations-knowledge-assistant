@@ -258,6 +258,59 @@ pipelines:
   # models/, and sdg/ prefixes the other Jobs use.
   artifactBasePath: pipelines
 
+# ─── OSFT fine-tuning (GAP-12) ──────────────────────────────────
+# In-cluster orthogonal-subspace fine-tuning of the served base model,
+# as a TrainJob handled by the Red Hat Training Operator. Requires the
+# Training Operator and a GPU node — both absent from the Kind CI
+# cluster, hence disabled by default (`helm template --set
+# osft.enabled=true` renders the path). The trainer image is built on
+# demand (`make containers-build-osft` — deliberately NOT part of
+# containers-build: the torch image is huge and only GPU clusters need
+# it).
+#
+# The finished checkpoint lands in the raw S4 prefix
+# (osft.checkpointS3Prefix) — never in the serving prefix. Promotion to
+# serving is gate-controlled (packages/bootstrap checkpoint_sync +
+# packages/evals evals-gate): a checkpoint is only staged and registered
+# after its eval gate passes.
+osft:
+  enabled: false
+  # -- Trainer image (runs python -m noka_osft.train)
+  image: noka-osft-trainer
+  # -- Base model fine-tuned (HuggingFace id; must match the served
+  # model). gpt-oss-20b is ungated — no HF token needed.
+  baseModel: openai/gpt-oss-20b
+  # -- SDG training data, as an S4 key under the bootstrap bucket. The
+  # SDG step is notebook-only today (GAP-11); the notebook uploads
+  # sdg/sdg_output.jsonl.
+  trainDataS3Key: sdg/sdg_output.jsonl
+  # -- Raw checkpoint prefix in the bootstrap bucket (keep distinct from
+  # the gated promotion prefix models/<base>/osft/...).
+  checkpointS3Prefix: checkpoints
+  # -- Checkpoint name (S4 segment under the raw prefix). Bump per
+  # training run: a completed upload (S4 _complete marker) is skipped.
+  checkpointName: model-1
+  # -- OSFT knobs (see notebooks/osft/osft_finetune.ipynb):
+  # unfreeze_rank_ratio 0.2-0.3 is the recommended band.
+  unfreezeRankRatio: "0.25"
+  epochs: 3
+  effectiveBatchSize: 32
+  learningRate: "1.0e-4"
+  # -- Trainer pod resources (one replica). The GPU request schedules
+  # the TrainJob onto a GPU node.
+  resources:
+    requests:
+      cpu: "8"
+      memory: 48Gi
+      nvidia.com/gpu: "1"
+    limits:
+      cpu: "8"
+      memory: 64Gi
+      nvidia.com/gpu: "1"
+  # -- Scratch (emptyDir) for the HF base-model snapshot (~13GB) plus
+  # the trained checkpoint before its S4 upload.
+  scratchSize: 60Gi
+
 # ─── Corpus seeding ─────────────────────────────────────────────
 # Lightweight seed Job (chunk corpus from S4 → embed + insert via OGX)
 # replaces the ingestion-pipeline subchart (which would require a full

@@ -1,0 +1,91 @@
+"""SDG training data (JSONL) as chat samples.
+
+The trainer accepts the row shapes the fine-tuning chain can realistically
+produce today: OpenAI ``messages`` arrays (what SDG Hub flows that emit
+instruction/response pairs are normalized to), the classic
+``instruction``/``response`` (and ``question``/``answer``) SFT pairs, and
+the knowledge-infusion shape (``document`` + generated ``response``) the
+``sdg_output.jsonl`` rows use before any normalization step exists
+(GAP-11, SDG in-cluster, is still deferred — the notebook writes this
+shape).
+"""
+
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+# (user field, assistant field) pairs, tried in order.
+PAIR_FIELDS = (
+    ("instruction", "response"),
+    ("question", "answer"),
+    ("prompt", "completion"),
+    ("document", "response"),
+)
+
+
+class SampleError(Exception):
+    """Training data is empty or a row matches no known schema."""
+
+
+@dataclass(frozen=True)
+class ChatSample:
+    """One supervised chat turn (system prompt optional)."""
+
+    user: str
+    assistant: str
+    system: str | None = None
+
+
+def sample_from_row(row: dict) -> ChatSample:
+    """One JSONL row as a ChatSample.
+
+    ``messages`` rows are used verbatim (system prompt included when
+    present). Plain pair rows get no system prompt — the serving stack's
+    system prompt is applied at inference time, not baked into training.
+    """
+    if not isinstance(row, dict):
+        raise SampleError(f"row must be a JSON object, got {type(row).__name__}")
+    messages = row.get("messages")
+    if isinstance(messages, list):
+        return _from_messages(messages)
+    for user_field, assistant_field in PAIR_FIELDS:
+        user, assistant = row.get(user_field), row.get(assistant_field)
+        if isinstance(user, str) and isinstance(assistant, str) and user and assistant:
+            return ChatSample(user=user, assistant=assistant)
+    raise SampleError(f"row matches no known schema (tried messages, {PAIR_FIELDS}): {row!r}")
+
+
+def _from_messages(messages: list) -> ChatSample:
+    """An OpenAI messages array (system? + user + assistant) as a ChatSample."""
+    roles = {message.get("role") for message in messages if isinstance(message, dict)}
+    if not {"user", "assistant"} <= roles:
+        raise SampleError(f"messages need at least user and assistant roles: {messages!r}")
+    texts = {
+        message.get("role"): message.get("content")
+        for message in messages
+        if isinstance(message, dict)
+        and message.get("role") in ("system", "user", "assistant")
+        and isinstance(message.get("content"), str)
+    }
+    if "user" not in texts or "assistant" not in texts:
+        raise SampleError(f"messages have empty user or assistant content: {messages!r}")
+    return ChatSample(user=texts["user"], assistant=texts["assistant"], system=texts.get("system"))
+
+
+def parse_samples(lines: Iterable[str]) -> list[ChatSample]:
+    """Every non-blank JSONL line as a ChatSample; empty input is an error."""
+    samples: list[ChatSample] = []
+    for number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise SampleError(f"line {number} is not valid JSON: {error}") from error
+        try:
+            samples.append(sample_from_row(row))
+        except SampleError as error:
+            raise SampleError(f"line {number}: {error}") from error
+    if not samples:
+        raise SampleError("no training samples in input")
+    return samples

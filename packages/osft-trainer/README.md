@@ -1,0 +1,55 @@
+# OSFT trainer (GAP-12)
+
+In-cluster orthogonal-subspace fine-tuning (OSFT) of the served base
+model on the SDG training data. Runs as the custom trainer step of the
+TrainJob the chart renders (`osft.enabled` — see
+`chart/templates/osft-trainjob.yaml`), or standalone:
+
+```sh
+python -m noka_osft.train \
+    --base-model=openai/gpt-oss-20b \
+    --train-data-path=s3://noka-artifacts/sdg/sdg_output.jsonl \
+    --output-dir=/output/model \
+    --unfreeze-rank-ratio=0.25
+```
+
+## What it does
+
+1. Pulls the training JSONL (local path or `s3://` URI; S4 credentials
+   come from the `S4_*` env the chart mounts).
+2. Downloads the base model from HuggingFace (ungated for gpt-oss-20b)
+   and freezes every parameter.
+3. Attaches OSFT adapters to the attention/MLP projections: a frozen
+   random-orthogonal `A` (rank =
+   `round(unfreeze_rank_ratio · min(in, out))`) and a trainable
+   zero-initialized `B`, so the update `ΔW = BᵀA` lives in a fixed
+   r-dimensional subspace of each layer's input space.
+4. Fine-tunes only the `B` matrices (AdamW, prompt-masked loss — only
+   assistant tokens count), then folds `ΔW` back into the weights.
+5. Saves a vanilla HF checkpoint (safetensors + tokenizer +
+   `train_metadata.json` with lineage) and — when the S4 env is
+   configured — uploads it under the **raw** prefix
+   (`checkpoints/<base>/<name>`).
+
+## Relation to the promotion gate
+
+The raw prefix is deliberately distinct from the gated promotion prefix
+(`models/<base>/osft/<name>`, `packages/bootstrap` `checkpoint_sync`).
+Nothing served reads the raw prefix: the promotion flow downloads from
+it, runs the eval gate (`packages/evals` `evals-gate`), and only a
+passing checkpoint is staged to the serving prefix and registered in
+MLflow. A completed upload (S4 `_complete` marker) is skipped on
+re-runs — bump `osft.checkpointName` for a new run.
+
+## Development
+
+```sh
+uv sync                # light deps only (CI runs lint + tests on these)
+uv sync --group train  # + torch/transformers for the torch-marked tests
+uv run pytest
+```
+
+The torch-dependent tests (`test_osft.py`, `test_train.py`) skip when
+torch is absent — `uv run pytest` in CI exercises the pure logic
+(config, data parsing, S4 wiring); `uv sync --group train` unlocks the
+full suite, including a tiny-model end-to-end training run on CPU.

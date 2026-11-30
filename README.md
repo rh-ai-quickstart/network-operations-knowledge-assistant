@@ -272,6 +272,7 @@ To remove the deployment:
 │   ├── api/                   # Chatbot BFF (FastAPI) — /api/chat, health, OGX client
 │   ├── ui/                    # Chat UI (React 19 + TypeScript + Vite)
 │   ├── bootstrap/             # Artifact-fetch, corpus-seed, and model-sync jobs
+│   ├── osft-trainer/          # In-cluster OSFT fine-tuning trainer (TrainJob step, GAP-12)
 │   └── evals/                 # lm-eval telecom-QA + RAGAS evaluation suites
 ├── serving/llama-server/      # Dev-flag llama.cpp server (Containerfile + entrypoint)
 ├── corpus/                    # Demo telecom runbooks baked into the bootstrap image

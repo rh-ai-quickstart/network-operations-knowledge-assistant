@@ -1,0 +1,61 @@
+"""Training configuration for the OSFT trainer.
+
+The CLI flags mirror the TrainJob trainer command the chart renders
+(``chart/templates/osft-trainjob.yaml``), so the manifest is the single
+place parameters are changed.
+"""
+
+import argparse
+from dataclasses import dataclass
+
+# Recommended band for runbook knowledge infusion (see
+# notebooks/osft/osft_finetune.ipynb): low preserves general telecom
+# knowledge (lm-eval MCQ leg), high absorbs more runbook specificity
+# (RAGAS faithfulness leg).
+RECOMMENDED_RATIO_BAND = (0.2, 0.3)
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    """One OSFT training run, as the TrainJob passes it in."""
+
+    base_model: str
+    train_data_path: str
+    output_dir: str
+    unfreeze_rank_ratio: float
+    epochs: int
+    effective_batch_size: int
+    learning_rate: float
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.base_model:
+            raise ValueError("base model must not be empty")
+        if not 0 < self.unfreeze_rank_ratio <= 1:
+            raise ValueError(
+                f"unfreeze_rank_ratio must be in (0, 1], got {self.unfreeze_rank_ratio}"
+            )
+        if self.epochs < 1:
+            raise ValueError(f"epochs must be >= 1, got {self.epochs}")
+        if self.effective_batch_size < 1:
+            raise ValueError(f"effective_batch_size must be >= 1, got {self.effective_batch_size}")
+        if self.learning_rate <= 0:
+            raise ValueError(f"learning_rate must be > 0, got {self.learning_rate}")
+
+    @property
+    def gradient_accumulation_steps(self) -> int:
+        """Per-sample steps per optimizer step (micro-batch is one sample)."""
+        return self.effective_batch_size
+
+    @classmethod
+    def from_cli(cls, argv: list[str] | None = None) -> "TrainConfig":
+        parser = argparse.ArgumentParser(prog="noka_osft.train")
+        parser.add_argument("--base-model", required=True)
+        parser.add_argument("--train-data-path", required=True)
+        parser.add_argument("--output-dir", required=True)
+        parser.add_argument("--unfreeze-rank-ratio", type=float, required=True)
+        parser.add_argument("--epochs", type=int, default=3)
+        parser.add_argument("--effective-batch-size", type=int, default=32)
+        parser.add_argument("--learning-rate", type=float, default=1e-4)
+        parser.add_argument("--seed", type=int, default=0)
+        return cls(**vars(parser.parse_args(argv)))

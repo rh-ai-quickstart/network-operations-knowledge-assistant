@@ -1,0 +1,37 @@
+[project]
+name = "noka-osft-trainer"
+version = "0.1.0"
+description = "In-cluster OSFT (orthogonal subspace fine-tuning) trainer for the NOC assistant model (GAP-12)"
+requires-python = ">=3.12"
+dependencies = [
+    # S4 (S3-compatible) upload of the trained checkpoint (sources.py,
+    # checkpoint_store.py). Torch and transformers stay in the opt-in
+    # ``train`` group — see below.
+    "boto3>=1.35",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11",
+]
+# Heavy training runtime — install with: uv sync --group train
+# (mirrors packages/evals' ``runners`` group: CI and plain ``uv sync``
+# never pull torch). The Containerfile installs this group.
+train = [
+    "torch>=2.5",
+    "transformers>=4.53",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.10"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.uv]
+package = true
+
+[tool.uv.build-backend]
+module-name = "noka_osft"

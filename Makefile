@@ -61,10 +61,10 @@ CHAT_SMOKE_TIMEOUT ?= 300
 GUARDRAILS_SMOKE_TIMEOUT ?= 30
 
 
-PY_PACKAGES := packages/api packages/bootstrap packages/evals
+PY_PACKAGES := packages/api packages/bootstrap packages/evals packages/osft-trainer
 UI_PACKAGE := noka-ui
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-run
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-osft clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-run
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -159,6 +159,14 @@ containers-build-bootstrap:
 containers-build-llama-server:
 	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-llama-server:$(IMAGE_TAG) -f serving/llama-server/Containerfile serving/llama-server
 
+# OSFT trainer (GAP-12): built on demand for GPU clusters running the
+# TrainJob (chart: osft.enabled). Deliberately NOT part of
+# containers-build / build-all-images — the torch image is huge and only
+# the fine-tuning path needs it. Push with:
+#   $(CONTAINER_TOOL) push $(IMAGE_REGISTRY)/noka-osft-trainer:$(IMAGE_TAG)
+containers-build-osft:
+	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-osft-trainer:$(IMAGE_TAG) -f packages/osft-trainer/Containerfile .
+
 ## push-images: push all application images at IMAGE_REGISTRY:IMAGE_TAG
 push-images:
 	@for img in noka-bff noka-ui noka-bootstrap noka-llama-server; do \
@@ -209,11 +217,12 @@ helm-lint: helm-dep
 	helm lint chart/ --set guardrails.enabled=true
 	helm lint chart/ --set pipelines.enabled=true
 	helm lint chart/ --set corpus.gsma.enabled=true
+	helm lint chart/ --set osft.enabled=true
 
 ## helm-template: render manifests for all serving paths, the
-## sdg-enabled path, and the guardrails-, pipelines-, and GSMA-enabled
-## paths (no TrustyAI or DSPO needed to render, only to deploy), and
-## verify the OGX rollout checksum
+## sdg-enabled path, and the guardrails-, pipelines-, GSMA-, and
+## OSFT-enabled paths (no TrustyAI or DSPO needed to render, only to
+## deploy), and verify the OGX rollout checksum
 ## mechanism (APPENG-7108) through the same script `make deploy` uses: the
 ## ogx-run-config checksum must change with the config content and
 ## render as a pod annotation on the ogx-ai Deployment.
@@ -225,6 +234,7 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set corpus.gsma.enabled=true > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set osft.enabled=true > /dev/null
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \
@@ -236,7 +246,7 @@ helm-template: helm-dep
 		--set-string "ogx-ai.podAnnotations.noka\.io/ogx-run-config-checksum=$$SHA_ON" \
 		| grep -q "noka.io/ogx-run-config-checksum: $$SHA_ON" \
 		|| { echo "helm-template FAILED: ogx-run-config checksum annotation missing from the ogx-ai Deployment"; exit 1; }; \
-	echo "chart renders cleanly (cpu + gpu + cpu-dev + sdg + guardrails + pipelines + gsma)"; \
+	echo "chart renders cleanly (cpu + gpu + cpu-dev + sdg + guardrails + pipelines + gsma + osft)"; \
 	echo "ogx-run-config checksum verified (changes with config content, renders as ogx-ai pod annotation)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point).

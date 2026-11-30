@@ -1,0 +1,60 @@
+"""TrainConfig CLI parsing and validation."""
+
+import pytest
+from noka_osft.config import TrainConfig
+
+TRAIN_ARGS = [
+    "--base-model=openai/gpt-oss-20b",
+    "--train-data-path=s3://bucket/sdg/sdg_output.jsonl",
+    "--output-dir=/output/model",
+    "--unfreeze-rank-ratio=0.25",
+    "--epochs=3",
+    "--effective-batch-size=32",
+    "--learning-rate=1e-4",
+]
+
+
+def test_from_cli_parses_the_trainjob_flags():
+    config = TrainConfig.from_cli(TRAIN_ARGS)
+    assert config.base_model == "openai/gpt-oss-20b"
+    assert config.train_data_path == "s3://bucket/sdg/sdg_output.jsonl"
+    assert config.output_dir == "/output/model"
+    assert config.unfreeze_rank_ratio == 0.25
+    assert config.epochs == 3
+    assert config.effective_batch_size == 32
+    assert config.learning_rate == 1e-4
+
+
+def test_from_cli_defaults():
+    config = TrainConfig.from_cli(TRAIN_ARGS[:4])
+    assert config.epochs == 3
+    assert config.effective_batch_size == 32
+    assert config.learning_rate == 1e-4
+    assert config.seed == 0
+
+
+def test_gradient_accumulation_matches_effective_batch():
+    assert TrainConfig.from_cli(TRAIN_ARGS).gradient_accumulation_steps == 32
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ("--unfreeze-rank-ratio=0", "unfreeze_rank_ratio"),
+        ("--unfreeze-rank-ratio=1.5", "unfreeze_rank_ratio"),
+        ("--epochs=0", "epochs"),
+        ("--effective-batch-size=0", "effective_batch_size"),
+        ("--learning-rate=0", "learning_rate"),
+        ("--learning-rate=-1", "learning_rate"),
+    ],
+)
+def test_out_of_range_values_are_rejected(overrides, message):
+    flag = overrides.split("=")[0]
+    args = [arg for arg in TRAIN_ARGS if not arg.startswith(flag)] + [overrides]
+    with pytest.raises(ValueError, match=message):
+        TrainConfig.from_cli(args)
+
+
+def test_unfreeze_ratio_one_is_valid_full_rank():
+    args = [arg for arg in TRAIN_ARGS if not arg.startswith("--unfreeze-rank-ratio")]
+    assert TrainConfig.from_cli(args + ["--unfreeze-rank-ratio=1.0"]).unfreeze_rank_ratio == 1.0

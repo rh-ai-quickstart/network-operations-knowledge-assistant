@@ -1,0 +1,170 @@
+"""OSFT training entry point (GAP-12): ``python -m noka_osft.train``.
+
+Loads the base model, attaches OSFT adapters, fine-tunes them on the SDG
+training data, merges the updates back, and saves a vanilla HF-format
+(safetensors) checkpoint. When the S4 env is set (the chart always sets
+it for the in-cluster TrainJob) the checkpoint is uploaded to the raw
+S4 prefix — the eval-gated promotion flow (``packages/bootstrap``
+``checkpoint_sync``) is what moves it to the serving prefix, never this
+trainer.
+
+Torch and transformers are imported lazily so config/data errors surface
+before the heavy imports (and so pure-logic tests need no torch).
+"""
+
+import json
+import logging
+import os
+import random
+from dataclasses import asdict
+from pathlib import Path
+
+from noka_osft.checkpoint_store import upload_checkpoint
+from noka_osft.config import TrainConfig
+from noka_osft.s4 import S4Settings
+from noka_osft.samples import ChatSample, parse_samples
+from noka_osft.sources import read_train_data
+
+logger = logging.getLogger(__name__)
+
+IGNORE_LABEL = -100
+METADATA_FILENAME = "train_metadata.json"
+MAX_GRAD_NORM = 1.0
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    config = TrainConfig.from_cli(argv)
+    run_training(config)
+    return 0
+
+
+def run_training(config: TrainConfig) -> Path:
+    """Train, merge, save; returns the checkpoint directory."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from noka_osft.osft import attach_adapters, merge_adapters, trainable_parameter_count
+
+    random.seed(config.seed)
+    torch.manual_seed(config.seed)
+
+    data_text = read_train_data(config.train_data_path)
+    samples = parse_samples(data_text.splitlines())
+    logger.info(
+        "loaded %d samples; unfreeze_rank_ratio=%s epochs=%d effective_batch_size=%d",
+        len(samples),
+        config.unfreeze_rank_ratio,
+        config.epochs,
+        config.effective_batch_size,
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(config.base_model)
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token is None:
+            raise ValueError(
+                f"tokenizer for {config.base_model} has neither pad nor eos token; "
+                "cannot batch variable-length samples"
+            )
+        tokenizer.pad_token = tokenizer.eos_token
+    model = AutoModelForCausalLM.from_pretrained(config.base_model, torch_dtype="auto")
+
+    attach_adapters(model, config.unfreeze_rank_ratio, config.seed)
+    trainable = trainable_parameter_count(model)
+    total = sum(parameter.numel() for parameter in model.parameters())
+    logger.info("OSFT attached: %d trainable of %d parameters", trainable, total)
+
+    dataset = [tokenize_sample(tokenizer, sample) for sample in samples]
+    optimizer = torch.optim.AdamW(
+        (parameter for parameter in model.parameters() if parameter.requires_grad),
+        lr=config.learning_rate,
+    )
+    model.train()
+    for epoch in range(1, config.epochs + 1):
+        order = list(range(len(dataset)))
+        random.shuffle(order)
+        optimizer.zero_grad()
+        for step, sample_index in enumerate(order, start=1):
+            loss = loss_for_sample(model, dataset[sample_index])
+            (loss / config.gradient_accumulation_steps).backward()
+            if step % config.gradient_accumulation_steps == 0 or step == len(order):
+                torch.nn.utils.clip_grad_norm_(
+                    (p for p in model.parameters() if p.requires_grad), MAX_GRAD_NORM
+                )
+                optimizer.step()
+                optimizer.zero_grad()
+            if step % 10 == 0 or step == len(order):
+                logger.info(
+                    "epoch %d/%d step %d/%d loss %.4f",
+                    epoch,
+                    config.epochs,
+                    step,
+                    len(order),
+                    loss.item(),
+                )
+
+    merge_adapters(model)
+    output_dir = Path(config.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(output_dir)
+    tokenizer.save_pretrained(output_dir)
+    metadata = {**asdict(config), "samples": len(samples), "trainable_parameters": trainable}
+    (output_dir / METADATA_FILENAME).write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
+    logger.info("saved merged HF checkpoint to %s", output_dir)
+
+    settings = S4Settings.from_env()
+    if settings.configured():
+        checkpoint_name = os.environ.get("CHECKPOINT_NAME") or output_dir.name
+        s3_uri = upload_checkpoint(
+            output_dir, config.base_model, checkpoint_name=checkpoint_name, settings=settings
+        )
+        logger.info("checkpoint uploaded to %s (raw prefix; promotion is gate-controlled)", s3_uri)
+    else:
+        logger.warning("S4 env not set — checkpoint stays local at %s", output_dir)
+    return output_dir
+
+
+def tokenize_sample(tokenizer, sample: ChatSample) -> dict:
+    """One sample as padded-ready lists: input_ids and prompt-masked labels.
+
+    Labels carry IGNORE_LABEL for every prompt token, so the loss trains
+    only on the assistant completion. When the tokenizer's chat template
+    does not extend the prompt into the full conversation (exotic
+    templates), fall back to full-sequence loss — still a valid SFT
+    signal, logged so it is never silent.
+    """
+    prefix_messages = ([{"role": "system", "content": sample.system}] if sample.system else []) + [
+        {"role": "user", "content": sample.user}
+    ]
+    full_messages = prefix_messages + [{"role": "assistant", "content": sample.assistant}]
+    # return_dict=True is the common denominator: transformers 4.x returns
+    # a bare id list without it, 5.x a BatchEncoding with it.
+    prompt_ids = tokenizer.apply_chat_template(
+        prefix_messages, add_generation_prompt=True, return_dict=True
+    )["input_ids"]
+    full_ids = tokenizer.apply_chat_template(full_messages, return_dict=True)["input_ids"]
+    if full_ids[: len(prompt_ids)] == prompt_ids:
+        labels = [IGNORE_LABEL] * len(prompt_ids) + full_ids[len(prompt_ids) :]
+    else:
+        logging.getLogger(__name__).warning(
+            "chat template does not extend prompt into full conversation; "
+            "falling back to full-sequence loss for this sample"
+        )
+        labels = list(full_ids)
+    return {"input_ids": list(full_ids), "labels": labels}
+
+
+def loss_for_sample(model, example: dict):
+    """Per-sample cross-entropy (micro-batch of one, padded by the model)."""
+    import torch
+
+    input_ids = torch.tensor([example["input_ids"]], dtype=torch.long)
+    labels = torch.tensor([example["labels"]], dtype=torch.long)
+    attention_mask = torch.ones_like(input_ids)
+    return model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).loss
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
