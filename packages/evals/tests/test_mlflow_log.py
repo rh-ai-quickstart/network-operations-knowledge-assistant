@@ -1,0 +1,247 @@
+"""Tests for the MLflow results writer (in-cluster eval job, APPENG-7099)."""
+
+import json
+
+import httpx
+import pytest
+from evals import mlflow_log
+from evals.composite import RAGAS_METRICS, load_lm_eval_accuracy, load_ragas_scores
+from evals.mlflow_log import gate_metrics_from_files
+from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError, gate_inputs_from_metrics
+
+EXPERIMENT_ID = "7"
+RUN_ID = "run-42"
+BASE_URL = "https://mlflow.example.svc:8443/mlflow"
+
+METRICS = {
+    "telecom_qa/acc,none": 0.8,
+    "oranbench_qa/acc": 0.6,
+    **{f"ragas/{name}": 0.75 for name in RAGAS_METRICS},
+}
+
+
+def write_result_files(tmp_path):
+    lm_eval = tmp_path / "lm-eval.json"
+    lm_eval.write_text(
+        json.dumps({"results": {"telecom_qa": {"acc,none": 0.8}, "oranbench_qa": {"acc": 0.6}}})
+    )
+    ragas = tmp_path / "ragas.json"
+    ragas.write_text(json.dumps({name: 0.75 for name in RAGAS_METRICS}))
+    return lm_eval, ragas
+
+
+@pytest.fixture
+def result_files(tmp_path):
+    return write_result_files(tmp_path)
+
+
+def test_gate_metrics_from_files_mirrors_file_mode_inputs(result_files):
+    lm_eval, ragas = result_files
+    metrics = gate_metrics_from_files(str(lm_eval), str(ragas))
+    assert metrics == METRICS
+    # Round trip: the metrics the gate reads back from MLflow must equal
+    # the file-mode gate inputs the same JSONs produce.
+    accuracy, ragas_scores = gate_inputs_from_metrics(metrics)
+    assert accuracy == pytest.approx(load_lm_eval_accuracy(str(lm_eval)))
+    assert ragas_scores == load_ragas_scores(str(ragas))
+
+
+def test_gate_metrics_from_files_requires_task_accuracy(tmp_path):
+    lm_eval = tmp_path / "lm-eval.json"
+    lm_eval.write_text(json.dumps({"results": {"telecom_qa": {"f1": 0.5}}}))
+    ragas = tmp_path / "ragas.json"
+    ragas.write_text(json.dumps({name: 0.75 for name in RAGAS_METRICS}))
+    with pytest.raises(ValueError, match="no accuracy metric"):
+        gate_metrics_from_files(str(lm_eval), str(ragas))
+
+
+def test_gate_metrics_from_files_requires_tasks(tmp_path):
+    lm_eval = tmp_path / "lm-eval.json"
+    lm_eval.write_text(json.dumps({"results": {}}))
+    ragas = tmp_path / "ragas.json"
+    ragas.write_text(json.dumps({name: 0.75 for name in RAGAS_METRICS}))
+    with pytest.raises(ValueError, match="no tasks"):
+        gate_metrics_from_files(str(lm_eval), str(ragas))
+
+
+def make_client(handler) -> MlflowEvalsClient:
+    return MlflowEvalsClient(
+        BASE_URL,
+        workspace="noka",
+        token="test-token",
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def log_handler(seen, *, experiment_exists=True):
+    """Handler answering the four write-side calls, recording requests."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path.endswith("/experiments/get-by-name"):
+            assert request.method == "GET"
+            if experiment_exists:
+                return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+            return httpx.Response(
+                404, json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "no such"}
+            )
+        if path.endswith("/experiments/create"):
+            return httpx.Response(200, json={"experiment_id": "9"})
+        if path.endswith("/runs/create"):
+            return httpx.Response(200, json={"run": {"info": {"run_id": RUN_ID}}})
+        if path.endswith("/runs/log-batch"):
+            return httpx.Response(200, json={})
+        if path.endswith("/runs/update"):
+            return httpx.Response(200, json={})
+        raise AssertionError(f"unexpected request: {request.method} {path}")
+
+    return handler
+
+
+def test_log_finished_run_creates_logs_and_finishes():
+    seen: list[httpx.Request] = []
+    run_id = make_client(log_handler(seen)).log_finished_run(
+        "noka-evals", METRICS, run_name="noka-in-cluster"
+    )
+    assert run_id == RUN_ID
+    by_path = {request.url.path.rsplit("/", 1)[-1]: request for request in seen}
+    assert list(by_path) == ["get-by-name", "create", "log-batch", "update"]
+    run_create = json.loads(by_path["create"].content)
+    assert run_create["experiment_id"] == EXPERIMENT_ID
+    assert run_create["tags"] == [{"key": "mlflow.runName", "value": "noka-in-cluster"}]
+    log_batch = json.loads(by_path["log-batch"].content)
+    assert log_batch["run_id"] == RUN_ID
+    assert {metric["key"]: metric["value"] for metric in log_batch["metrics"]} == METRICS
+    assert all(metric["step"] == 0 for metric in log_batch["metrics"])
+    assert json.loads(by_path["update"].content) == {"run_id": RUN_ID, "status": "FINISHED"}
+    # Every request carries the platform-MLflow auth protocol.
+    for request in seen:
+        assert request.headers["Authorization"] == "Bearer test-token"
+        assert request.headers["X-MLFLOW-WORKSPACE"] == "noka"
+
+
+def test_log_finished_run_creates_missing_experiment():
+    seen: list[httpx.Request] = []
+    run_id = make_client(log_handler(seen, experiment_exists=False)).log_finished_run(
+        "noka-evals", METRICS
+    )
+    assert run_id == RUN_ID
+    create_experiment = [
+        request for request in seen if request.url.path.endswith("/experiments/create")
+    ]
+    assert json.loads(create_experiment[0].content) == {"name": "noka-evals"}
+    # The new experiment's id feeds the run creation.
+    run_create = [
+        json.loads(request.content) for request in seen if request.url.path.endswith("/runs/create")
+    ][0]
+    assert run_create["experiment_id"] == "9"
+
+
+def test_log_finished_run_omits_run_name_tag_when_unnamed():
+    seen: list[httpx.Request] = []
+    make_client(log_handler(seen)).log_finished_run("noka-evals", METRICS)
+    run_create = [
+        json.loads(request.content) for request in seen if request.url.path.endswith("/runs/create")
+    ][0]
+    assert run_create["tags"] == []
+
+
+def test_log_finished_run_surfaces_http_error_code():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error_code": "PERMISSION_DENIED", "message": "no"})
+
+    with pytest.raises(MlflowResultsError) as excinfo:
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+    assert excinfo.value.error_code == "PERMISSION_DENIED"
+
+
+def test_log_finished_run_surfaces_missing_run_id():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        if request.url.path.endswith("/runs/create"):
+            return httpx.Response(200, json={"run": {"info": {}}})
+        return httpx.Response(200, json={})
+
+    with pytest.raises(MlflowResultsError, match="no run_id"):
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+
+
+def test_log_finished_run_propagates_unrelated_lookup_errors():
+    # A get-by-name failure that is NOT RESOURCE_DOES_NOT_EXIST (here:
+    # a permission denial) must surface, not fall through to a create.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error_code": "PERMISSION_DENIED", "message": "no"})
+
+    with pytest.raises(MlflowResultsError, match="HTTP 403"):
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+
+
+def test_log_finished_run_requires_create_response_id():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(
+                404, json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "no such"}
+            )
+        if request.url.path.endswith("/experiments/create"):
+            return httpx.Response(200, json={})
+        raise AssertionError(f"unexpected request: {request.url.path}")
+
+    with pytest.raises(MlflowResultsError, match="no id"):
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+
+
+def test_cli_logs_and_prints(result_files, monkeypatch, capsys):
+    lm_eval, ragas = result_files
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def log_finished_run(self, experiment_name, metrics, run_name=None):
+            assert experiment_name == "noka-evals"
+            assert metrics == METRICS
+            assert run_name == "nightly"
+            return RUN_ID
+
+    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
+    code = mlflow_log.main(
+        [
+            "--lm-eval",
+            str(lm_eval),
+            "--ragas",
+            str(ragas),
+            "--experiment",
+            "noka-evals",
+            "--run-name",
+            "nightly",
+        ]
+    )
+    assert code == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed == {"experiment": "noka-evals", "run_id": RUN_ID, "metrics": METRICS}
+
+
+def test_cli_reports_errors(result_files, monkeypatch, capsys):
+    lm_eval, ragas = result_files
+
+    class FailingClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def log_finished_run(self, experiment_name, metrics, run_name=None):
+            raise MlflowResultsError("MLflow /runs/create failed: HTTP 403 forbidden")
+
+    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FailingClient())
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    assert "HTTP 403" in capsys.readouterr().err

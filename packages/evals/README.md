@@ -145,6 +145,27 @@ Auth is the platform-MLflow kubernetes-auth protocol (SA JWT bearer +
 `X-MLFLOW-WORKSPACE`, optional `MLFLOW_CA_FILE`), mirroring the bootstrap
 registry client. See `src/evals/mlflow_results.py`.
 
+### In-cluster mode (APPENG-7099)
+
+The eval legs can also run **inside the cluster** as a Job against
+in-cluster endpoints (the model-server Service and the BFF Service — no
+CI port-forward). The Job runs the tuned MCQ leg + the RAGAS leg, logs
+the gating metrics as one finished MLflow run via `evals-mlflow-log`
+(the write side of the seam above; same file inputs as the gate's file
+mode), and then runs `evals-gate --experiment` itself — the Job's exit
+status is the gate verdict:
+
+```bash
+make evals-in-cluster            # triggers the Job and waits for it
+```
+
+The Job is rendered by `chart/templates/eval-job.yaml` (values
+`evals.job.*`, disabled by default) and runs the `noka-evals` image
+(`packages/evals/Containerfile`, heavy runners baked in). What stays on
+the CI runner: the base-vs-tuned comparison report and the base MCQ leg —
+both need a separate base endpoint to be meaningful (see APPENG-7098),
+and `make evals-run` continues to cover them.
+
 ## Tests
 
 ```bash

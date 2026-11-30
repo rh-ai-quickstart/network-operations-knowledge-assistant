@@ -1,0 +1,132 @@
+{{- if .Values.evals.job.enabled }}
+{{- if not .Values.mlflow.enabled }}
+{{- fail "evals.job.enabled requires mlflow.enabled=true: the in-cluster eval job logs its gating metrics to the platform MLflow" }}
+{{- end }}
+{{- if not .Values.evals.job.runId }}
+{{- fail "evals.job.runId must be set when evals.job.enabled=true (it names the Job, so every run needs a fresh id — make evals-in-cluster bumps it)" }}
+{{- end }}
+# In-cluster eval runner (APPENG-7099): the lm-eval and RAGAS legs run
+# here against in-cluster endpoints — the model-server Service and the
+# BFF Service directly, no CI port-forward. The Job then logs the gating
+# metrics as one finished MLflow run and runs the promotion gate on it,
+# so its exit status IS the gate verdict. The Job name carries runId:
+# bumping it creates a fresh Job (Job specs are immutable), and past runs
+# stay for audit until the release is uninstalled.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: "evals-{{ .Values.evals.job.runId }}"
+  labels:
+    app: evals
+spec:
+  # One attempt: an eval run is expensive, and a transient failure is
+  # better re-triggered deliberately (bump runId) than retried blindly.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: evals
+    spec:
+      restartPolicy: Never
+      # Platform-MLflow kubernetes-auth (see templates/mlflow-rbac.yaml):
+      # the run-logging and the gate read need the edit permissions.
+      serviceAccountName: {{ .Values.mlflow.serviceAccount }}
+      containers:
+        - name: evals
+          image: "{{ include "noka.image" (dict "root" . "component" .Values.evals.job) }}"
+          # Always: the tag is stable and re-pushed on rebuilds
+          imagePullPolicy: Always
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              cd /app
+              echo "== lm-eval (telecom MCQ) =="
+              BASE_URL="$MODEL_URL" MODEL_NAME="$MODEL_NAME" \
+                OUTPUT_DIR=eval-results/lm-eval-tuned ./run_lm_eval.sh
+              echo "== RAGAS (RAG quality) =="
+              evals-ragas \
+                --bff-url "$BFF_URL" \
+                --questions /app/ragas/noc_questions.jsonl \
+                --output eval-results/ragas.json
+              echo "== Log gating metrics to MLflow =="
+              evals-mlflow-log \
+                --lm-eval eval-results/lm-eval-tuned/results.json \
+                --ragas eval-results/ragas.json \
+                --experiment "$MLFLOW_EXPERIMENT" \
+                --run-name "evals-{{ .Values.evals.job.runId }}"
+              echo "== Promotion gate (deployed configuration) =="
+              # Exit code = gate verdict: this pod failing IS the gate
+              # failing, no CI leg needs to re-derive it.
+              evals-gate --experiment "$MLFLOW_EXPERIMENT" \
+                --output eval-results/gate.json
+          env:
+            {{- if eq .Values.serving.device "cpu-dev" }}
+            # Same device-keyed Service/model-name resolution as the CI
+            # runner (scripts/ci/run-nightly-evals.sh): llama.cpp ignores
+            # the model field, so it keeps the bare name. The RAGAS judge
+            # targets the same in-cluster model server (/v1 appended).
+            - name: MODEL_URL
+              value: http://llama-server:8080
+            - name: MODEL_NAME
+              value: gpt-oss-20b
+            - name: EVAL_MODEL_API_URL
+              value: http://llama-server:8080/v1
+            - name: EVAL_MODEL_NAME
+              value: gpt-oss-20b
+            {{- else }}
+            # vLLM validates the requested model name on every call (404
+            # on mismatch), so this must match --served-model-name. The
+            # RAGAS judge targets the same in-cluster model server (/v1
+            # appended).
+            - name: MODEL_URL
+              value: http://gpt-oss-20b-vllm:80
+            - name: MODEL_NAME
+              value: {{ .Values.serving.modelId | quote }}
+            - name: EVAL_MODEL_API_URL
+              value: http://gpt-oss-20b-vllm:80/v1
+            - name: EVAL_MODEL_NAME
+              value: {{ .Values.serving.modelId | quote }}
+            {{- end }}
+            # RAGAS pairs come from the BFF Service directly (the CI
+            # runner goes through the UI route's proxy instead).
+            - name: BFF_URL
+              value: http://bff:8000
+            # The baked image has lm_eval on PATH (no uv at runtime).
+            - name: LM_EVAL_CMD
+              value: lm_eval
+            # lm-eval's dataset pull caches under HF_HOME; keep it on the
+            # image's writable /app instead of the uid's home dir.
+            - name: HF_HOME
+              value: /app/hf-cache
+            - name: MLFLOW_EXPERIMENT
+              value: {{ .Values.evals.job.experimentName | quote }}
+            - name: MLFLOW_TRACKING_URI
+              value: {{ .Values.mlflow.trackingUrl | quote }}
+            - name: MLFLOW_WORKSPACE
+              value: {{ .Release.Namespace | quote }}
+            # Per-connection CA (NOT SSL_CERT_FILE — see mlflow_registry.py).
+            - name: MLFLOW_CA_FILE
+              value: /etc/mlflow-ca/service-ca.crt
+            {{- with .Values.serving.hfToken }}
+            # lm-eval pulls the GSMA/ot-lite dataset; the token is mounted
+            # only into serving/ingestion workloads, never the BFF or UI.
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: HF_TOKEN
+            {{- end }}
+          volumeMounts:
+            # Service-serving CA for the platform MLflow's TLS cert.
+            - name: mlflow-ca
+              mountPath: /etc/mlflow-ca
+              readOnly: true
+          resources:
+            {{- toYaml .Values.evals.job.resources | nindent 12 }}
+      volumes:
+        - name: mlflow-ca
+          configMap:
+            name: openshift-service-ca.crt
+{{- end }}

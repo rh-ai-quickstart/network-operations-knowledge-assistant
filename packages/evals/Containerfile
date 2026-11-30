@@ -1,0 +1,38 @@
+# In-cluster eval job image (APPENG-7099): the lm-eval + RAGAS legs with
+# the heavy runner dependencies baked in, so they run inside the cluster
+# against in-cluster endpoints (no CI port-forward). The chart's eval Job
+# (chart/templates/eval-job.yaml) supplies the command: eval legs, MLflow
+# logging, promotion gate.
+ARG BASE_IMAGE=registry.access.redhat.com/ubi9/python-312:latest
+
+FROM ghcr.io/astral-sh/uv:0.13.7 AS uv
+
+FROM ${BASE_IMAGE} AS builder
+# The UBI python image defaults to an unprivileged user; builds need root.
+USER root
+COPY --from=uv /uv /uvx /bin/
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+WORKDIR /app
+# Build context is the REPOSITORY ROOT (same as the bootstrap image).
+COPY packages/evals/pyproject.toml packages/evals/uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --group runners --no-install-project --no-dev
+COPY packages/evals/src ./src
+# --no-editable: bake a real wheel into site-packages; /app/src is not
+# copied to the runtime stage.
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --group runners --no-dev --no-editable
+
+FROM ${BASE_IMAGE} AS runtime
+USER root
+WORKDIR /app
+COPY --from=builder /app/.venv /app/.venv
+ENV PATH="/app/.venv/bin:$PATH"
+# lm-eval task YAMLs (--include_path tasks), RAGAS fixture questions
+# (--questions; the installed package cannot default to repo-relative
+# paths), and the MCQ leg runner (LM_EVAL_CMD points it at the baked
+# lm_eval binary).
+COPY packages/evals/tasks /app/tasks
+COPY packages/evals/ragas /app/ragas
+COPY packages/evals/run_lm_eval.sh /app/run_lm_eval.sh
+RUN chmod +x /app/run_lm_eval.sh && chown -R 1001:0 /app && chmod -R g+rwX /app
+# The base image already ships unprivileged uid 1001 ("default"); run as it.
+USER 1001

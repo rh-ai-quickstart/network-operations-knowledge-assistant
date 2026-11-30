@@ -1,4 +1,4 @@
-# Self-contained image publishing: builds all four application images
+# Self-contained image publishing: builds all five application images
 # with the Makefile CI contract (version / build-all-images /
 # push-all-images, REGISTRY + VERSION variables) and tags them with the
 # chart appVersion, the commit SHA, and latest/dev.
@@ -6,8 +6,9 @@
 # Make target contract (resolved from this repo's Makefile):
 #   - `make version`            → prints the chart appVersion
 #   - `make build-all-images`   → builds noka-bff, noka-ui, noka-bootstrap,
-#                                 noka-llama-server at REGISTRY:VERSION
-#   - `make push-all-images`    → pushes the same four repositories
+#                                 noka-llama-server, noka-evals at
+#                                 REGISTRY:VERSION
+#   - `make push-all-images`    → pushes the same five repositories
 # No `build-push-images-needed` target exists in this Makefile, so images
 # are always built and published on push to main/dev.
 name: Build and push images
@@ -47,7 +48,7 @@ permissions:
 env:
   REGISTRY: quay.io/rh-ai-quickstart
   FORCE_BUILD_ALL: ${{ inputs.force_build_all || 'FALSE' }}
-  IMAGE_REPOSITORIES: "quay.io/rh-ai-quickstart/noka-bff quay.io/rh-ai-quickstart/noka-ui quay.io/rh-ai-quickstart/noka-bootstrap quay.io/rh-ai-quickstart/noka-llama-server"
+  IMAGE_REPOSITORIES: "quay.io/rh-ai-quickstart/noka-bff quay.io/rh-ai-quickstart/noka-ui quay.io/rh-ai-quickstart/noka-bootstrap quay.io/rh-ai-quickstart/noka-llama-server quay.io/rh-ai-quickstart/noka-evals"
 
 jobs:
   build-and-push:
@@ -139,7 +140,7 @@ jobs:
           username: ${{ secrets.QUAY_USERNAME }}
           password: ${{ secrets.QUAY_PASSWORD }}
 
-      # No uv/pnpm setup: all four images build from self-contained
+      # No uv/pnpm setup: all five images build from self-contained
       # Containerfiles (toolchains are installed inside the images).
       - name: Build all images
         if: steps.image-check.outputs.needed == 'true'

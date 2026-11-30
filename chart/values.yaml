@@ -347,6 +347,33 @@ mlflow:
   # model-sync hook; the version's source is s3://<bucket>/models/<id>.
   modelName: gpt-oss-20b
 
+# ─── In-cluster evals ───────────────────────────────────────────
+# Optional Job (APPENG-7099) that runs the eval legs — lm-eval telecom
+# MCQ + RAGAS — inside the cluster against in-cluster endpoints (the
+# model-server Service and the BFF Service; no CI port-forward), logs
+# the gating metrics to the platform MLflow as one finished run, and
+# runs the promotion gate on it: the Job's exit status is the gate
+# verdict. Requires mlflow.enabled. Disabled by default; triggered by
+# `make evals-in-cluster`, which bumps job.runId so every run creates a
+# fresh Job (the Job name carries the runId).
+evals:
+  job:
+    enabled: false
+    # -- Unique run identifier (Job name: evals-<runId>). Required when
+    # enabled; bump per run — make evals-in-cluster stamps a timestamp.
+    runId: ""
+    image: noka-evals
+    # -- MLflow experiment the gating run is logged to; the same name
+    # `evals-gate --experiment` consumes.
+    experimentName: noka-evals
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+
 # ─── Subchart: pgvector ─────────────────────────────────────────
 pgvector:
   enabled: true

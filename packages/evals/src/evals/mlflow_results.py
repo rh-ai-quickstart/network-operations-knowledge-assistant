@@ -1,10 +1,12 @@
-"""Read eval results from the RHOAI platform MLflow (EvalHub-backed).
+"""MLflow transport for eval results (RHOAI platform MLflow, EvalHub-backed).
 
 RHOAI Evaluation Hub runs the eval legs as in-cluster jobs and logs their
 scores as MLflow runs, so the promotion gate can consume platform results
-instead of CI-artifact JSON files. This module is the read side of that
-seam: given an experiment name, fetch the metrics of its latest finished
-run.
+instead of CI-artifact JSON files. This module is that seam's transport:
+the read side (``latest_run_metrics``) fetches the metrics of an
+experiment's latest finished run for the gate; the write side
+(``log_finished_run``) records one finished run of gating metrics for the
+in-cluster eval job (``evals.mlflow_log``).
 
 Speaks the same platform-MLflow protocol as the bootstrap registry client
 (``bootstrap.mlflow_registry``): ``Authorization: Bearer <SA JWT>`` (from
@@ -20,6 +22,7 @@ server: ``transport`` accepts an ``httpx.MockTransport``.
 
 import os
 import ssl
+import time
 from pathlib import Path
 
 import httpx
@@ -29,14 +32,29 @@ from evals.composite import LM_EVAL_ACC_KEYS, RAGAS_METRICS
 SA_TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 MLFLOW_STATIC_PREFIX = "/mlflow"
 EXPERIMENT_BY_NAME = "/api/2.0/mlflow/experiments/get-by-name"
+EXPERIMENT_CREATE = "/api/2.0/mlflow/experiments/create"
 RUNS_SEARCH = "/api/2.0/mlflow/runs/search"
+RUN_CREATE = "/api/2.0/mlflow/runs/create"
+RUN_LOG_BATCH = "/api/2.0/mlflow/runs/log-batch"
+RUN_UPDATE = "/api/2.0/mlflow/runs/update"
+RUN_NAME_TAG = "mlflow.runName"
+RESOURCE_DOES_NOT_EXIST = "RESOURCE_DOES_NOT_EXIST"
 REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_RUNS_PER_SEARCH = 25
 FINISHED_RUN_FILTER = "attributes.status = 'FINISHED'"
 
 
 class MlflowResultsError(Exception):
-    """MLflow results request failed (missing experiment/run, non-2xx, transport)."""
+    """MLflow results request failed (missing experiment/run, non-2xx, transport).
+
+    ``error_code`` carries the server's MLflow error code when the failure
+    was a structured MLflow error response (e.g. RESOURCE_DOES_NOT_EXIST),
+    so callers can branch on it instead of string-matching the message.
+    """
+
+    def __init__(self, message: str, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
 
 class MlflowEvalsClient:
@@ -107,6 +125,58 @@ class MlflowEvalsClient:
             raise MlflowResultsError(f"MLflow experiment not found: {experiment_name!r}")
         return experiment_id
 
+    def log_finished_run(
+        self,
+        experiment_name: str,
+        metrics: dict[str, float],
+        run_name: str | None = None,
+    ) -> str:
+        """Record one FINISHED run of ``metrics``; return its run id.
+
+        The write side of the EvalHub seam: the in-cluster eval job logs
+        its gating metrics (lm-eval task accuracies + RAGAS scores) as a
+        single finished run, which ``latest_run_metrics`` — and therefore
+        the promotion gate — then reads back. The run is marked FINISHED
+        only after the metrics are logged, so a crash mid-log leaves a
+        RUNNING run that the read side's FINISHED filter skips.
+        """
+        experiment_id = self._get_or_create_experiment(experiment_name)
+        timestamp_ms = int(time.time() * 1000)
+        tags = [{"key": RUN_NAME_TAG, "value": run_name}] if run_name else []
+        created = self._request(
+            "POST",
+            RUN_CREATE,
+            json_body={"experiment_id": experiment_id, "start_time": timestamp_ms, "tags": tags},
+        )
+        run_id = (created.get("run") or {}).get("info", {}).get("run_id")
+        if not run_id:
+            raise MlflowResultsError(f"MLflow {RUN_CREATE} returned no run_id: {created}")
+        self._request(
+            "POST",
+            RUN_LOG_BATCH,
+            json_body={
+                "run_id": run_id,
+                "metrics": [
+                    {"key": key, "value": value, "timestamp": timestamp_ms, "step": 0}
+                    for key, value in metrics.items()
+                ],
+            },
+        )
+        self._request("POST", RUN_UPDATE, json_body={"run_id": run_id, "status": "FINISHED"})
+        return run_id
+
+    def _get_or_create_experiment(self, experiment_name: str) -> str:
+        try:
+            return self._experiment_id(experiment_name)
+        except MlflowResultsError as error:
+            if error.error_code != RESOURCE_DOES_NOT_EXIST:
+                raise
+        response = self._request("POST", EXPERIMENT_CREATE, json_body={"name": experiment_name})
+        experiment_id = response.get("experiment_id")
+        if not experiment_id:
+            raise MlflowResultsError(f"MLflow experiment create returned no id: {response}")
+        return experiment_id
+
     def _request(
         self,
         method: str,
@@ -124,7 +194,8 @@ class MlflowEvalsClient:
             raise MlflowResultsError(f"MLflow {path} request failed: {error}") from error
         if response.status_code != 200:
             raise MlflowResultsError(
-                f"MLflow {path} failed: HTTP {response.status_code} {response.text}"
+                f"MLflow {path} failed: HTTP {response.status_code} {response.text}",
+                error_code=_error_code(response),
             )
         try:
             return response.json()
@@ -225,6 +296,15 @@ def _ragas_scores(metrics: dict[str, float]) -> dict[str, float]:
             f"metrics contain no RAGAS scores (looked for {RAGAS_METRICS}): {sorted(metrics)}"
         )
     return scores
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    """MLflow error code from an error response body, if present."""
+    try:
+        code = response.json().get("error_code")
+    except ValueError:
+        return None
+    return code if isinstance(code, str) else None
 
 
 def _load_token() -> str:

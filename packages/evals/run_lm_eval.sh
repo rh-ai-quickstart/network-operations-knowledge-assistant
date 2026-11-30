@@ -27,7 +27,12 @@ BASE_URL="${BASE_URL%/v1}"
 cd "$(dirname "$0")"
 mkdir -p "$OUTPUT_DIR"
 
-uv run --group runners lm_eval \
+# LM_EVAL_CMD: how to invoke lm_eval. Default is the repo workflow (uv
+# resolves the heavy runner group); the baked eval-job image overrides it
+# with the plain venv binary (no uv, dependencies pre-installed).
+LM_EVAL_CMD="${LM_EVAL_CMD:-uv run --group runners lm_eval}"
+
+$LM_EVAL_CMD \
   --model local-chat-completions \
   --model_args "base_url=${BASE_URL}/v1/chat/completions,model=${MODEL}" \
   --tasks telecom_qa,oranbench_qa \
