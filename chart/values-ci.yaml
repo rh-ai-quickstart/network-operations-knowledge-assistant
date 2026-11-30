@@ -23,6 +23,12 @@ ui:
 mlflow:
   enabled: false
 
+# No TrustyAI operator on the Kind cluster (same gating pattern as MLflow
+# above); the guardrails chart path is validated locally via
+# `helm template --set guardrails.enabled=true` instead.
+guardrails:
+  enabled: false
+
 serving:
   cpu:
     modelPath: /artifacts/models/ci-model.gguf

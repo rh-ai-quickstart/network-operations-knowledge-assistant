@@ -19,6 +19,8 @@ DEFAULT_CORS_ORIGINS = "http://localhost:5173"
 # this with the vLLM/KServe predictor health URL at deploy time.
 DEFAULT_MODEL_HEALTH_URL = "http://llama-server:8080/health"
 DEFAULT_S4_HEALTH_URL = "http://s4:7480"
+DEFAULT_GUARDRAILS_BASE_URL = "http://guardrails:8000"
+DEFAULT_GUARDRAILS_CONFIG_ID = "noka"
 
 
 class Settings(BaseSettings):
@@ -48,6 +50,14 @@ class Settings(BaseSettings):
     model_health_url: str = DEFAULT_MODEL_HEALTH_URL
     s4_health_url: str = DEFAULT_S4_HEALTH_URL
     mlflow_base_url: str = ""
+    # NeMo Guardrails chat moderation (APPENG-7101). When enabled, chat
+    # requests carry the OGX `guardrails` flag (without it OGX moderates
+    # nothing even with a moderation endpoint configured) and the BFF
+    # serves the OpenAI-shaped /moderations adapter over the guardrails
+    # /v1/checks API.
+    guardrails_enabled: bool = False
+    guardrails_base_url: str = DEFAULT_GUARDRAILS_BASE_URL
+    guardrails_config_id: str = DEFAULT_GUARDRAILS_CONFIG_ID
     status_timeout_seconds: float = 3.0
     cors_origins: str = DEFAULT_CORS_ORIGINS
     max_sessions: int = 100

@@ -1,0 +1,168 @@
+"""Moderations adapter tests: OGX's OpenAI-shaped calls translated to the
+NeMo Guardrails /v1/checks API, and the chat request's guardrails flag."""
+
+import json
+
+import respx
+from httpx import Response
+
+from tests.conftest import parse_sse
+
+GUARDRAILS_CHECK_URL = "http://guardrails-test:8000/v1/checks"
+RESPONSES_URL = "http://ogx-test:8321/v1/responses"
+
+GUARDRAILS_ENV = {
+    "GUARDRAILS_BASE_URL": "http://guardrails-test:8000",
+    "GUARDRAILS_CONFIG_ID": "noka-test",
+}
+
+
+def _client_with_guardrails():
+    """TestClient with guardrails enabled (env patched before app import)."""
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    env = {
+        "OGX_BASE_URL": "http://ogx-test:8321",
+        "OGX_MODEL": "test-model",
+        "OGX_VECTOR_STORE_ID": "vs-test",
+        **GUARDRAILS_ENV,
+        "GUARDRAILS_ENABLED": "true",
+    }
+    with patch.dict("os.environ", env, clear=False):
+        import noka_bff
+
+        app = noka_bff.create_app()
+        return TestClient(app)
+
+
+@respx.mock
+def test_moderations_maps_blocked_check_to_flagged():
+    respx.post(GUARDRAILS_CHECK_URL).mock(
+        return_value=Response(200, json={"status": "blocked", "rail": "detect_sensitive_data"})
+    )
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "email is a@b.com"})
+
+    assert response.status_code == 200
+    result = response.json()["results"][0]
+    assert result["flagged"] is True
+    assert result["categories"] == {"detect_sensitive_data": True}
+
+
+@respx.mock
+def test_moderations_maps_passed_check_to_unflagged():
+    respx.post(GUARDRAILS_CHECK_URL).mock(
+        return_value=Response(200, json={"status": "passed", "content": ""})
+    )
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "RAN alarm R-2003?"})
+
+    assert response.status_code == 200
+    result = response.json()["results"][0]
+    assert result["flagged"] is False
+    assert result["categories"] == {}
+
+
+@respx.mock
+def test_moderations_accepts_list_input():
+    route = respx.post(GUARDRAILS_CHECK_URL).mock(
+        return_value=Response(200, json={"status": "passed", "content": ""})
+    )
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": ["first", "second"]})
+
+    assert response.status_code == 200
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["messages"][0]["content"] == "first\nsecond"
+    # The adapter requests the configured rails config explicitly.
+    assert sent["guardrails"] == {"config_ids": ["noka-test"]}
+
+
+@respx.mock
+def test_moderations_maps_deprecated_rails_status_shape():
+    # The deprecated /v1/guardrail/checks response (success/blocked plus
+    # per-rail rails_status) is also understood.
+    respx.post(GUARDRAILS_CHECK_URL).mock(
+        return_value=Response(
+            200,
+            json={
+                "status": "blocked",
+                "rails_status": {
+                    "detect_sensitive_data": {"status": "blocked"},
+                    "check_network_operations_topic": {"status": "success"},
+                },
+            },
+        )
+    )
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "x"})
+
+    result = response.json()["results"][0]
+    assert result["flagged"] is True
+    assert result["categories"] == {
+        "detect_sensitive_data": True,
+        "check_network_operations_topic": False,
+    }
+
+
+def test_moderations_fails_closed_when_guardrails_unreachable():
+    # No respx route and no mock: httpx attempts a real connection to the
+    # unresolvable test host and fails, exercising the fail-closed path.
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "anything"})
+
+    assert response.status_code == 502
+
+
+def test_moderations_rejects_invalid_body():
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"not_input": "x"})
+
+    assert response.status_code == 422
+
+
+@respx.mock
+def test_chat_sends_guardrails_flag_when_enabled():
+    # OGX moderates only when the request body opts in via `guardrails`.
+    body = "\n".join(
+        [
+            'data: {"type": "response.output_text.delta", "delta": "ok"}',
+            "data: [DONE]",
+            "",
+        ]
+    )
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+    with _client_with_guardrails() as client:
+        response = client.post("/api/chat", json={"message": "hello"})
+
+    assert response.status_code == 200
+    assert parse_sse(response.text)
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["guardrails"] is True
+
+
+@respx.mock
+def test_chat_omits_guardrails_flag_when_disabled(client):
+    body = "\n".join(
+        [
+            'data: {"type": "response.output_text.delta", "delta": "ok"}',
+            "data: [DONE]",
+            "",
+        ]
+    )
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+    response = client.post("/api/chat", json={"message": "hello"})
+
+    assert response.status_code == 200
+    sent = json.loads(route.calls.last.request.content)
+    assert "guardrails" not in sent
+
+
+def test_parse_check_response_requires_status():
+    import pytest
+    from noka_bff.services.guardrails_client import parse_check_response
+
+    with pytest.raises(ValueError):
+        parse_check_response({"results": []})

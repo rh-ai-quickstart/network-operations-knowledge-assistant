@@ -1,0 +1,24 @@
+# Colang v1.0 rails for the NOKA chat flow. A rail blocks the checked
+# text by calling `stop`; the guardrails /v1/checks API reports it as
+# status "blocked" and the BFF moderation adapter maps that to an OpenAI
+# moderations "flagged" verdict (OGX then refuses the content).
+
+define bot refuse sensitive data
+  "I can't help with messages that contain personal or subscriber data (for example email addresses, phone numbers, or SIM identifiers). Please redact them and try again."
+
+define bot refuse off topic
+  "This assistant covers network operations only — alarm triage, IP and transport troubleshooting, RAN, and core network operations. Please rephrase your question around those topics."
+
+define subflow detect_sensitive_data
+  """Input rail: block text containing PII or sensitive subscriber identifiers."""
+  $sensitive = execute detect_sensitive_data(text=$user_message)
+  if $sensitive.blocked
+    bot refuse sensitive data
+    stop
+
+define subflow check_network_operations_topic
+  """Input rail: keep the conversation scoped to network operations."""
+  $topic = execute check_network_operations_topic(text=$user_message)
+  if $topic.blocked
+    bot refuse off topic
+    stop

@@ -71,7 +71,18 @@ data:
       - provider_id: builtin
         provider_type: inline::builtin
         config:
-          moderation_endpoint: ${env.MODERATION_ENDPOINT:+}
+          {{- if .Values.guardrails.enabled }}
+          # OpenAI-compatible moderations adapter on the BFF (routes/
+          # moderations.py), translating to NeMo Guardrails /v1/checks.
+          # OGX only moderates requests whose body sets guardrails: true —
+          # the BFF adds that flag when guardrails are enabled.
+          moderation_endpoint: http://bff:8000/moderations
+          {{- else }}
+          # Unset unless MODERATION_ENDPOINT is set in the ogx-ai env.
+          # (`${env.X:+}` always resolves empty; `:=` uses the env value
+          # when set, so deploy-time overrides work without chart changes.)
+          moderation_endpoint: ${env.MODERATION_ENDPOINT:=}
+          {{- end }}
           persistence:
             agent_state:
               namespace: agents

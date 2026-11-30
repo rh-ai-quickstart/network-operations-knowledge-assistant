@@ -88,6 +88,26 @@ bootstrap:
   # -- Bucket for the demo corpus and pre-built artifacts
   bucket: noka-artifacts
 
+# ─── NeMo Guardrails (chat safety filtering) ────────────────────
+# Optional input/output moderation for the live chat flow (APPENG-7101).
+# When enabled, OGX's responses provider sends user prompts and model
+# output to the BFF's OpenAI-compatible /moderations adapter, which
+# translates to the NeMo Guardrails /v1/checks API deployed here.
+#
+# Disabled by default: enabling requires the TrustyAI operator (RHOAI
+# 3.3+) and `trustyai: Managed` on the DataScienceCluster — cluster
+# prerequisites that need approval. The Kind CI cluster has no TrustyAI
+# and keeps this off (chart/values-ci.yaml); `helm template --set
+# guardrails.enabled=true` still renders the path for validation.
+guardrails:
+  enabled: false
+  # -- NemoGuardrails CR name; the CR's deployment pods are selected by
+  # the fixed-name `guardrails` Service via this label.
+  name: noka-guardrails
+  # -- Guardrails config id (the nemoConfigs name); the BFF requests
+  # this id on /v1/checks calls.
+  configId: noka
+
 # ─── Corpus seeding ─────────────────────────────────────────────
 # Lightweight seed Job (chunk corpus from S4 → embed + insert via OGX)
 # replaces the ingestion-pipeline subchart, which would require a full

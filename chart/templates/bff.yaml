@@ -44,6 +44,14 @@ spec:
             - name: MLFLOW_BASE_URL
               value: {{ .Values.mlflow.trackingUrl | quote }}
             {{- end }}
+            {{- if .Values.guardrails.enabled }}
+            - name: GUARDRAILS_ENABLED
+              value: "true"
+            - name: GUARDRAILS_BASE_URL
+              value: http://guardrails:8000
+            - name: GUARDRAILS_CONFIG_ID
+              value: {{ .Values.guardrails.configId | quote }}
+            {{- end }}
             # MODEL_TIMEOUT_SECONDS, CORS_ORIGINS, chat prompt: BFF defaults
           readinessProbe:
             httpGet:

@@ -45,7 +45,10 @@ providers:
     - provider_id: builtin
       provider_type: inline::builtin
       config:
-        moderation_endpoint: ${env.MODERATION_ENDPOINT:+}
+        # BFF moderations adapter -> nemoguardrails service (set via the
+        # MODERATION_ENDPOINT env on the ogx compose service). `${env.X:=}`
+        # uses the env value when set; `:+` would always resolve empty.
+        moderation_endpoint: ${env.MODERATION_ENDPOINT:=}
         persistence:
           agent_state:
             namespace: agents

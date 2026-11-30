@@ -52,6 +52,9 @@ services:
       POSTGRES_HOST: pgvector
       POSTGRES_PORT: "5432"
       POSTGRES_DBNAME: rag_blueprint
+      # OGX posts user prompts and model output here (OpenAI moderations
+      # shape); the BFF adapter translates to guardrails /v1/checks.
+      MODERATION_ENDPOINT: http://bff:8000/moderations
     volumes:
       - ./compose/ogx-config.yaml:/app-config/config.yaml:ro,Z
       - ogxdata:/.llama
@@ -64,6 +67,23 @@ services:
     depends_on:
       pgvector:
         condition: service_healthy
+
+  # NeMo Guardrails server running the chart's rails config (local parity
+  # with the TrustyAI-operated NemoGuardrails deployment). See
+  # serving/guardrails/Containerfile.
+  guardrails:
+    build:
+      context: .
+      dockerfile: serving/guardrails/Containerfile
+    environment:
+      # Required by the guardrails config schema's main model entry; the
+      # pattern-only rails never call it.
+      OPENAI_API_KEY: not-used
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
 
   llama-server:
     build:
@@ -88,6 +108,8 @@ services:
       OGX_VECTOR_STORE_NAME: noc-corpus
       MODEL_HEALTH_URL: http://llama-server:8080/health
       S4_HEALTH_URL: http://s4:7480
+      GUARDRAILS_ENABLED: "true"
+      GUARDRAILS_BASE_URL: http://guardrails:8000
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8000/health >/dev/null"]
       interval: 10s
@@ -95,6 +117,8 @@ services:
       retries: 30
     depends_on:
       ogx:
+        condition: service_healthy
+      guardrails:
         condition: service_healthy
 
   ui:

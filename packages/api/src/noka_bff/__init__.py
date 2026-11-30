@@ -11,7 +11,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from noka_bff.config import Settings
-from noka_bff.routes import chat, health, retrieve, sessions, status
+from noka_bff.routes import chat, health, moderations, retrieve, sessions, status
+from noka_bff.services.guardrails_client import GuardrailsClient
 from noka_bff.services.ogx_client import OgxClient
 from noka_bff.services.sessions import SessionStore
 from noka_bff.version import __version__
@@ -27,6 +28,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_messages=settings.max_history_messages,
     )
     app.state.ogx = OgxClient(settings)
+    app.state.guardrails = GuardrailsClient(settings)
 
     app.add_middleware(
         CORSMiddleware,
@@ -37,6 +39,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(health.router)
     app.include_router(chat.router)
+    app.include_router(moderations.router)
     app.include_router(retrieve.router)
     app.include_router(sessions.router)
     app.include_router(status.router)

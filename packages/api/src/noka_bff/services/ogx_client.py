@@ -100,6 +100,10 @@ class OgxClient:
                     "vector_store_ids": [vector_store_id],
                 }
             ]
+        if self._settings.guardrails_enabled:
+            # OGX moderates only requests that opt in via this extra-body
+            # flag; the moderation endpoint itself is server-side config.
+            body["guardrails"] = True
         return body
 
     async def stream_chat(self, messages: list[dict]) -> AsyncIterator[dict]:

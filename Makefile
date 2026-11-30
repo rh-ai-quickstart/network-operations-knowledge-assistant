@@ -149,16 +149,19 @@ GPU_VALUES := $(if $(filter gpu,$(SERVING_DEVICE)),-f chart/values-gpu.yaml,)
 helm-dep:
 	helm dependency update chart/
 
-## helm-lint: lint the chart for both device paths
+## helm-lint: lint the chart for both device paths (plus guardrails on)
 helm-lint: helm-dep
 	helm lint chart/
 	helm lint chart/ -f chart/values-gpu.yaml
+	helm lint chart/ --set guardrails.enabled=true
 
-## helm-template: render manifests for both device paths
+## helm-template: render manifests for both device paths and the
+## guardrails-enabled path (no TrustyAI needed to render, only to deploy)
 helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml > /dev/null
-	@echo "chart renders cleanly (cpu + gpu)"
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true > /dev/null
+	@echo "chart renders cleanly (cpu + gpu + guardrails)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point)
 deploy: helm-dep
@@ -205,7 +208,18 @@ verify-deploy:
 	echo "$$CHAT" | grep -q '"status": "ok"' \
 		|| { echo "chat smoke FAILED: degraded dependencies"; exit 1; }; \
 	echo "== helm test =="; \
-	helm test $(HELM_RELEASE) -n $(NAMESPACE)
+	helm test $(HELM_RELEASE) -n $(NAMESPACE); \
+	if oc get svc guardrails -n $(NAMESPACE) >/dev/null 2>&1; then \
+		echo "== Guardrails (optional) =="; \
+		oc port-forward -n $(NAMESPACE) svc/guardrails 18000:8000 >/dev/null 2>&1 & PFID=$$!; \
+		sleep 3; \
+		curl -sf http://localhost:18000/healthz && echo " guardrails: OK"; \
+		curl -sf -X POST http://localhost:18000/v1/checks \
+			-H 'Content-Type: application/json' \
+			-d '{"messages":[{"role":"user","content":"What is the first step when the RAN alarm R-2003 fires?"}],"guardrails":{"config_ids":["noka"]}}' \
+			| head -c 200; echo; \
+		kill $$PFID 2>/dev/null || true; \
+	fi
 
 ## helm-install-test: install the release for Kind PR E2E (chart/values-ci.yaml:
 ## no Routes, no MLflow, small CI model; images from REGISTRY:VERSION)

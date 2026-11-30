@@ -1,0 +1,67 @@
+{{- if .Values.guardrails.enabled }}
+# NeMo Guardrails chat moderation (APPENG-7101). The TrustyAI operator
+# deploys the guardrails server from the NemoGuardrails CR below, using
+# the Colang rails in the guardrails-config ConfigMap (chart/files/
+# guardrails/*). The BFF translates OGX's OpenAI-shaped moderation calls
+# to the guardrails /v1/checks API (see packages/api routes/moderations.py).
+#
+# PREREQUISITE (requires cluster approval, do not apply silently): the
+# TrustyAI operator (RHOAI 3.3+) and `trustyai: Managed` on the
+# DataScienceCluster. The Kind CI cluster has no TrustyAI and keeps
+# guardrails disabled via chart/values-ci.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: guardrails-config
+  labels:
+    app.kubernetes.io/name: guardrails-config
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+data:
+  config.yaml: |
+{{ .Files.Get "files/guardrails/config.yaml" | indent 4 }}
+  rails.co: |
+{{ .Files.Get "files/guardrails/rails.co" | indent 4 }}
+  actions.py: |
+{{ .Files.Get "files/guardrails/actions.py" | indent 4 }}
+---
+apiVersion: trustyai.opendatahub.io/v1alpha1
+kind: NemoGuardrails
+metadata:
+  name: {{ .Values.guardrails.name }}
+  annotations:
+    # Cluster-internal calls only (OGX -> BFF -> guardrails): no OAuth
+    # proxy sidecar, so the BFF can reach the check API directly.
+    security.opendatahub.io/enable-auth: "false"
+spec:
+  nemoConfigs:
+    # The nemoConfigs name is the guardrails config id the BFF requests.
+    - name: {{ .Values.guardrails.configId }}
+      configMaps:
+        - guardrails-config
+  env:
+    # Required by the guardrails config schema's main model entry; the
+    # pattern-only rails never call it.
+    - name: OPENAI_API_KEY
+      value: not-used
+---
+# Fixed-name Service in front of the operator-managed deployment (the
+# operator's own Service is named after the CR). The BFF's moderation
+# adapter targets this name; the pod selector mirrors the pattern used by
+# other RHOAI quickstarts deploying NemoGuardrails.
+apiVersion: v1
+kind: Service
+metadata:
+  name: guardrails
+  labels:
+    app.kubernetes.io/name: guardrails
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8000
+      targetPort: 8000
+      protocol: TCP
+      name: http
+  selector:
+    app: {{ .Values.guardrails.name }}
+{{- end }}
