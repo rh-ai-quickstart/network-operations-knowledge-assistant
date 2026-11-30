@@ -140,7 +140,8 @@ corpus:
 #
 # Disabled by default: enabling requires a TrustyAI operator build that
 # ships the NemoGuardrails CR type (landed on operator main after
-# v1.38.0; not yet in any tagged operator release) and `trustyai:
+# v1.38.0 as of 2026-11; not yet in any tagged operator release) and
+# `trustyai:
 # Managed` on the DataScienceCluster — cluster prerequisites that need
 # approval. The Kind CI cluster has no TrustyAI and keeps this off
 # (chart/values-ci.yaml); `helm template --set guardrails.enabled=true`

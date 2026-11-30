@@ -6,7 +6,8 @@ user prompt and the model output (OGX forwards both through the same
 moderation call — see routes/moderations.py).
 
 IMPORTANT (fail-open OGX): the pinned OGX image (odh-ogx-core
-rhoai-v3.5-ea1-latest, ogx-ai v1.0.2) swallows moderation-endpoint
+rhoai-v3.5-ea1-latest = ogx-ai v1.0.2, as of 2026-11) swallows
+moderation-endpoint
 errors in ``run_guardrails()`` and treats them as "no violation" —
 content passes through unmoderated. OGX only started failing closed in
 v1.1.0+. The BFF therefore cannot rely on OGX for fail-closed behavior:
@@ -46,7 +47,7 @@ class GuardrailsClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def healthy(self) -> bool:
+    async def healthy(self) -> tuple[bool, str]:
         """Canary check through the real moderation path (``/v1/checks``).
 
         Bare liveness (``/healthz``) stays green while every check fails —
@@ -57,12 +58,20 @@ class GuardrailsClient:
         the fail-open gap in the pinned OGX: when guardrails is enabled,
         chat is refused while this probe fails instead of streaming
         unmoderated content.
+
+        Returns ``(healthy, reason)``; reason is "" when healthy, else the
+        failure cause (unreachable / non-200 / invalid payload / canary
+        blocked by a rail) so callers can surface WHY the gate closed
+        instead of a bare "failed".
         """
         try:
             verdict = await self.check_text(HEALTH_CANARY_TEXT)
-        except GuardrailsUnavailableError:
-            return False
-        return not verdict["flagged"]
+        except GuardrailsUnavailableError as error:
+            return False, str(error)
+        if verdict["flagged"]:
+            rails = ", ".join(sorted(verdict["categories"])) or "unknown rail"
+            return False, f"canary blocked by rail: {rails}"
+        return True, ""
 
     async def check_text(self, text: str) -> dict:
         """Check text against the configured rails.

@@ -149,7 +149,10 @@ def test_status_reports_guardrails_down_as_degraded(client):
 
     body = client.get("/api/status").json()
 
-    assert service_entry(body, "guardrails")["status"] == "down"
+    guardrails = service_entry(body, "guardrails")
+    assert guardrails["status"] == "down"
+    # The failure cause is surfaced, not just "canary check failed".
+    assert "refused" in guardrails["detail"]
     assert "guardrails" in body["unavailable"]
 
 
@@ -169,6 +172,28 @@ def test_status_reports_guardrails_down_when_canary_rejected(client):
 
     guardrails = service_entry(body, "guardrails")
     assert guardrails["status"] == "down"
+    # Unreachable vs server error must be distinguishable in the UI.
+    assert "HTTP 422" in guardrails["detail"]
+    assert "guardrails" in body["unavailable"]
+
+
+@respx.mock
+def test_status_names_the_rail_when_canary_blocked(client):
+    # A canary that gets BLOCKED means the rails are misconfigured — the
+    # probe must say which rail fired, not just "failed".
+    client.app.state.settings.guardrails_enabled = True
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.post("http://guardrails:8000/v1/checks").mock(
+        return_value=Response(200, json={"status": "blocked", "rail": "detect_sensitive_data"})
+    )
+
+    body = client.get("/api/status").json()
+
+    guardrails = service_entry(body, "guardrails")
+    assert guardrails["status"] == "down"
+    assert "detect_sensitive_data" in guardrails["detail"]
     assert "guardrails" in body["unavailable"]
 
 

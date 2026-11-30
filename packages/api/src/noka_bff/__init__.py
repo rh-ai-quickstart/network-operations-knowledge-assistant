@@ -6,6 +6,9 @@ serving stack is unreachable. The BFF never contacts pgvector or the embedding
 model directly — all retrieval goes through OGX.
 """
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,10 +21,25 @@ from noka_bff.services.sessions import SessionStore
 from noka_bff.version import __version__
 
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Runs after create_app() has populated app.state, so the service
+    # clients exist by startup time.
+    yield
+    # Both service clients own an httpx.AsyncClient; without a shutdown
+    # hook their connection pools were never released.
+    await app.state.ogx.aclose()
+    await app.state.guardrails.aclose()
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Application factory. Settings/session store/OGX client live on app.state."""
     settings = settings or Settings()
-    app = FastAPI(title="Network Operations Knowledge Assistant BFF", version=__version__)
+    app = FastAPI(
+        title="Network Operations Knowledge Assistant BFF",
+        version=__version__,
+        lifespan=_lifespan,
+    )
     app.state.settings = settings
     app.state.sessions = SessionStore(
         max_sessions=settings.max_sessions,

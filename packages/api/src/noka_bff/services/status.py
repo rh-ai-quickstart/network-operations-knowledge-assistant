@@ -82,11 +82,13 @@ async def _probe_guardrails(settings, guardrails) -> dict:
     if not settings.guardrails_enabled or guardrails is None:
         return _unknown(SERVICE_GUARDRAILS)
     started = time.monotonic()
-    healthy = await guardrails.healthy()
+    healthy, reason = await guardrails.healthy()
     latency_ms = round((time.monotonic() - started) * 1000)
     if healthy:
         return _entry(SERVICE_GUARDRAILS, STATUS_UP, latency_ms, "canary check passed")
-    return _entry(SERVICE_GUARDRAILS, STATUS_DOWN, latency_ms, "canary check failed")
+    # Surface the failure cause (unreachable vs non-200 vs blocked canary)
+    # so the UI status view distinguishes an outage from broken rails.
+    return _entry(SERVICE_GUARDRAILS, STATUS_DOWN, latency_ms, f"canary check failed: {reason}")
 
 
 async def collect_status(settings, ogx, guardrails=None) -> dict:

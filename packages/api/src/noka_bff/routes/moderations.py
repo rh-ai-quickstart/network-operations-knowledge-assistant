@@ -7,8 +7,9 @@ forwards the text to the NeMo Guardrails check API and translates the
 verdict.
 
 CAUTION — the pinned OGX image FAILS OPEN here: its ``run_guardrails()``
-(quay.io/opendatahub/odh-ogx-core:rhoai-v3.5-ea1-latest = ogx-ai v1.0.2)
-swallows moderation-endpoint errors and treats them as "no violation", so
+(quay.io/opendatahub/odh-ogx-core:rhoai-v3.5-ea1-latest = ogx-ai v1.0.2,
+as of 2026-11) swallows moderation-endpoint errors and treats them as
+"no violation", so
 the 502 below does NOT block content on that build (fail-closed
 moderation landed in ogx-ai v1.1.0+). The BFF closes the loop itself:
 when guardrails is enabled, ChatService refuses to proxy chat unless the

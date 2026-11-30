@@ -1,9 +1,13 @@
 """Chat orchestration: session history, OGX proxying, graceful degradation."""
 
+import logging
 from collections.abc import AsyncIterator
 
+from noka_bff.services.guardrails_client import GuardrailsUnavailableError
 from noka_bff.services.ogx_client import OgxUnavailableError
 from noka_bff.services.sessions import ROLE_ASSISTANT, ROLE_USER
+
+logger = logging.getLogger(__name__)
 
 EVENT_SESSION = "session"
 EVENT_DELTA = "delta"
@@ -19,6 +23,12 @@ FALLBACK_REPLY = (
     "The knowledge assistant model backend is currently unavailable. "
     "I could not retrieve an answer. Please retry in a few minutes or "
     "consult the NOC runbooks directly."
+)
+
+BLOCKED_REPLY = (
+    "Your message was blocked by the chat moderation policy — it may "
+    "contain sensitive data such as subscriber identifiers or credentials. "
+    "Please rephrase the question without those values and retry."
 )
 
 
@@ -42,22 +52,37 @@ class ChatService:
         session_id = session_id or self._sessions.create()
         yield {"type": EVENT_SESSION, "session_id": session_id}
 
-        self._sessions.append(session_id, {"role": ROLE_USER, "content": message})
         checks = {
             DEP_MODEL: bool(self._settings.ogx_model),
             DEP_VECTOR_STORE: await self._ogx.vector_store_ready(),
         }
-        if self._settings.guardrails_enabled and not await self._guardrails.healthy():
-            # Fail closed in the BFF: the pinned OGX (ogx-ai v1.0.2) fails
-            # OPEN on moderation-endpoint errors, so a guardrails outage
-            # would otherwise stream unmoderated content with every probe
-            # green. Refuse chat while the guardrails canary check fails
-            # (healthy() runs a benign check through /v1/checks, so a
-            # broken rails config fails the gate too, not just an outage).
-            checks[DEP_GUARDRAILS] = False
-            for event in self._fallback(checks):
-                yield event
-            return
+        if self._settings.guardrails_enabled:
+            if not await self._gate_open(checks):
+                for event in self._fallback(checks):
+                    yield event
+                return
+            # Moderate the user message BEFORE persisting it: a blocked
+            # message must not enter the session history, where it would
+            # be replayed as context on every followup. The canary in the
+            # gate cannot stand in for this — it proves the rails are
+            # wired, not the verdict for this text.
+            try:
+                verdict = await self._guardrails.check_text(message)
+            except GuardrailsUnavailableError as error:
+                # Guardrails died between the canary and this check —
+                # same fail-closed handling as the gate.
+                logger.warning("guardrails gate closed: %s", error)
+                checks[DEP_GUARDRAILS] = False
+                for event in self._fallback(checks):
+                    yield event
+                return
+            if verdict["flagged"]:
+                # Not persisted, not proxied to OGX. Guardrails itself is
+                # healthy (the canary passed), so deps report ok.
+                for event in self._blocked(checks):
+                    yield event
+                return
+        self._sessions.append(session_id, {"role": ROLE_USER, "content": message})
         if not checks[DEP_MODEL]:
             for event in self._fallback(checks):
                 yield event
@@ -91,6 +116,30 @@ class ChatService:
         messages = [{"role": "system", "content": self._settings.chat_system_prompt}]
         messages.extend({"role": m["role"], "content": m["content"]} for m in history)
         return messages
+
+    async def _gate_open(self, checks: dict[str, bool]) -> bool:
+        """Run the guardrails canary gate; close it (and log why) on failure.
+
+        Fail closed in the BFF: the pinned OGX (ogx-ai v1.0.2 as of
+        2026-11) fails OPEN on moderation-endpoint errors, so a guardrails
+        outage would otherwise stream unmoderated content with every probe
+        green. Refuse chat while the guardrails canary check fails
+        (healthy() runs a benign check through /v1/checks, so a broken
+        rails config fails the gate too, not just an outage).
+        """
+        healthy, reason = await self._guardrails.healthy()
+        if not healthy:
+            logger.warning("guardrails gate closed: %s", reason)
+            checks[DEP_GUARDRAILS] = False
+            return False
+        return True
+
+    @staticmethod
+    def _blocked(checks: dict[str, bool]) -> list[dict]:
+        return [
+            {"type": EVENT_DELTA, "text": BLOCKED_REPLY},
+            {"type": EVENT_DONE, "model": None, "deps": build_deps(checks)},
+        ]
 
     @staticmethod
     def _fallback(checks: dict[str, bool]) -> list[dict]:

@@ -51,6 +51,10 @@ CREATE_NAMESPACE ?= --create-namespace
 # smoke curl does not cut the stream before the BFF's own model timeout.
 CHAT_SMOKE_TIMEOUT ?= 300
 
+# -- Guardrails smoke budget (seconds); the checks are pattern-only, so
+# this only bounds a hung port-forward or an unresponsive server.
+GUARDRAILS_SMOKE_TIMEOUT ?= 30
+
 
 PY_PACKAGES := packages/api packages/bootstrap packages/evals
 UI_PACKAGE := noka-ui
@@ -279,24 +283,24 @@ verify-deploy:
 	if oc get svc guardrails -n $(NAMESPACE) >/dev/null 2>&1; then \
 		echo "== Guardrails (optional) =="; \
 		oc port-forward -n $(NAMESPACE) svc/guardrails 18000:8000 >/dev/null 2>&1 & PFID=$$!; \
+		trap 'kill $$PFID 2>/dev/null || true' EXIT; \
 		sleep 3; \
-		curl -sf http://localhost:18000/healthz >/dev/null \
-			|| { echo "guardrails smoke FAILED: /healthz unreachable"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+		curl -sf --max-time $(GUARDRAILS_SMOKE_TIMEOUT) http://localhost:18000/healthz >/dev/null \
+			|| { echo "guardrails smoke FAILED: /healthz unreachable"; exit 1; }; \
 		echo "guardrails health: OK"; \
-		CHECKS=$$(curl -sf -X POST http://localhost:18000/v1/checks \
+		CHECKS=$$(curl -sf --max-time $(GUARDRAILS_SMOKE_TIMEOUT) -X POST http://localhost:18000/v1/checks \
 			-H 'Content-Type: application/json' \
 			-d '{"model":"gpt-oss-20b","messages":[{"role":"user","content":"What is the first step when the RAN alarm R-2003 fires?"}],"guardrails":{"config_ids":["noka"]}}') \
-			|| { echo "guardrails smoke FAILED: /v1/checks unreachable"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+			|| { echo "guardrails smoke FAILED: /v1/checks unreachable"; exit 1; }; \
 		echo "$$CHECKS" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "passed" else 1)' \
-			|| { echo "guardrails smoke FAILED: benign text not passed: $$CHECKS"; kill $$PFID 2>/dev/null || true; exit 1; }; \
-		BLOCKED=$$(curl -sf -X POST http://localhost:18000/v1/checks \
+			|| { echo "guardrails smoke FAILED: benign text not passed: $$CHECKS"; exit 1; }; \
+		BLOCKED=$$(curl -sf --max-time $(GUARDRAILS_SMOKE_TIMEOUT) -X POST http://localhost:18000/v1/checks \
 			-H 'Content-Type: application/json' \
 			-d '{"model":"gpt-oss-20b","messages":[{"role":"user","content":"The subscriber IMSI is 123456789012345, what should I do?"}],"guardrails":{"config_ids":["noka"]}}') \
-			|| { echo "guardrails smoke FAILED: /v1/checks unreachable"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+			|| { echo "guardrails smoke FAILED: /v1/checks unreachable"; exit 1; }; \
 		echo "$$BLOCKED" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "blocked" else 1)' \
-			|| { echo "guardrails smoke FAILED: subscriber IMSI not blocked: $$BLOCKED"; kill $$PFID 2>/dev/null || true; exit 1; }; \
+			|| { echo "guardrails smoke FAILED: subscriber IMSI not blocked: $$BLOCKED"; exit 1; }; \
 		echo "guardrails checks: OK (benign passed, IMSI blocked)"; \
-		kill $$PFID 2>/dev/null || true; \
 	fi
 
 ## helm-install-test: install the release for Kind PR E2E (chart/values-ci.yaml

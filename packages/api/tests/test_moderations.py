@@ -256,6 +256,40 @@ def test_chat_refuses_when_guardrails_canary_blocked():
 
 
 @respx.mock
+def test_chat_blocks_flagged_user_message_without_persisting():
+    # A blocked user message must not reach OGX NOR the session store —
+    # persisted blocked messages would be replayed as context on every
+    # followup. The canary passes; only the message itself is flagged.
+    from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
+
+    def respond(request):
+        text = json.loads(request.content)["messages"][0]["content"]
+        status = "passed" if text in (HEALTH_CANARY_TEXT, "benign followup") else "blocked"
+        return Response(200, json={"status": status, "rail": "detect_sensitive_data"})
+
+    respx.post(GUARDRAILS_CHECK_URL).mock(side_effect=respond)
+    body = "\n".join(["data: [DONE]", ""])
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+    with _client_with_guardrails() as client:
+        blocked = client.post("/api/chat", json={"message": "IMSI is 123456789012345"})
+        session_id = parse_sse(blocked.text)[0]["session_id"]
+        client.post("/api/chat", json={"message": "benign followup", "session_id": session_id})
+        sent = json.loads(route.calls.last.request.content)
+
+    events = parse_sse(blocked.text)
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "blocked" in deltas[0]["text"].lower()
+    done = [e for e in events if e["type"] == "done"][0]
+    # Guardrails worked correctly, so the deps summary stays ok.
+    assert done["deps"] == {"status": "ok"}
+    # The blocked message was never proxied: only the followup reached OGX,
+    # and the history it carried holds no trace of the blocked message.
+    assert route.calls.call_count == 1
+    assert [m["role"] for m in sent["input"]] == ["system", "user"]
+    assert sent["input"][1]["content"] == "benign followup"
+
+
+@respx.mock
 def test_chat_omits_guardrails_flag_when_disabled(client):
     body = "\n".join(
         [

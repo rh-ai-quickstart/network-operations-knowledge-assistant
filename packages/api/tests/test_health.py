@@ -4,6 +4,8 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from tests.conftest import TEST_ENVIRONMENT
+
 
 def test_health_reports_service_and_version(client):
     response = client.get("/health")
@@ -44,3 +46,30 @@ def test_ready_counts_name_configured_store():
         with TestClient(app) as name_only:
             body = name_only.get("/ready").json()
     assert body["checks"]["vector-store"] is True
+
+
+def test_app_lifespan_closes_http_clients():
+    """The lifespan shutdown hook must release both httpx clients.
+
+    OgxClient and GuardrailsClient each own an httpx.AsyncClient; without
+    the hook their connection pools leaked on every app shutdown.
+    """
+    with patch.dict("os.environ", TEST_ENVIRONMENT, clear=False):
+        from noka_bff import create_app
+
+        app = create_app()
+    closed = []
+    for name in ("ogx", "guardrails"):
+        service_client = getattr(app.state, name)
+        original_aclose = service_client.aclose
+
+        async def tracked_aclose(original_aclose=original_aclose, name=name):
+            closed.append(name)
+            await original_aclose()
+
+        service_client.aclose = tracked_aclose
+
+    with TestClient(app):
+        pass  # entering/exiting runs the lifespan startup/shutdown
+
+    assert closed == ["ogx", "guardrails"]
