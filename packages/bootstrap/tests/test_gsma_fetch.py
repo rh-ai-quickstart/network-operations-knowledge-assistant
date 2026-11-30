@@ -423,3 +423,79 @@ def test_store_documents_warns_on_empty_content(caplog):
         )
 
     assert "document tcc/empty-doc is empty" in caplog.text
+
+
+class ShortPageRowsSession(FakeRowsSession):
+    """Serves capped-size pages while reporting the requested page size."""
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append(dict(params or {}))
+        offset = params["offset"]
+        page = self.rows[offset : offset + 2]  # short page regardless of length
+        payload = {"rows": [{"row": row} for row in page], "num_rows_per_page": params["length"]}
+        return FakeResponse(payload)
+
+
+def test_tcc_rows_offsets_follow_rows_actually_returned():
+    """A short page must advance the offset by its own length — the
+    server-declared page size is only correct for full pages, and using
+    it would silently skip the unreturned rows."""
+    rows = [{"identifier": f"row-{index}", "text": "text"} for index in range(6)]
+    session = ShortPageRowsSession(rows)
+
+    fetched = tcc_rows(6, session=session)
+
+    assert [row["identifier"] for row in fetched] == [f"row-{i}" for i in range(6)]
+    assert [call["offset"] for call in session.calls] == [0, 2, 4]
+
+
+def test_tcc_rows_raises_on_non_json_200():
+    """A proxy error page served with HTTP 200 must not read as end-of-data."""
+
+    class ProxyErrorPageSession:
+        def get(self, url, params=None, timeout=None):
+            class Response:
+                status_code = 200
+
+                def json(self):
+                    import requests
+
+                    raise requests.JSONDecodeError("Expecting value", "<html>proxy error", 0)
+
+            return Response()
+
+    with pytest.raises(GsmaFetchError, match="non-JSON"):
+        tcc_rows(5, session=ProxyErrorPageSession())
+
+
+def test_tcc_rows_raises_when_items_miss_the_row_key():
+    class SchemaDriftSession:
+        def get(self, url, params=None, timeout=None):
+            return FakeResponse({"rows": [{"record": {}}], "num_rows_per_page": 100})
+
+    with pytest.raises(GsmaFetchError, match="missing 'row'"):
+        tcc_rows(5, session=SchemaDriftSession())
+
+
+def test_fetch_gsma_rejects_a_non_numeric_per_source_env(monkeypatch):
+    """The chart pipes corpus.gsma.perSource through | quote — a blank or
+    non-numeric value must fail as a config error, not a ValueError."""
+    monkeypatch.setenv("GSMA_PER_SOURCE", "")
+
+    with pytest.raises(GsmaFetchError, match="GSMA_PER_SOURCE"):
+        fetch_gsma(settings=make_settings(), sources=["etsi"])
+
+
+def test_fetch_tcc_raises_when_a_row_misses_identifier():
+    session = FakeRowsSession([{"id": "RFC8200", "text": "text"}])
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    with pytest.raises(GsmaFetchError, match="missing 'identifier'"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["tcc"],
+            per_source_limit=1,
+            client=client,
+            session=session,
+        )

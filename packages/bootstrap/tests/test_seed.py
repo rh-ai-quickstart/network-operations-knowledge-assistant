@@ -247,17 +247,32 @@ def test_seed_ingests_documents_prefix(tmp_path):
     assert {row["domain"] for row in ft_rows(s3)} == {"general", "ran", "escalation"}
 
 
-def test_seed_skips_non_markdown_objects(tmp_path):
+def test_seed_skips_non_markdown_alongside_ingestable_ones(tmp_path):
     """Formats parse_markdown cannot handle are skipped, not fatal."""
     s3, ogx = make_clients(tmp_path)
     s3._put(BUCKET, "documents/escalation/manual.pdf", b"%PDF-1.7 binary")
+    s3._put(
+        BUCKET, "documents/escalation/notes.md", b"# escalation notes\n\nA paragraph of notes.\n"
+    )
 
     results = seed_corpus(
         settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
     )
 
     assert "manual.pdf" not in {name.split("#")[0] for name in results}
-    assert len(results) == 3  # only the runbooks
+    assert "escalation/notes" in {name.split("#")[0] for name in results}
+    assert len(results) == 4  # the runbooks' chunks + one notes chunk
+
+
+def test_seed_raises_when_a_prefix_holds_only_non_markdown(tmp_path):
+    """An operator prefix of only PDFs must not be masked by the demo corpus."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/escalation/manual.pdf", b"%PDF-1.7 binary")
+
+    with pytest.raises(SeedError, match=r"documents/ but none are markdown"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+    assert (BUCKET, FT_DATASET_KEY) not in s3.objects
 
 
 def test_seed_raises_on_cross_prefix_name_collision(tmp_path):

@@ -145,18 +145,34 @@ def tcc_rows(limit: int, session=None) -> list[dict]:
             raise GsmaFetchError(
                 f"datasets-server rows API returned {response.status_code} for {TCC_DATASET_ID}"
             )
-        payload = response.json()
+        try:
+            payload = response.json()
+        except requests.JSONDecodeError as error:
+            # A proxy error page served with HTTP 200 must not read as
+            # end-of-data.
+            raise GsmaFetchError(
+                f"datasets-server rows API returned non-JSON for {TCC_DATASET_ID}: {error}"
+            ) from error
         if "rows" not in payload:
             # A malformed 200 must not read as end-of-data (short fetch
             # reported as success).
             raise GsmaFetchError(
                 f"datasets-server rows API returned a malformed payload for {TCC_DATASET_ID}"
             )
-        page = [item["row"] for item in payload["rows"]]
+        try:
+            page = [item["row"] for item in payload["rows"]]
+        except KeyError as error:
+            raise GsmaFetchError(
+                f"datasets-server rows API items for {TCC_DATASET_ID} are missing {error} "
+                "(dataset schema drift?)"
+            ) from error
         if not page:
             break
         rows.extend(page[: limit - len(rows)])
-        offset += payload.get("num_rows_per_page") or len(page)
+        # Advance by the rows actually returned: the server-declared page
+        # size is only correct for full pages, and a short page (e.g. a
+        # response-size cap) would otherwise skip the unreturned rows.
+        offset += len(page)
     return rows[:limit]
 
 
@@ -183,7 +199,15 @@ def fetch_gsma(
     if per_source_limit is not None:
         limit = per_source_limit
     else:
-        limit = int(os.environ.get("GSMA_PER_SOURCE", DEFAULT_PER_SOURCE))
+        raw_limit = os.environ.get("GSMA_PER_SOURCE", str(DEFAULT_PER_SOURCE))
+        try:
+            limit = int(raw_limit)
+        except ValueError as error:
+            # The chart pipes corpus.gsma.perSource through | quote, so a
+            # blank or non-numeric value lands here directly.
+            raise GsmaFetchError(
+                f"GSMA_PER_SOURCE must be a non-negative integer, got {raw_limit!r}"
+            ) from error
     if limit < 0:
         raise GsmaFetchError(f"per-source limit must be >= 0, got {limit}")
     client = client or s4_client(settings)
@@ -237,7 +261,16 @@ def fetch_tcc(limit: int, client, bucket: str, session=None) -> dict[str, str]:
     """Fetch ``limit`` Telco-Common-Corpus documents into S4."""
     rows = tcc_rows(limit, session=session)
     logger.info("fetching %d Telco-Common-Corpus rows", len(rows))
-    documents = [(str(row["identifier"]), str(row["text"]).encode("utf-8")) for row in rows]
+    documents = []
+    for row in rows:
+        try:
+            identifier = str(row["identifier"])
+            text = str(row["text"])
+        except KeyError as error:
+            raise GsmaFetchError(
+                f"Telco-Common-Corpus row is missing {error} (dataset schema drift?)"
+            ) from error
+        documents.append((identifier, text.encode("utf-8")))
     return _store_documents(client, bucket, TCC_SOURCE, documents)
 
 

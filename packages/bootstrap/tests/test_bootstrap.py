@@ -329,3 +329,17 @@ def test_cli_rejects_unknown_and_malformed_commands():
     assert main(["nope"]) == 2
     assert main(["upload-documents"]) == 2  # requires a directory
     assert main(["upload-corpus", "extra"]) == 2
+
+
+def test_upload_corpus_raises_when_the_tree_has_no_markdown(tmp_path):
+    """A tree of only non-markdown files is a mis-aimed upload, not a
+    successful no-op (nothing would ever reach RAG)."""
+    corpus_dir = tmp_path / "docs"
+    corpus_dir.mkdir()
+    (corpus_dir / "manual.pdf").write_bytes(b"%PDF-1.5")
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    with pytest.raises(FileNotFoundError, match="no markdown files"):
+        upload_corpus(settings=make_settings(tmp_path), corpus_dir=corpus_dir, client=client)
+    assert client.upload_calls == []

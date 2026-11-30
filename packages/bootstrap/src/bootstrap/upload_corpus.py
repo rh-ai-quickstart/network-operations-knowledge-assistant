@@ -49,7 +49,12 @@ def upload_corpus(
     ensure_bucket(client, settings.bucket)
 
     uploaded: dict[str, str] = {}
-    for path in corpus_files(corpus_dir):
+    files = corpus_files(corpus_dir)
+    if not files:
+        # A tree with no markdown (e.g. operator PDFs) must not read as a
+        # successful no-op upload: nothing would ever reach RAG.
+        raise FileNotFoundError(f"no markdown files under {corpus_dir} (supported extensions: .md)")
+    for path in files:
         key = f"{prefix}/{path.relative_to(corpus_dir).as_posix()}"
         etag = remote_etag(client, settings.bucket, key)
         if etag is not None and etag == file_md5_etag(path):
