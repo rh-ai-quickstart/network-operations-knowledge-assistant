@@ -28,10 +28,14 @@ spec:
     metadata:
       labels:
         app: llama-server
+      annotations:
+        # See bff.yaml: forces a rollout on every helm upgrade (stable dev tag).
+        noka.io/helm-revision: {{ .Release.Revision | quote }}
     spec:
       containers:
         - name: llama-server
           image: "{{ include "noka.image" (dict "root" . "component" (dict "image" "noka-llama-server")) }}"
+          imagePullPolicy: Always
           ports:
             - containerPort: 8080
               protocol: TCP

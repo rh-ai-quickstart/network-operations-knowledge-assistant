@@ -22,6 +22,8 @@ spec:
       containers:
         - name: seed
           image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
+          # Always: the tag is stable and re-pushed on rebuilds
+          imagePullPolicy: Always
           command: ["python", "-m", "bootstrap", "seed-corpus"]
           env:
             - name: OGX_BASE_URL

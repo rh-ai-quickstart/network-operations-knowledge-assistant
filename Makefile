@@ -2,7 +2,18 @@
 PYTHON_VERSION ?= 3.12
 CONTAINER_TOOL ?= podman
 IMAGE_REGISTRY ?= quay.io/rh-ai-quickstart
+# Single source of truth for the tag the chart deploys (passed to helm as
+# global.imageTag; chart/values.yaml carries the same default as a fallback
+# for bare helm usage). This is a STABLE dev tag: build-and-deploy re-pushes
+# it without bumping, and the chart forces a rollout on every helm upgrade
+# (noka.io/helm-revision pod annotation + imagePullPolicy: Always), so a
+# re-pushed same-tag image is always picked up.
 IMAGE_TAG ?= 0.1.0
+
+# Personal deploy overrides (IMAGE_REGISTRY, HF_TOKEN, ...) — gitignored,
+# same format as .env.example. Loaded automatically so build-and-deploy
+# pushes to / deploys from the personal registry without manual sourcing.
+-include .env
 
 # CI contract (used by .github/workflows/*): REGISTRY + VERSION drive
 # build-all-images / push-all-images / helm-install-test. Kind E2E sets
@@ -25,7 +36,7 @@ CREATE_NAMESPACE ?= --create-namespace
 PY_PACKAGES := packages/api packages/bootstrap packages/evals
 UI_PACKAGE := noka-ui
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server clean helm-dep helm-lint helm-template deploy undeploy verify-deploy dev-compose version build-all-images push-all-images helm-install-test test-short-e2e evals-run
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server clean helm-dep helm-lint helm-template deploy undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-run
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -113,6 +124,21 @@ containers-build-bootstrap:
 containers-build-llama-server:
 	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-llama-server:$(IMAGE_TAG) -f serving/llama-server/Containerfile serving/llama-server
 
+## push-images: push all application images at IMAGE_REGISTRY:IMAGE_TAG
+push-images:
+	@for img in noka-bff noka-ui noka-bootstrap noka-llama-server; do \
+		echo ">> push $(IMAGE_REGISTRY)/$$img:$(IMAGE_TAG)"; \
+		$(CONTAINER_TOOL) push $(IMAGE_REGISTRY)/$$img:$(IMAGE_TAG) || exit 1; \
+	done
+
+## build-and-deploy: build + push all images at IMAGE_TAG (stable dev tag —
+## no version bump), then deploy the same tag. The chart rolls pods on every
+## upgrade, so the re-pushed same-tag images are served.
+build-and-deploy:
+	$(MAKE) containers-build
+	$(MAKE) push-images
+	$(MAKE) deploy
+
 # ─── Helm / cluster deploy ─────────────────────────────────────────────
 # Helm is the sole cluster install entry point; oc is used read-only by
 # verify-deploy to discover route hosts.
@@ -140,6 +166,7 @@ deploy: helm-dep
 		--namespace $(NAMESPACE) $(CREATE_NAMESPACE) \
 		--timeout 30m \
 		--set global.imageRegistry=$(IMAGE_REGISTRY) \
+		--set global.imageTag=$(IMAGE_TAG) \
 		$(GPU_VALUES) \
 		$(if $(HF_TOKEN),--set serving.hfToken=$${HF_TOKEN},) \
 		$(HELM_SET)

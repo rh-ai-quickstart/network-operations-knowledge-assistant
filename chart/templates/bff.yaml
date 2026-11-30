@@ -13,10 +13,17 @@ spec:
     metadata:
       labels:
         app: bff
+      annotations:
+        # global.imageTag is a stable dev tag (re-pushed on rebuilds), so a
+        # manifest-only change would not roll pods. The revision annotation
+        # makes every helm upgrade start a rollout; imagePullPolicy: Always
+        # then picks up the re-pushed image.
+        noka.io/helm-revision: {{ .Release.Revision | quote }}
     spec:
       containers:
         - name: bff
           image: "{{ include "noka.image" (dict "root" . "component" .Values.bff) }}"
+          imagePullPolicy: Always
           ports:
             - containerPort: 8000
               protocol: TCP

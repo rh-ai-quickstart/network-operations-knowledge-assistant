@@ -39,3 +39,6 @@ graphify-out
 
 # Agent fleet — local-only routine (prompts, settings, work dirs, logs)
 agent-fleet/
+
+# Local deploy-scan state (personal namespace)
+pipeline/

@@ -13,8 +13,10 @@ global:
   # -- Registry for the application images (org default; override at
   # deploy time for personal registries, e.g. --set global.imageRegistry=...)
   imageRegistry: quay.io/rh-ai-quickstart
-  # -- Tag for the application images
-  imageTag: "0.2.3" # + UI: workflow diagram legend, edge-label placement fixes
+  # -- Tag for the application images. This is a stable dev tag: rebuilds
+  # re-push the same tag (`make build-and-deploy`), and the chart forces a
+  # rollout via the helm-revision pod annotation + imagePullPolicy: Always.
+  imageTag: "0.1.0"
 
 # ─── Serving (device-keyed) ────────────────────────────────────
 serving:
@@ -50,7 +52,6 @@ serving:
 
 bff:
   image: noka-bff
-  imageTag: "0.2.3" # + OGX provider-qualified model id; in-stream OGX errors surface the fallback reply; /ready counts a name-configured vector store; MLflow probe uses the /mlflow/health path and 4xx reads as down
   replicas: 1
   # -- OGX vector store name (the seed job creates it; OGX assigns the id)
   ogxVectorStoreName: noc-corpus
@@ -84,7 +85,6 @@ ui:
 bootstrap:
   # -- Image that carries the demo corpus, S4 client, and seeder
   image: noka-bootstrap
-  imageTag: "0.1.7" # model-sync excludes original/ AND metal/ weight duplicates (full 27.5GB repo overflowed the 20Gi ephemeral-storage limit)
   # -- Bucket for the demo corpus and pre-built artifacts
   bucket: noka-artifacts
 
