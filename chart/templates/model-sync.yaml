@@ -1,5 +1,5 @@
 {{- if index .Values "llm-service" "enabled" }}
-{{- /* Model staging hook (GPU path): mirror the served model into S4
+{{- /* Model staging hook (llm-service path, i.e. cpu and gpu): mirror the served model into S4
        once — s3://<bucket>/models/<model-id> — and register it in the
        platform MLflow registry. Deliberately does NOT mount the
        model-cache PVC: that volume is RWO with zone-level node affinity

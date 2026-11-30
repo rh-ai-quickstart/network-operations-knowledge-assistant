@@ -1,10 +1,10 @@
 Network Operations Knowledge Assistant deployed.
 
 Serving path: {{ .Values.serving.device | upper }}
-{{- if eq .Values.serving.device "gpu" }}
-  vLLM + KServe InferenceService (llm-service subchart) serving {{ .Values.serving.modelId }}
-{{- else }}
+{{- if eq .Values.serving.device "cpu-dev" }}
   llama.cpp llama-server serving the {{ .Values.serving.modelId }} GGUF
+{{- else }}
+  vLLM + KServe InferenceService (llm-service subchart) serving {{ .Values.serving.modelId }}
 {{- end }}
 
 Get the external URLs:
