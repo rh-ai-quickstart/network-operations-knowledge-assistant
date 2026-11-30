@@ -66,7 +66,8 @@ def parse_gate_report(report: dict) -> float:
     if not isinstance(report, dict):
         raise CheckpointGateError(f"gate report must be a dict, got {type(report).__name__}")
     composite = report.get("composite")
-    if not isinstance(composite, (int, float)):
+    # bool is an int subclass; a bare true/false is not a composite score.
+    if isinstance(composite, bool) or not isinstance(composite, (int, float)):
         raise CheckpointGateError(f"gate report has no composite score: {report!r}")
     if report.get("passed") is not True:
         raise CheckpointGateError(

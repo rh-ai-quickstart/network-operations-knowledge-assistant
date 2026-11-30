@@ -75,7 +75,9 @@ def register_model_version(
     )
     version_body: dict = {"name": name, "source": source}
     if tags:
-        version_body["tags"] = dict(tags)
+        # MLflow's REST API requires tags as a [{"key": ..., "value": ...}]
+        # array; a plain dict is rejected with HTTP 400 INVALID_PARAMETER_VALUE.
+        version_body["tags"] = [{"key": key, "value": value} for key, value in tags.items()]
     response = _post(tracking_uri, token, workspace, MODEL_VERSIONS_CREATE, version_body)
     version = response["model_version"]["version"]
     logger.info("MLflow model %s version %s registered (source %s)", name, version, source)

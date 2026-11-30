@@ -182,8 +182,13 @@ def test_register_includes_lineage_tags_on_version(monkeypatch):
     assert version == "2"
     create_model, create_version = fake.requests
     assert create_model["body"] == {"name": "gpt-oss-20b-osft"}
+    # The REST API takes tags as a [{"key", "value"}] array, not a dict.
     assert create_version["body"] == {
         "name": "gpt-oss-20b-osft",
         "source": "s3://bucket/models/openai/gpt-oss-20b/osft/run-1",
-        "tags": lineage_tags,
+        "tags": [
+            {"key": "base_model", "value": "openai/gpt-oss-20b"},
+            {"key": "training_algorithm", "value": "osft"},
+            {"key": "evaluation_score", "value": "0.8200"},
+        ],
     }

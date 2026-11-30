@@ -209,3 +209,9 @@ def test_lineage_tags_carry_the_poc_step5_metadata():
 
 def test_parse_gate_report_returns_composite():
     assert parse_gate_report(make_report(composite=0.91)) == 0.91
+
+
+def test_parse_gate_report_rejects_bool_composite():
+    # bool is an int subclass, but a bare true is not a composite score.
+    with pytest.raises(CheckpointGateError, match="no composite score"):
+        parse_gate_report({"composite": True, "passed": True, "threshold": 0.8})
