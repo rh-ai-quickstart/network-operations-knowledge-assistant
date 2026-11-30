@@ -47,7 +47,7 @@ serving:
     # CPU is memory-bound, and shared dev clusters run near 100% CPU-request
     # commitment. The limit (not the request) governs burst capacity.
     cpuRequest: "1"
-    cpuLimit: "8"
+    cpuLimit: "4"
     # -- Shared volume for the bootstrap fetch-artifacts job -> llama-server.
     modelsVolumeSize: 25Gi
 
