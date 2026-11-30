@@ -1,0 +1,31 @@
+# Pre-commit mirrors the PR CI gates (`make lint` / `make typecheck`) so a
+# commit that would fail CI fails locally first.
+# ruff rev is pinned to the version resolved in packages/*/uv.lock — bump it
+# together when updating the Python dev dependency.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      # Notebooks are exploratory artifacts and are excluded from `make lint`
+      # (which covers packages/*/src and tests only) — pre-commit matches
+      # that scope rather than inventing a stricter gate.
+      - id: ruff
+        exclude: ^notebooks/
+      - id: ruff-format
+        exclude: ^notebooks/
+
+  - repo: local
+    hooks:
+      - id: eslint
+        name: eslint (noka-ui)
+        entry: pnpm --filter noka-ui lint
+        language: system
+        pass_filenames: false
+        files: ^packages/ui/
+
+      - id: typecheck
+        name: tsc (noka-ui)
+        entry: pnpm --filter noka-ui typecheck
+        language: system
+        pass_filenames: false
+        files: ^packages/ui/
