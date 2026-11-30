@@ -196,10 +196,14 @@ verify-deploy:
 	OGX_HOST=$$(oc get route ogx-ai -n $(NAMESPACE) -o jsonpath='{.spec.host}'); \
 	curl -sf "https://$$OGX_HOST/v1/health"; echo; \
 	echo "== chat smoke test =="; \
-	curl -sf --max-time 120 -N -X POST "https://$$UI_HOST/api/chat" \
+	CHAT=$$(curl -sf --max-time 120 -N -X POST "https://$$UI_HOST/api/chat" \
 		-H 'Content-Type: application/json' \
-		-d '{"message":"What is the first step when the RAN alarm R-2003 fires?"}' \
-		| head -c 400; echo; \
+		-d '{"message":"A cell site reports SITE_DOWN with three correlated alarms in five minutes. What is the triage procedure?"}'); \
+	echo "$$CHAT" | head -c 400; echo; \
+	echo "$$CHAT" | grep -q '"type": "delta"' \
+		|| { echo "chat smoke FAILED: empty answer (no delta events)"; exit 1; }; \
+	echo "$$CHAT" | grep -q '"status": "ok"' \
+		|| { echo "chat smoke FAILED: degraded dependencies"; exit 1; }; \
 	echo "== helm test =="; \
 	helm test $(HELM_RELEASE) -n $(NAMESPACE)
 
