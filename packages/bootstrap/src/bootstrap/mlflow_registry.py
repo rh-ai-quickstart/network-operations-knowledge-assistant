@@ -47,12 +47,14 @@ def register_model_version(
     tracking_uri: str | None = None,
     token: str | None = None,
     workspace: str | None = None,
+    tags: dict[str, str] | None = None,
 ) -> str:
     """Ensure registered model ``name`` exists and add a version at ``source``.
 
     Returns the created version number. The registered model itself may
     already exist (tolerated); each call creates a new version — callers
-    only invoke this for a genuinely new snapshot copy.
+    only invoke this for a genuinely new snapshot copy. ``tags`` become
+    MLflow version tags (lineage metadata for tuned checkpoints).
     """
     tracking_uri = (tracking_uri or os.environ.get("MLFLOW_TRACKING_URI", "")).rstrip("/")
     workspace = workspace or os.environ.get("MLFLOW_WORKSPACE", "")
@@ -71,9 +73,10 @@ def register_model_version(
         {"name": name},
         tolerated_codes=("RESOURCE_ALREADY_EXISTS",),
     )
-    response = _post(
-        tracking_uri, token, workspace, MODEL_VERSIONS_CREATE, {"name": name, "source": source}
-    )
+    version_body: dict = {"name": name, "source": source}
+    if tags:
+        version_body["tags"] = dict(tags)
+    response = _post(tracking_uri, token, workspace, MODEL_VERSIONS_CREATE, version_body)
     version = response["model_version"]["version"]
     logger.info("MLflow model %s version %s registered (source %s)", name, version, source)
     return version

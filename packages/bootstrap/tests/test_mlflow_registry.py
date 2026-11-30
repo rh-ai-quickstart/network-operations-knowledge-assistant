@@ -156,3 +156,34 @@ def test_register_requires_uri_workspace_and_token(monkeypatch):
 
     with pytest.raises(MlflowRegistryError, match="required"):
         register_model_version(name="gpt-oss-20b", source="s3://bucket/models/m")
+
+
+def test_register_includes_lineage_tags_on_version(monkeypatch):
+    """Lineage tags ride on the model-versions/create body."""
+    fake = FakeUrlopen(
+        [FakeResponse({"registered_model": {}}), FakeResponse({"model_version": {"version": "2"}})]
+    )
+    monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
+
+    lineage_tags = {
+        "base_model": "openai/gpt-oss-20b",
+        "training_algorithm": "osft",
+        "evaluation_score": "0.8200",
+    }
+    version = register_model_version(
+        name="gpt-oss-20b-osft",
+        source="s3://bucket/models/openai/gpt-oss-20b/osft/run-1",
+        tracking_uri=TRACKING_URI,
+        token=TOKEN,
+        workspace=WORKSPACE,
+        tags=lineage_tags,
+    )
+
+    assert version == "2"
+    create_model, create_version = fake.requests
+    assert create_model["body"] == {"name": "gpt-oss-20b-osft"}
+    assert create_version["body"] == {
+        "name": "gpt-oss-20b-osft",
+        "source": "s3://bucket/models/openai/gpt-oss-20b/osft/run-1",
+        "tags": lineage_tags,
+    }
