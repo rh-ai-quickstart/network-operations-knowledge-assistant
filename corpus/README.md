@@ -3,7 +3,9 @@
 The corpus seeds the pre-seeded vector store, SDG generation, and the
 RAG evaluation set — one corpus, three consumers (per the architecture
 spec). All sources land in S4 and are ingested by the seed job's single
-Docling parse (domain = first path segment of the S4 key).
+Docling parse. The domain is the first path segment *after* the S4
+prefix: `corpus/ran/gnb.md` → `ran`, `corpus/3gpp/<id>.md` → `3gpp`,
+`documents/core/x.md` → `core`.
 
 ## Composition (what the pipeline actually ingests)
 
@@ -17,9 +19,15 @@ Notes on scale: the standards mirrors hold tens of thousands of
 documents (the 3GPP mirror alone spans ~17k specs across Rel-8…Rel-20),
 so the fetcher always works on a **subset** — a per-source document
 limit, and for 3GPP a single release (`GSMA_3GPP_RELEASE`, default
-`Rel-19`). The number ingested is exactly what `fetch-gsma` stored:
-`perSource` documents per enabled source. Keep it small — every
-ingested document is chunked and embedded by the seed job.
+`Rel-19`). Keep it small — every ingested document is chunked and
+embedded by the seed job.
+
+Note the seed job ingests *whatever is under the prefixes at seed time*,
+not what the latest fetch stored: `fetch-gsma` never prunes, so on a
+re-used bucket, lowering `perSource` or narrowing `sources` after an
+earlier run leaves the previously stored objects in place and they are
+still ingested. Delete stale objects (or use a fresh bucket) to shrink
+the corpus.
 
 ## Synthetic runbooks
 
@@ -72,8 +80,9 @@ corpus:
 ```
 
 Fetched documents are stored under `corpus/<source>/<doc-id>.md`
-(content-addressed uploads, idempotent across re-runs) and flow through
-the seed job like the runbooks. The standards mirrors are public but
+(idempotent across re-runs: an object whose ETag matches the content
+MD5 is skipped) and flow through the seed job like the runbooks. The
+standards mirrors are public but
 individually licensed by their SDOs (3GPP/ETSI/O-RAN/ITU terms — check
 each dataset card before shipping derived artifacts).
 

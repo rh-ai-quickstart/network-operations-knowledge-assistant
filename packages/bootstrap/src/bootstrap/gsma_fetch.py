@@ -96,10 +96,11 @@ class HfHubReader:
             dataset_id, repo_type="dataset", path_in_repo=path_prefix, recursive=True
         )
         for entry in entries:
-            if getattr(entry, "path", "").endswith(f"/{RAW_MD_FILENAME}"):
-                paths.append(entry.path)
-                if len(paths) >= limit:
-                    break
+            if not getattr(entry, "path", "").endswith(f"/{RAW_MD_FILENAME}"):
+                continue
+            if len(paths) >= limit:
+                break
+            paths.append(entry.path)
         return paths
 
 
@@ -145,7 +146,13 @@ def tcc_rows(limit: int, session=None) -> list[dict]:
                 f"datasets-server rows API returned {response.status_code} for {TCC_DATASET_ID}"
             )
         payload = response.json()
-        page = [item["row"] for item in payload.get("rows", [])]
+        if "rows" not in payload:
+            # A malformed 200 must not read as end-of-data (short fetch
+            # reported as success).
+            raise GsmaFetchError(
+                f"datasets-server rows API returned a malformed payload for {TCC_DATASET_ID}"
+            )
+        page = [item["row"] for item in payload["rows"]]
         if not page:
             break
         rows.extend(page[: limit - len(rows)])
@@ -168,8 +175,17 @@ def fetch_gsma(
     5 documents each).
     """
     settings = settings or S4Settings.from_env()
-    requested = sources or _env_sources()
-    limit = per_source_limit or int(os.environ.get("GSMA_PER_SOURCE", DEFAULT_PER_SOURCE))
+    requested = sources if sources is not None else _env_sources()
+    if not requested:
+        # An empty source list (e.g. GSMA_SOURCES="" in the chart values)
+        # is a configuration error, not an empty-but-successful fetch.
+        raise GsmaFetchError("no GSMA sources requested (GSMA_SOURCES is empty)")
+    if per_source_limit is not None:
+        limit = per_source_limit
+    else:
+        limit = int(os.environ.get("GSMA_PER_SOURCE", DEFAULT_PER_SOURCE))
+    if limit < 0:
+        raise GsmaFetchError(f"per-source limit must be >= 0, got {limit}")
     client = client or s4_client(settings)
     hf = hf or HfHubReader()
     ensure_bucket(client, settings.bucket)
@@ -225,6 +241,15 @@ def _store_documents(
     """Store documents under the corpus prefix; returns source/doc-id -> S3 key."""
     stored: dict[str, str] = {}
     for document_id, content in documents:
+        if f"{source}/{document_id}" in stored:
+            # Two documents of one source mapping to the same S3 key would
+            # silently overwrite each other (e.g. duplicate TCC identifiers
+            # or marked-dir basenames) — refuse like the seed job's
+            # cross-prefix collision check does.
+            raise GsmaFetchError(
+                f"duplicate document id {document_id!r} in source {source!r}: "
+                f"both would be stored as {CORPUS_S3_PREFIX}/{source}/{document_id}.md"
+            )
         key = f"{CORPUS_S3_PREFIX}/{source}/{document_id}.md"
         if remote_etag(client, bucket, key) == bytes_md5_etag(content):
             logger.info("skip (unchanged): %s", key)

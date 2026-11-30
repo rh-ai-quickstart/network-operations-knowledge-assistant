@@ -226,6 +226,28 @@ def test_corpus_files_walks_domain_subdirectories(tmp_path):
     assert [p.name for p in corpus_files(corpus_dir)] == ["core.md", "gnb.md"]
 
 
+def test_corpus_files_raises_on_a_missing_directory(tmp_path):
+    """rglob on a missing dir yields nothing — a typo'd path must not pass."""
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        corpus_files(tmp_path / "no-such-dir")
+
+
+def test_upload_documents_raises_on_a_missing_directory(tmp_path, monkeypatch):
+    """``upload-documents /typo/path`` fails loudly instead of exiting 0."""
+    from bootstrap.__main__ import main
+
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+    import bootstrap.upload_corpus as upload_corpus_module
+
+    monkeypatch.setattr(upload_corpus_module, "s4_client", lambda settings: client)
+
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        main(["upload-documents", str(tmp_path / "no-such-dir")])
+
+    assert client.upload_calls == []  # nothing was uploaded
+
+
 def test_upload_corpus_uploads_and_dedupes(tmp_path):
     corpus_dir = write_runbooks(tmp_path)
     client = FakeS3Client()

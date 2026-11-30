@@ -166,21 +166,25 @@ DEVICE_VALUES := $(GPU_VALUES) $(DEV_VALUES)
 helm-dep:
 	helm dependency update chart/
 
-## helm-lint: lint the chart for all serving paths (plus guardrails on)
+## helm-lint: lint the chart for all serving paths (plus guardrails and
+## GSMA corpus fetching on)
 helm-lint: helm-dep
 	helm lint chart/
 	helm lint chart/ -f chart/values-gpu.yaml
 	helm lint chart/ -f chart/values-dev.yaml
 	helm lint chart/ --set guardrails.enabled=true
+	helm lint chart/ --set corpus.gsma.enabled=true
 
 ## helm-template: render manifests for all serving paths and the
-## guardrails-enabled path (no TrustyAI needed to render, only to deploy)
+## guardrails- and GSMA-enabled paths (no TrustyAI needed to render,
+## only to deploy)
 helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true > /dev/null
-	@echo "chart renders cleanly (cpu + gpu + cpu-dev + guardrails)"
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set corpus.gsma.enabled=true > /dev/null
+	@echo "chart renders cleanly (cpu + gpu + cpu-dev + guardrails + gsma)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point)
 deploy: helm-dep

@@ -253,3 +253,30 @@ def test_seed_raises_on_cross_prefix_name_collision(tmp_path):
 
     with pytest.raises(SeedError, match="same document name"):
         seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+
+class PaginatingS3Client(FakeS3Client):
+    """Serves list_objects_v2 in one-key pages via the continuation token."""
+
+    def list_objects_v2(self, Bucket, Prefix="", ContinuationToken=None, **_):  # noqa: N803
+        keys = sorted(key for b, key in self.objects if b == Bucket and key.startswith(Prefix))
+        index = 0 if ContinuationToken is None else int(ContinuationToken)
+        page = keys[index : index + 1]
+        response = {"Contents": [{"Key": key} for key in page]}
+        if index + 1 < len(keys):
+            response["NextContinuationToken"] = str(index + 1)
+        return response
+
+
+def test_seed_ingests_a_corpus_larger_than_one_list_page(tmp_path):
+    """list_objects_v2 caps at 1000 keys — pagination must be followed."""
+    s3 = PaginatingS3Client()
+    s3.create_bucket(BUCKET)
+    s3._put(BUCKET, "corpus/core.md", CORE_MD)
+    s3._put(BUCKET, "corpus/ran/gnb.md", GNB_MD)
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
+    )
+
+    assert len(results) == 3  # both runbooks made it through the one-key pages

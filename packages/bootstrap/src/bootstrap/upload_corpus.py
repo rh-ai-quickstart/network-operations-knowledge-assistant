@@ -25,6 +25,10 @@ RUNBOOK_GLOB = "*.md"
 def corpus_files(corpus_dir: str | Path) -> list[Path]:
     """All runbook markdown files, including domain subdirectories."""
     root = Path(corpus_dir)
+    if not root.is_dir():
+        # rglob on a missing directory silently yields nothing; an operator
+        # pointing upload-documents at a typo'd path must not see success.
+        raise FileNotFoundError(f"corpus directory does not exist: {root}")
     return sorted(path for path in root.rglob(RUNBOOK_GLOB) if path.is_file())
 
 

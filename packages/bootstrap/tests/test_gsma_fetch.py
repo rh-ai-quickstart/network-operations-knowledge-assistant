@@ -3,6 +3,7 @@
 import pytest
 from bootstrap.gsma_fetch import (
     GsmaFetchError,
+    HfHubReader,
     doc_id,
     fetch_gsma,
     parse_manifest,
@@ -137,10 +138,11 @@ def test_fetch_gsma_is_idempotent():
 
 
 def test_fetch_gsma_enumerates_the_tree_when_no_manifest(monkeypatch):
-    monkeypatch.setenv("GSMA_3GPP_RELEASE", "Rel-19")
+    # Non-default release: proves the env var is actually read.
+    monkeypatch.setenv("GSMA_3GPP_RELEASE", "Rel-18")
     files = {
-        ("GSMA/3GPP", "marked/Rel-19/21_series/21101/raw.md"): b"# spec 21101",
-        ("GSMA/3GPP", "marked/Rel-19/21_series/21102/raw.md"): b"# spec 21102",
+        ("GSMA/3GPP", "marked/Rel-18/21_series/21101/raw.md"): b"# spec 21101",
+        ("GSMA/3GPP", "marked/Rel-18/21_series/21102/raw.md"): b"# spec 21102",
     }
     client = FakeS3Client()
     client.create_bucket(BUCKET)
@@ -209,3 +211,141 @@ def test_fetch_gsma_rejects_unknown_sources():
             client=FakeS3Client(),
             hf=FakeHfReader({}),
         )
+
+
+class FakeTreeEntry:
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+
+class FakeTreeApi:
+    """Double for HfApi.list_repo_tree returning a fixed entry list."""
+
+    def __init__(self, paths: list[str]) -> None:
+        self.paths = paths
+
+    def list_repo_tree(self, dataset_id, repo_type, path_in_repo, recursive):
+        return [FakeTreeEntry(path) for path in self.paths]
+
+
+def test_raw_md_paths_respects_a_zero_limit():
+    reader = HfHubReader(api=FakeTreeApi(["marked/Rel-19/21_series/21101/raw.md"]))
+
+    assert reader.raw_md_paths("GSMA/3GPP", "marked/Rel-19/", 0) == []
+
+
+def test_raw_md_paths_returns_at_most_the_limit():
+    reader = HfHubReader(
+        api=FakeTreeApi(
+            [
+                "marked/Rel-19/21_series/21101/raw.md",
+                "marked/Rel-19/21_series/21102/raw.md",
+                "marked/Rel-19/21_series/21103/raw.md",
+            ]
+        )
+    )
+
+    assert reader.raw_md_paths("GSMA/3GPP", "marked/Rel-19/", 2) == [
+        "marked/Rel-19/21_series/21101/raw.md",
+        "marked/Rel-19/21_series/21102/raw.md",
+    ]
+
+
+def test_fetch_gsma_with_zero_limit_fetches_nothing():
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    results = fetch_gsma(
+        settings=make_settings(),
+        sources=["etsi", "3gpp"],
+        per_source_limit=0,
+        client=client,
+        hf=FakeHfReader(etsi_files()),
+    )
+
+    assert results == {}
+    assert client.put_calls == []
+
+
+def test_fetch_gsma_rejects_an_empty_source_list():
+    with pytest.raises(GsmaFetchError, match="no GSMA sources"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=[],
+            client=FakeS3Client(),
+            hf=FakeHfReader({}),
+        )
+
+
+def test_fetch_gsma_rejects_an_empty_gsma_sources_env(monkeypatch):
+    monkeypatch.setenv("GSMA_SOURCES", "")
+
+    with pytest.raises(GsmaFetchError, match="no GSMA sources"):
+        fetch_gsma(
+            settings=make_settings(),
+            client=FakeS3Client(),
+            hf=FakeHfReader({}),
+        )
+
+
+def test_fetch_gsma_rejects_a_negative_per_source_limit():
+    with pytest.raises(GsmaFetchError, match="per-source limit"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["etsi"],
+            per_source_limit=-1,
+            client=FakeS3Client(),
+            hf=FakeHfReader(etsi_files()),
+        )
+
+
+DUP_ID_MANIFEST = (
+    b'{"marked_path": "marked/EN/en_300001v010501p/raw.md", "parse_status": "OK"}\n'
+    b'{"marked_path": "marked/FR/en_300001v010501p/raw.md", "parse_status": "OK"}\n'
+)
+
+
+def test_fetch_gsma_rejects_duplicate_doc_ids_within_a_source():
+    """Two documents mapping to one S3 key must not silently overwrite."""
+    files = {
+        ("GSMA/etsi", "manifest.jsonl"): DUP_ID_MANIFEST,
+        ("GSMA/etsi", "marked/EN/en_300001v010501p/raw.md"): b"# EN spec",
+        ("GSMA/etsi", "marked/FR/en_300001v010501p/raw.md"): b"# FR spec",
+    }
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    with pytest.raises(GsmaFetchError, match="duplicate document id 'en_300001v010501p'"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["etsi"],
+            client=client,
+            hf=FakeHfReader(files),
+        )
+
+
+def test_fetch_gsma_rejects_duplicate_tcc_identifiers():
+    rows = [
+        {"identifier": "RFC8200", "text": "first"},
+        {"identifier": "RFC8200", "text": "second"},
+    ]
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    with pytest.raises(GsmaFetchError, match="duplicate document id 'RFC8200'"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["tcc"],
+            client=client,
+            hf=FakeHfReader({}),
+            session=FakeRowsSession(rows),
+        )
+
+
+def test_tcc_rows_raises_on_a_malformed_payload():
+    class MalformedSession:
+        def get(self, url, params=None, timeout=None):
+            return FakeResponse({"unexpected": []})  # 200 without "rows"
+
+    with pytest.raises(GsmaFetchError, match="malformed payload"):
+        tcc_rows(5, session=MalformedSession())

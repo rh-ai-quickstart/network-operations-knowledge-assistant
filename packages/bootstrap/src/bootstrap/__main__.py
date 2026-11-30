@@ -4,7 +4,8 @@ Commands:
     fetch-artifacts      download pre-built artifacts from S4 (CPU path)
     fetch-gsma           fetch GSMA telecom-standards subsets from
                          HuggingFace into the S4 corpus prefix
-                         (GSMA_SOURCES / GSMA_PER_SOURCE env knobs)
+                         (GSMA_SOURCES / GSMA_PER_SOURCE /
+                         GSMA_3GPP_RELEASE env knobs)
     upload-corpus        upload demo-corpus runbooks to S4
     upload-documents DIR upload a proprietary-document tree (markdown)
                          to the S4 documents prefix

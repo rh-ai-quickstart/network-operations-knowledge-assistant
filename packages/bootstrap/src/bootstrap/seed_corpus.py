@@ -153,6 +153,25 @@ def _find_or_create_store(ogx: OgxClient, name: str) -> str:
     return store["id"]
 
 
+def _list_prefix_keys(client, bucket: str, prefix: str):
+    """Every key under ``prefix``, following list_objects_v2 pagination.
+
+    A single call caps at 1000 keys; without the continuation token a
+    larger corpus would be silently truncated.
+    """
+    token: str | None = None
+    while True:
+        request: dict = {"Bucket": bucket, "Prefix": prefix}
+        if token is not None:
+            request["ContinuationToken"] = token
+        response = client.list_objects_v2(**request)
+        for item in response.get("Contents", []):
+            yield item["Key"]
+        token = response.get("NextContinuationToken")
+        if not token:
+            return
+
+
 def _ingest_sources(client, bucket: str) -> dict[str, str]:
     """Ingestable documents across the corpus prefixes.
 
@@ -164,9 +183,7 @@ def _ingest_sources(client, bucket: str) -> dict[str, str]:
     """
     sources: dict[str, str] = {}
     for prefix in INGEST_S3_PREFIXES:
-        response = client.list_objects_v2(Bucket=bucket, Prefix=f"{prefix}/")
-        for item in response.get("Contents", []):
-            key = item["Key"]
+        for key in _list_prefix_keys(client, bucket, f"{prefix}/"):
             if not key.endswith(INGESTED_EXTENSIONS):
                 logger.warning("skip (not markdown, unsupported yet): s3://%s/%s", bucket, key)
                 continue
