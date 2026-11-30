@@ -224,8 +224,8 @@
 
 1. Clone the repository:
 ```bash
-git clone https://github.com/rh-ai-quickstart/YOUR_QUICKSTART_NAME.git
-cd YOUR_QUICKSTART_NAME
+git clone https://github.com/rh-ai-quickstart/network-operations-knowledge-assistant.git
+cd network-operations-knowledge-assistant
 ```
 
 2. Create a new OpenShift project:
