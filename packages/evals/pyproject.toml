@@ -9,6 +9,7 @@ dependencies = [
 
 [project.scripts]
 evals-gate = "evals.gate:main"
+evals-compare = "evals.compare:main"
 evals-ragas = "evals.ragas_runner:main"
 
 [dependency-groups]

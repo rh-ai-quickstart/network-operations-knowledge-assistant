@@ -14,6 +14,11 @@ legs feed one composite promotion gate (≥ 0.70) for MLflow model-registry prom
 
 Composite = 0.5 × MCQ accuracy + 0.5 × RAGAS mean.
 
+The MCQ leg runs against **both** model endpoints (base and OSFT-tuned);
+combined with the RAGAS leg over the BFF this yields the POC step-4 4.2
+three-configuration comparison (base / tuned / tuned+RAG) — see
+`evals-compare` below.
+
 ## Layout
 
 - `tasks/` — lm-eval custom task YAMLs
@@ -23,6 +28,8 @@ Composite = 0.5 × MCQ accuracy + 0.5 × RAGAS mean.
   pairs from a running BFF
 - `src/evals/ragas_runner.py` — RAGAS leg runner
 - `src/evals/composite.py` + `gate.py` — composite score + promotion gate CLI
+- `src/evals/comparison.py` + `compare.py` — base / tuned / tuned+RAG
+  comparison report + CLI
 
 ## Running
 
@@ -62,11 +69,30 @@ evals-gate \
 
 Exits 0 when the composite passes, 1 otherwise.
 
+Comparison report (base vs tuned vs tuned+RAG; `run_lm_eval.sh` twice with
+different `BASE_URL`/`OUTPUT_DIR` to produce the two lm-eval results):
+
+```bash
+evals-compare \
+  --lm-eval-base eval-results/lm-eval-base/results.json \
+  --lm-eval-tuned eval-results/lm-eval-tuned/results.json \
+  --ragas eval-results/ragas.json \
+  --output eval-results/comparison.json
+```
+
+Always exits 0 when the report is produced — pass/fail stays with
+`evals-gate`. The nightly runner (`scripts/ci/run-nightly-evals.sh`, via
+`make evals-run`) produces the whole set: it points the two MCQ legs at
+`BASE_MODEL_URL` / `TUNED_MODEL_URL` (both default to the port-forwarded
+llama-server until a separate tuned endpoint is deployed) and writes
+`comparison.json` next to `gate.json`.
+
 ## Tests
 
 ```bash
 uv run pytest
 ```
 
-Covers the composite math, lm-eval/RAGAS result loading, fixture validation,
-and BFF SSE pair-building — all without the heavy runner dependencies.
+Covers the composite math, the comparison report, lm-eval/RAGAS result
+loading, fixture validation, and BFF SSE pair-building — all without the
+heavy runner dependencies.

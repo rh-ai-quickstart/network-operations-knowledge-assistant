@@ -251,8 +251,9 @@ test-short-e2e:
 	kubectl wait --for=condition=complete job --all -n $(NAMESPACE) --timeout=900s
 	helm test $(HELM_RELEASE) -n $(NAMESPACE)
 
-## evals-run: nightly LLM evals (lm-eval + RAGAS + promotion gate) against
-## the deployed stack. Requires an oc login to the target cluster.
+## evals-run: nightly LLM evals (lm-eval base/tuned + RAGAS + promotion gate
+## + base-vs-tuned-vs-tuned+RAG comparison) against the deployed stack.
+## Requires an oc login to the target cluster.
 evals-run:
 	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) bash scripts/ci/run-nightly-evals.sh
 
