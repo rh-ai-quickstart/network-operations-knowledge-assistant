@@ -10,7 +10,6 @@ from httpx import Response
 from tests.conftest import parse_sse
 
 GUARDRAILS_CHECK_URL = "http://guardrails-test:8000/v1/checks"
-GUARDRAILS_HEALTH_URL = "http://guardrails-test:8000/healthz"
 RESPONSES_URL = "http://ogx-test:8321/v1/responses"
 
 GUARDRAILS_ENV = {
@@ -40,7 +39,8 @@ def _client_with_guardrails():
 
 
 def _mock_guardrails_healthy():
-    respx.get(GUARDRAILS_HEALTH_URL).mock(return_value=Response(200))
+    """Mock the canary check the chat gate and status probe use."""
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "passed"}))
 
 
 @respx.mock
@@ -87,30 +87,39 @@ def test_moderations_accepts_list_input():
 
 
 @respx.mock
-def test_moderations_maps_deprecated_rails_status_shape():
-    # The deprecated /v1/guardrail/checks response (success/blocked plus
-    # per-rail rails_status) is also understood.
+def test_moderations_maps_modified_check_to_unflagged():
+    # "modified" means the rails rewrote the text, not a violation verdict.
     respx.post(GUARDRAILS_CHECK_URL).mock(
-        return_value=Response(
-            200,
-            json={
-                "status": "blocked",
-                "rails_status": {
-                    "detect_sensitive_data": {"status": "blocked"},
-                    "check_network_operations_topic": {"status": "success"},
-                },
-            },
-        )
+        return_value=Response(200, json={"status": "modified", "content": "redacted"})
     )
     with _client_with_guardrails() as client:
         response = client.post("/moderations", json={"input": "x"})
 
+    assert response.status_code == 200
     result = response.json()["results"][0]
-    assert result["flagged"] is True
-    assert result["categories"] == {
-        "detect_sensitive_data": True,
-        "check_network_operations_topic": False,
-    }
+    assert result["flagged"] is False
+    assert result["categories"] == {}
+
+
+@respx.mock
+def test_check_request_carries_required_model_field():
+    # Contract pin: nemoguardrails validates the /v1/checks body as an
+    # OpenAI chat completion (GuardrailCheckRequest extends
+    # OpenAIChatCompletionRequest) — "model" is REQUIRED and the server
+    # answers 422 without it, which silently disabled every moderation
+    # call (and, on the fail-open pinned OGX, the whole feature).
+    route = respx.post(GUARDRAILS_CHECK_URL).mock(
+        return_value=Response(200, json={"status": "passed"})
+    )
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "contract check"})
+
+    assert response.status_code == 200
+    sent = json.loads(route.calls.last.request.content)
+    assert {"messages", "model", "guardrails"} <= set(sent)
+    assert isinstance(sent["model"], str) and sent["model"]
+    assert sent["messages"] == [{"role": "user", "content": "contract check"}]
+    assert sent["guardrails"] == {"config_ids": ["noka-test"]}
 
 
 def test_moderations_fails_closed_when_guardrails_unreachable():
@@ -182,11 +191,11 @@ def test_chat_sends_guardrails_flag_when_enabled():
 
 
 @respx.mock
-def test_chat_refuses_when_guardrails_enabled_but_unhealthy():
+def test_chat_refuses_when_guardrails_enabled_but_unreachable():
     # Fail closed in the BFF: the pinned OGX fails OPEN on moderation
     # errors, so an enabled-but-down guardrails must refuse chat instead
     # of streaming unmoderated content through OGX.
-    respx.get(GUARDRAILS_HEALTH_URL).mock(side_effect=httpx.ConnectError("refused"))
+    respx.post(GUARDRAILS_CHECK_URL).mock(side_effect=httpx.ConnectError("refused"))
     route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text="data: [DONE]\n\n"))
     with _client_with_guardrails() as client:
         response = client.post("/api/chat", json={"message": "hello"})
@@ -197,6 +206,39 @@ def test_chat_refuses_when_guardrails_enabled_but_unhealthy():
     assert done["deps"]["status"] == "degraded"
     assert done["deps"]["unavailable"] == ["guardrails"]
     # Nothing was proxied to OGX while moderation could not be enforced.
+    assert route.calls.call_count == 0
+
+
+@respx.mock
+def test_chat_refuses_when_guardrails_canary_rejected():
+    # The gate is a canary check through /v1/checks, not bare liveness:
+    # an unknown config id (or any rails wiring failure) makes the server
+    # 422 every check while /healthz stays 200 — chat must still refuse.
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(422, json={"detail": "boom"}))
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text="data: [DONE]\n\n"))
+    with _client_with_guardrails() as client:
+        response = client.post("/api/chat", json={"message": "hello"})
+
+    events = parse_sse(response.text)
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["deps"]["status"] == "degraded"
+    assert done["deps"]["unavailable"] == ["guardrails"]
+    assert route.calls.call_count == 0
+
+
+@respx.mock
+def test_chat_refuses_when_guardrails_canary_blocked():
+    # A canary that gets BLOCKED means the rails are misconfigured
+    # (blocking everything) — the gate must fail closed, not pass.
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "blocked"}))
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text="data: [DONE]\n\n"))
+    with _client_with_guardrails() as client:
+        response = client.post("/api/chat", json={"message": "hello"})
+
+    events = parse_sse(response.text)
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["deps"]["status"] == "degraded"
+    assert done["deps"]["unavailable"] == ["guardrails"]
     assert route.calls.call_count == 0
 
 

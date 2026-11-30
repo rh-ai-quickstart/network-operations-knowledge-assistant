@@ -51,7 +51,9 @@ class ChatService:
             # Fail closed in the BFF: the pinned OGX (ogx-ai v1.0.2) fails
             # OPEN on moderation-endpoint errors, so a guardrails outage
             # would otherwise stream unmoderated content with every probe
-            # green. Refuse chat while the guardrails health probe fails.
+            # green. Refuse chat while the guardrails canary check fails
+            # (healthy() runs a benign check through /v1/checks, so a
+            # broken rails config fails the gate too, not just an outage).
             checks[DEP_GUARDRAILS] = False
             for event in self._fallback(checks):
                 yield event

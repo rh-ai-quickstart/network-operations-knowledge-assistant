@@ -7,15 +7,16 @@ from nemoguardrails.actions import action
 # Personal / subscriber data patterns for a telecom NOC context. IP
 # addresses, device hostnames, and alarm identifiers are operational data,
 # not PII, and are deliberately NOT matched. Label-anchored patterns
-# (IMSI/IMEI) avoid false positives on long numeric ticket or serial ids:
-# the label must appear as a word, and the gap to the 15 digits stays
-# short and sentence-bounded so separator words ("is", "number") are
-# tolerated without drifting into unrelated numbers.
+# (IMSI/IMEI, case-insensitive) avoid false positives on long numeric
+# ticket or serial ids: the label must appear as a word, and the gap to
+# the 15 digits stays short and ends at a sentence boundary (., ?, !, or
+# newline) so separator words ("is", "number") are tolerated without
+# drifting into unrelated numbers in a later sentence.
 SENSITIVE_DATA_PATTERNS = {
     "email_address": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
     # E.164 international phone / MSISDN format only.
     "phone_number": re.compile(r"(?<![\d])\+[1-9]\d{7,14}(?![\d])"),
-    "imsi_or_imei": re.compile(r"\b(?:IMSI|IMEI)\b[^.\n]{0,15}?\d{15}"),
+    "imsi_or_imei": re.compile(r"(?i:\b(?:IMSI|IMEI)\b)[^.!?\n]{0,15}?\d{15}"),
     "credit_card_number": re.compile(r"(?<![\d])\d{16}(?![\d])"),
 }
 

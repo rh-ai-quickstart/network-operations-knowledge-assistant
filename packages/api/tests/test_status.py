@@ -121,15 +121,21 @@ def test_status_mlflow_unconfigured_is_unknown(client):
 
 @respx.mock
 def test_status_probes_guardrails_when_enabled(client):
+    # The status probe uses the canary check (POST /v1/checks), not bare
+    # liveness: /healthz stays green while every check fails.
     client.app.state.settings.guardrails_enabled = True
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
     mock_up(S4_HEALTH_URL)
-    respx.get("http://guardrails:8000/healthz").mock(return_value=Response(200))
+    respx.post("http://guardrails:8000/v1/checks").mock(
+        return_value=Response(200, json={"status": "passed"})
+    )
 
     body = client.get("/api/status").json()
 
-    assert service_entry(body, "guardrails")["status"] == "up"
+    guardrails = service_entry(body, "guardrails")
+    assert guardrails["status"] == "up"
+    assert guardrails["detail"] == "canary check passed"
     assert "guardrails" not in body["unavailable"]
 
 
@@ -139,11 +145,30 @@ def test_status_reports_guardrails_down_as_degraded(client):
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
     mock_up(S4_HEALTH_URL)
-    respx.get("http://guardrails:8000/healthz").mock(side_effect=httpx.ConnectError("refused"))
+    respx.post("http://guardrails:8000/v1/checks").mock(side_effect=httpx.ConnectError("refused"))
 
     body = client.get("/api/status").json()
 
     assert service_entry(body, "guardrails")["status"] == "down"
+    assert "guardrails" in body["unavailable"]
+
+
+@respx.mock
+def test_status_reports_guardrails_down_when_canary_rejected(client):
+    # Unknown config id: /healthz would answer 200, but every check 422s —
+    # the canary-based probe must read that as down.
+    client.app.state.settings.guardrails_enabled = True
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.post("http://guardrails:8000/v1/checks").mock(
+        return_value=Response(422, json={"detail": "config not found"})
+    )
+
+    body = client.get("/api/status").json()
+
+    guardrails = service_entry(body, "guardrails")
+    assert guardrails["status"] == "down"
     assert "guardrails" in body["unavailable"]
 
 

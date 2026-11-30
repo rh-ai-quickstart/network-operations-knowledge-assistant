@@ -24,9 +24,6 @@ SERVICE_S4 = "s4"
 SERVICE_MLFLOW = "mlflow"
 SERVICE_GUARDRAILS = "guardrails"
 
-# nemoguardrails server health endpoint (present since v0.24.0).
-GUARDRAILS_HEALTH_PATH = "/healthz"
-
 # The RHOAI platform MLflow serves nothing at the tracking URL root (404);
 # everything lives under the /mlflow static prefix, including /health.
 MLFLOW_HEALTH_PATH = "/mlflow/health"
@@ -75,7 +72,24 @@ async def _probe_vector_store(ogx, store_name: str) -> dict:
     return _entry(SERVICE_VECTOR_STORE, STATUS_DOWN, detail="not found — seed job not finished?")
 
 
-async def collect_status(settings, ogx) -> dict:
+async def _probe_guardrails(settings, guardrails) -> dict:
+    """Probe guardrails via the canary check, not bare liveness.
+
+    ``/healthz`` stays green while every check fails (unknown config id,
+    rails mismatch), which would report "up" on a broken deployment —
+    the same canary the chat gate uses decides this probe.
+    """
+    if not settings.guardrails_enabled or guardrails is None:
+        return _unknown(SERVICE_GUARDRAILS)
+    started = time.monotonic()
+    healthy = await guardrails.healthy()
+    latency_ms = round((time.monotonic() - started) * 1000)
+    if healthy:
+        return _entry(SERVICE_GUARDRAILS, STATUS_UP, latency_ms, "canary check passed")
+    return _entry(SERVICE_GUARDRAILS, STATUS_DOWN, latency_ms, "canary check failed")
+
+
+async def collect_status(settings, ogx, guardrails=None) -> dict:
     """Probe every configured dependency in parallel and summarize."""
     async with httpx.AsyncClient(
         timeout=settings.status_timeout_seconds,
@@ -88,17 +102,12 @@ async def collect_status(settings, ogx) -> dict:
             if settings.mlflow_base_url
             else None
         )
-        guardrails_health_url = (
-            f"{settings.guardrails_base_url.rstrip('/')}{GUARDRAILS_HEALTH_PATH}"
-            if settings.guardrails_enabled
-            else None
-        )
         probes = await asyncio.gather(
             probe_http(client, SERVICE_OGX, ogx_health_url),
             probe_http(client, SERVICE_MODEL, settings.model_health_url),
             probe_http(client, SERVICE_S4, settings.s4_health_url),
             probe_http(client, SERVICE_MLFLOW, mlflow_health_url),
-            probe_http(client, SERVICE_GUARDRAILS, guardrails_health_url),
+            _probe_guardrails(settings, guardrails),
             _probe_vector_store(ogx, settings.ogx_vector_store_name),
         )
     services = [_entry(SERVICE_BFF, STATUS_UP, detail="responding"), *probes]

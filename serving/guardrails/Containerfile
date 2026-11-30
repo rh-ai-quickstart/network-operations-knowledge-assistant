@@ -7,8 +7,9 @@ FROM python:3.12-slim
 # Pinned: the relied-on surface is version-gated (/healthz from v0.24.0,
 # /v1/checks and config_ids mode from ~v0.23.0) — an unpinned install
 # resolving older silently breaks the compose healthcheck and parity with
-# the chart deployment.
-RUN pip install --no-cache-dir nemoguardrails==0.25.0
+# the chart deployment. The [server] extra is required by
+# `nemoguardrails server` (uvicorn/fastapi are not in the base install).
+RUN pip install --no-cache-dir "nemoguardrails[server]==0.25.0"
 
 COPY chart/files/guardrails/ /config/noka/
 

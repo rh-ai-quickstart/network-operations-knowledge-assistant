@@ -6,20 +6,30 @@ user prompt and the model output (OGX forwards both through the same
 moderation call — see routes/moderations.py).
 
 IMPORTANT (fail-open OGX): the pinned OGX image (odh-ogx-core
-rhoai-v3.5-ea1, ogx-ai v1.0.2) swallows moderation-endpoint errors in
-``run_guardrails()`` and treats them as "no violation" — content passes
-through unmoderated. OGX only started failing closed in v1.1.0+. The BFF
-therefore cannot rely on OGX for fail-closed behavior: when guardrails is
-enabled, ChatService refuses to proxy chat unless ``healthy()`` passes,
-and the moderation adapter still returns non-200 on guardrails failures
-so fail-closed OGX builds block too.
+rhoai-v3.5-ea1-latest, ogx-ai v1.0.2) swallows moderation-endpoint
+errors in ``run_guardrails()`` and treats them as "no violation" —
+content passes through unmoderated. OGX only started failing closed in
+v1.1.0+. The BFF therefore cannot rely on OGX for fail-closed behavior:
+when guardrails is enabled, ChatService refuses to proxy chat unless
+``healthy()`` passes, and the moderation adapter still returns non-200
+on guardrails failures so fail-closed OGX builds block too.
 """
 
 import httpx
 
 CHECK_PATH = "/v1/checks"
-HEALTH_PATH = "/healthz"
 BLOCKED_STATUS = "blocked"
+
+# The /v1/checks request is validated as an OpenAI chat completion
+# (GuardrailCheckRequest extends OpenAIChatCompletionRequest in
+# nemoguardrails), so a non-empty ``model`` is REQUIRED — the server
+# returns 422 without it. The value is never used to call an LLM: the
+# noka rails are pattern-only (see chart/files/guardrails/actions.py).
+CHECK_MODEL = "gpt-oss-20b"
+
+# Benign operational text for the health gate: no rail matches it, so a
+# correctly wired deployment answers "passed".
+HEALTH_CANARY_TEXT = "guardrails health probe"
 
 
 class GuardrailsUnavailableError(Exception):
@@ -31,24 +41,28 @@ class GuardrailsClient:
         self._config = {"config_ids": [settings.guardrails_config_id]}
         base_url = settings.guardrails_base_url.rstrip("/")
         self._check_url = f"{base_url}{CHECK_PATH}"
-        self._health_url = f"{base_url}{HEALTH_PATH}"
         self._client = httpx.AsyncClient(timeout=settings.status_timeout_seconds)
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
     async def healthy(self) -> bool:
-        """Probe the guardrails health endpoint (``/healthz``, v0.24.0+).
+        """Canary check through the real moderation path (``/v1/checks``).
 
-        Used by ChatService to close the fail-open gap in the pinned OGX:
-        when guardrails is enabled, chat is refused while this probe fails
-        instead of streaming unmoderated content.
+        Bare liveness (``/healthz``) stays green while every check fails —
+        an unknown ``config_ids`` entry 422s, a rails/Colang mismatch makes
+        checks error — so the gate must exercise the same call the
+        moderation adapter makes. Healthy means a benign canary text runs
+        through the rails and is NOT blocked. Used by ChatService to close
+        the fail-open gap in the pinned OGX: when guardrails is enabled,
+        chat is refused while this probe fails instead of streaming
+        unmoderated content.
         """
         try:
-            response = await self._client.get(self._health_url)
-        except httpx.HTTPError:
+            verdict = await self.check_text(HEALTH_CANARY_TEXT)
+        except GuardrailsUnavailableError:
             return False
-        return response.status_code < 400
+        return not verdict["flagged"]
 
     async def check_text(self, text: str) -> dict:
         """Check text against the configured rails.
@@ -60,6 +74,7 @@ class GuardrailsClient:
         the chat-time ``healthy()`` gate is what enforces moderation.
         """
         body = {
+            "model": CHECK_MODEL,
             "messages": [{"role": "user", "content": text}],
             "guardrails": self._config,
         }
@@ -78,10 +93,10 @@ class GuardrailsClient:
 def parse_check_response(payload: dict) -> dict:
     """Map a guardrails check response to a moderation verdict.
 
-    Handles both response generations: the current ``/v1/checks`` shape
-    (``status`` passed/modified/blocked plus the blocking ``rail``) and the
-    deprecated ``/v1/guardrail/checks`` shape (``status`` success/blocked
-    plus per-rail ``rails_status``). Only ``blocked`` flags content.
+    The ``/v1/checks`` response carries a top-level ``status`` of
+    passed/modified/blocked (plus the blocking ``rail`` name); only
+    ``blocked`` flags content — ``modified`` text was rewritten by the
+    rails but is not a violation verdict.
     """
     if not isinstance(payload, dict):
         raise ValueError("response is not a JSON object")
@@ -89,14 +104,5 @@ def parse_check_response(payload: dict) -> dict:
     if not isinstance(status, str) or not status:
         raise ValueError("response missing status")
     flagged = status == BLOCKED_STATUS
-    categories: dict[str, bool] = {}
-    rails_status = payload.get("rails_status")
-    if isinstance(rails_status, dict):
-        categories = {
-            name: entry.get("status") == BLOCKED_STATUS
-            for name, entry in rails_status.items()
-            if isinstance(entry, dict)
-        }
-    if flagged and not categories:
-        categories = {payload.get("rail") or status: True}
+    categories = {payload.get("rail") or status: True} if flagged else {}
     return {"flagged": flagged, "categories": categories}

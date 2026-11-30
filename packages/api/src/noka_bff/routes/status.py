@@ -9,4 +9,6 @@ router = APIRouter(prefix="/api")
 
 @router.get("/status")
 async def status(request: Request) -> dict:
-    return await collect_status(request.app.state.settings, request.app.state.ogx)
+    return await collect_status(
+        request.app.state.settings, request.app.state.ogx, request.app.state.guardrails
+    )

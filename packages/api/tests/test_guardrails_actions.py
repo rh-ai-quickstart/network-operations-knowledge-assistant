@@ -48,6 +48,9 @@ SENSITIVE_CASES = [
     ("subscriber IMSI number 123456789012345", ["imsi_or_imei"]),
     ("IMEI: 123456789012345", ["imsi_or_imei"]),
     ("IMSI 123456789012345", ["imsi_or_imei"]),
+    # Label match is case-insensitive: lowercase phrasings must block too.
+    ("my imsi is 123456789012345", ["imsi_or_imei"]),
+    ("device imei 123456789012345", ["imsi_or_imei"]),
     ("call +12125550123 for escalation", ["phone_number"]),
     ("card 4111111111111111 was used", ["credit_card_number"]),
     # Operational data, not PII — must pass.
@@ -60,6 +63,10 @@ SENSITIVE_CASES = [
     ("check the IMSI table in the runbook. Ticket 123456789012345", []),
     # 15 digits but too far from the label / across sentence boundary.
     ("IMSI lookups failed. Otherwise proceed with 123456789012345 elsewhere.", []),
+    # ? and ! also end the sentence: a question about IMSI followed by an
+    # unrelated long numeric id in the next sentence must not block.
+    ("What is my IMSI? ticket 123456789012345", []),
+    ("IMEI lookup done! serial 123456789012345 followed", []),
 ]
 
 OFF_TOPIC_CASES = [

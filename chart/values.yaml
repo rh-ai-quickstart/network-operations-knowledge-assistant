@@ -94,11 +94,13 @@ bootstrap:
 # output to the BFF's OpenAI-compatible /moderations adapter, which
 # translates to the NeMo Guardrails /v1/checks API deployed here.
 #
-# Disabled by default: enabling requires the TrustyAI operator (RHOAI
-# 3.3+) and `trustyai: Managed` on the DataScienceCluster — cluster
-# prerequisites that need approval. The Kind CI cluster has no TrustyAI
-# and keeps this off (chart/values-ci.yaml); `helm template --set
-# guardrails.enabled=true` still renders the path for validation.
+# Disabled by default: enabling requires a TrustyAI operator build that
+# ships the NemoGuardrails CR type (landed on operator main after
+# v1.38.0; not yet in any tagged operator release) and `trustyai:
+# Managed` on the DataScienceCluster — cluster prerequisites that need
+# approval. The Kind CI cluster has no TrustyAI and keeps this off
+# (chart/values-ci.yaml); `helm template --set guardrails.enabled=true`
+# still renders the path for validation.
 guardrails:
   enabled: false
   # -- NemoGuardrails CR name; the CR's deployment pods are selected by
