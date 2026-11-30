@@ -62,6 +62,11 @@ bff:
   # points at the llama-server Service; values-gpu.yaml repoints it at the
   # vLLM/KServe predictor.
   modelHealthUrl: http://llama-server:8080/health
+  # -- BFF timeout (seconds) for a full OGX chat completion. CPU-served
+  # models generate at single-digit tokens/s: a RAG prompt (~350 tokens)
+  # plus a few hundred answer tokens runs well past the BFF's 60s code
+  # default, which cut the stream right after the session event.
+  modelTimeoutSeconds: "240"
   resources:
     requests:
       cpu: 100m

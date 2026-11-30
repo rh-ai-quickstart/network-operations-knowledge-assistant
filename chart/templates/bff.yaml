@@ -38,6 +38,8 @@ spec:
               value: {{ .Values.bff.ogxVectorStoreName | quote }}
             - name: MODEL_HEALTH_URL
               value: {{ .Values.bff.modelHealthUrl | quote }}
+            - name: MODEL_TIMEOUT_SECONDS
+              value: {{ .Values.bff.modelTimeoutSeconds | quote }}
             - name: S4_HEALTH_URL
               value: http://s4:7480
             {{- if .Values.mlflow.enabled }}
@@ -52,7 +54,7 @@ spec:
             - name: GUARDRAILS_CONFIG_ID
               value: {{ .Values.guardrails.configId | quote }}
             {{- end }}
-            # MODEL_TIMEOUT_SECONDS, CORS_ORIGINS, chat prompt: BFF defaults
+            # CORS_ORIGINS, chat prompt: BFF defaults
           readinessProbe:
             httpGet:
               path: /ready
