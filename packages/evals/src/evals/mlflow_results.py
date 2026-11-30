@@ -31,6 +31,7 @@ EXPERIMENT_BY_NAME = "/api/2.0/mlflow/experiments/get-by-name"
 RUNS_SEARCH = "/api/2.0/mlflow/runs/search"
 REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_RUNS_PER_SEARCH = 25
+FINISHED_RUN_FILTER = "attributes.status = 'FINISHED'"
 
 
 class MlflowResultsError(Exception):
@@ -62,9 +63,10 @@ class MlflowEvalsClient:
     def latest_run_metrics(self, experiment_name: str) -> dict[str, float]:
         """Metrics of the most recent FINISHED run in ``experiment_name``.
 
-        EvalHub creates a fresh run per evaluation; runs are ordered by
-        start time (descending) and the first finished one wins, so a
-        crashed latest attempt does not shadow the last good result.
+        EvalHub creates a fresh run per evaluation; the search asks the
+        server for FINISHED runs only, ordered by start time (descending),
+        so a crashed latest attempt does not shadow the last good result
+        and the result window cannot be filled with non-finished runs.
         """
         experiment_id = self._experiment_id(experiment_name)
         response = self._post(
@@ -72,13 +74,13 @@ class MlflowEvalsClient:
             {
                 "experiment_ids": [experiment_id],
                 "max_results": MAX_RUNS_PER_SEARCH,
+                "filter": FINISHED_RUN_FILTER,
                 "order_by": ["attributes.start_time DESC"],
             },
         )
         for run in response.get("runs", []):
             if run.get("info", {}).get("status") == "FINISHED":
-                metrics = run.get("data", {}).get("metrics", {})
-                return {key: float(value) for key, value in metrics.items()}
+                return _metrics_by_name(run)
         raise MlflowResultsError(f"no finished run in experiment {experiment_name!r}")
 
     def _experiment_id(self, experiment_name: str) -> str:
@@ -93,12 +95,18 @@ class MlflowEvalsClient:
         request = httpx.Request("POST", f"{self._base_url}{path}", json=body)
         request.headers["Authorization"] = f"Bearer {self._token}"
         request.headers["X-MLFLOW-WORKSPACE"] = self._workspace
-        response = self._client.send(request)
+        try:
+            response = self._client.send(request)
+        except httpx.TransportError as error:
+            raise MlflowResultsError(f"MLflow {path} request failed: {error}") from error
         if response.status_code != 200:
             raise MlflowResultsError(
                 f"MLflow {path} failed: HTTP {response.status_code} {response.text}"
             )
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as error:
+            raise MlflowResultsError(f"MLflow {path} returned a non-JSON body") from error
 
     @classmethod
     def from_env(cls, transport: httpx.BaseTransport | None = None) -> "MlflowEvalsClient":
@@ -118,38 +126,72 @@ class MlflowEvalsClient:
         )
 
 
+def _metrics_by_name(run: dict) -> dict[str, float]:
+    """Flatten a run's metrics into a name→value dict.
+
+    MLflow's ``runs/search`` REST response returns ``data.metrics`` as a
+    list of ``{key, value, …}`` Metric objects (``service.proto``: ``repeated
+    Metric metrics``); a plain dict is tolerated as an alternate shape.
+    """
+    metrics = run.get("data", {}).get("metrics", [])
+    if isinstance(metrics, dict):
+        return {key: float(value) for key, value in metrics.items()}
+    return {metric["key"]: float(metric["value"]) for metric in metrics}
+
+
 def gate_inputs_from_metrics(metrics: dict[str, float]) -> tuple[float, dict[str, float]]:
     """Split a flat MLflow metric dict into composite-gate inputs.
 
-    Metric names may carry a provider/task prefix (EvalHub jobs log
+    Metric names may carry a task/provider prefix (EvalHub jobs log
     ``<prefix>/<metric>``, e.g. ``telecom_qa/acc`` or ``ragas/faithfulness``);
     the bare name after the last ``/`` is what is matched, falling back to
-    the full name. MCQ accuracy keeps the lm-eval key conventions
-    (``acc,none`` then ``acc``), averaged when several tasks report one.
+    the full name. MCQ accuracy keeps the file-mode loader's semantics:
+    each task (prefix) contributes one accuracy — lm-eval key precedence
+    (``acc,none`` then ``acc``) applies per task — and the per-task values
+    are averaged, so a run mixing both key families counts every task.
+    RAGAS metrics with the same bare name from several sources must agree.
     """
-    bare: dict[str, list[float]] = {}
-    for name, value in metrics.items():
-        bare.setdefault(_bare_name(name), []).append(value)
-    accuracy_values: list[float] = []
-    for key in LM_EVAL_ACC_KEYS:
-        if key in bare:
-            accuracy_values = bare[key]
-            break
-    if not accuracy_values:
-        raise MlflowResultsError(
-            f"metrics contain no MCQ accuracy (looked for {LM_EVAL_ACC_KEYS}): {sorted(metrics)}"
-        )
-    accuracy = sum(accuracy_values) / len(accuracy_values)
-    ragas_scores = {name: bare[name][0] for name in RAGAS_METRICS if name in bare}
-    if not ragas_scores:
-        raise MlflowResultsError(
-            f"metrics contain no RAGAS scores (looked for {RAGAS_METRICS}): {sorted(metrics)}"
-        )
+    accuracy = _mcq_accuracy(metrics)
+    ragas_scores = _ragas_scores(metrics)
     return accuracy, ragas_scores
 
 
-def _bare_name(metric_name: str) -> str:
-    return metric_name.rsplit("/", 1)[-1]
+def _mcq_accuracy(metrics: dict[str, float]) -> float:
+    """Mean MCQ accuracy across tasks, one accuracy per task."""
+    per_task: dict[str, tuple[int, float]] = {}
+    for name, value in metrics.items():
+        task, _, key = name.rpartition("/")
+        if key not in LM_EVAL_ACC_KEYS:
+            continue
+        rank = LM_EVAL_ACC_KEYS.index(key)
+        current = per_task.get(task)
+        if current is None or rank < current[0]:
+            per_task[task] = (rank, value)
+    if not per_task:
+        raise MlflowResultsError(
+            f"metrics contain no MCQ accuracy (looked for {LM_EVAL_ACC_KEYS}): {sorted(metrics)}"
+        )
+    return sum(value for _, value in per_task.values()) / len(per_task)
+
+
+def _ragas_scores(metrics: dict[str, float]) -> dict[str, float]:
+    """RAGAS scores by bare metric name; conflicting duplicates are an error."""
+    scores: dict[str, float] = {}
+    for name, value in metrics.items():
+        bare_name = name.rpartition("/")[2]
+        if bare_name not in RAGAS_METRICS:
+            continue
+        if bare_name in scores and scores[bare_name] != value:
+            raise MlflowResultsError(
+                f"conflicting values for RAGAS metric {bare_name!r}: "
+                f"{scores[bare_name]} and {value} (from {name!r})"
+            )
+        scores[bare_name] = value
+    if not scores:
+        raise MlflowResultsError(
+            f"metrics contain no RAGAS scores (looked for {RAGAS_METRICS}): {sorted(metrics)}"
+        )
+    return scores
 
 
 def _load_token() -> str:

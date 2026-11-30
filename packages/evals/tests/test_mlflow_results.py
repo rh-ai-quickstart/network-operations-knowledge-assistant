@@ -4,6 +4,7 @@ import json
 
 import httpx
 import pytest
+from evals import mlflow_results
 from evals.composite import RAGAS_METRICS
 from evals.mlflow_results import (
     MlflowEvalsClient,
@@ -15,13 +16,25 @@ EXPERIMENT_ID = "7"
 BASE_URL = "https://mlflow.example.svc:8443/mlflow"
 
 
-def make_client(handler) -> MlflowEvalsClient:
+def make_client(handler, token: str | None = "test-token") -> MlflowEvalsClient:
     return MlflowEvalsClient(
         BASE_URL,
         workspace="noka",
-        token="test-token",
+        token=token,
         transport=httpx.MockTransport(handler),
     )
+
+
+def experiment_handler(runs_for_search):
+    """Handler answering get-by-name then runs/search, recording requests."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            assert json.loads(request.content) == {"experiment_name": "noka-evals"}
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        return search_response(runs_for_search)
+
+    return handler
 
 
 def search_response(runs: list[dict]) -> httpx.Response:
@@ -29,9 +42,19 @@ def search_response(runs: list[dict]) -> httpx.Response:
 
 
 def finished_run(metrics: dict[str, float], start_time: int = 1) -> dict:
+    """A FINISHED run in the documented ``runs/search`` REST shape.
+
+    ``data.metrics`` is a list of ``{key, value, …}`` Metric objects
+    (MLflow ``service.proto``: ``repeated Metric metrics``).
+    """
     return {
         "info": {"run_id": f"run-{start_time}", "status": "FINISHED", "start_time": start_time},
-        "data": {"metrics": metrics},
+        "data": {
+            "metrics": [
+                {"key": key, "value": value, "timestamp": 0, "step": 0}
+                for key, value in metrics.items()
+            ]
+        },
     }
 
 
@@ -41,14 +64,16 @@ def test_latest_run_metrics_returns_latest_finished_run():
     def handler(request: httpx.Request) -> httpx.Response:
         seen_requests.append(request)
         if request.url.path.endswith("/experiments/get-by-name"):
-            assert json.loads(request.content) == {"experiment_name": "noka-evals"}
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
         body = json.loads(request.content)
         assert body["experiment_ids"] == [EXPERIMENT_ID]
         assert body["order_by"] == ["attributes.start_time DESC"]
+        # The FINISHED predicate is pushed server-side, so the result window
+        # cannot be filled with (and truncated by) non-finished runs.
+        assert body["filter"] == "attributes.status = 'FINISHED'"
         return search_response(
             [
-                {"info": {"status": "FAILED", "start_time": 3}, "data": {"metrics": {}}},
+                {"info": {"status": "FAILED", "start_time": 3}, "data": {"metrics": []}},
                 finished_run({"acc": 0.4, **{m: 0.5 for m in RAGAS_METRICS}}, start_time=2),
                 finished_run({"acc": 0.9, **{m: 0.9 for m in RAGAS_METRICS}}, start_time=1),
             ]
@@ -62,7 +87,9 @@ def test_latest_run_metrics_returns_latest_finished_run():
         assert request.headers["X-MLFLOW-WORKSPACE"] == "noka"
 
 
-def test_latest_run_metrics_requires_finished_run():
+def test_latest_run_metrics_ignores_non_finished_run_despite_filter():
+    # Defense in depth: even if the server ignored the status filter, a
+    # non-finished run must not be consumed.
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments/get-by-name"):
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
@@ -70,6 +97,11 @@ def test_latest_run_metrics_requires_finished_run():
 
     with pytest.raises(MlflowResultsError, match="no finished run"):
         make_client(handler).latest_run_metrics("noka-evals")
+
+
+def test_latest_run_metrics_requires_finished_run():
+    with pytest.raises(MlflowResultsError, match="no finished run"):
+        make_client(experiment_handler([])).latest_run_metrics("noka-evals")
 
 
 def test_latest_run_metrics_requires_experiment():
@@ -88,6 +120,69 @@ def test_latest_run_metrics_raises_on_http_error():
         make_client(handler).latest_run_metrics("noka-evals")
 
 
+def test_latest_run_metrics_wraps_transport_errors():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    with pytest.raises(MlflowResultsError, match="request failed"):
+        make_client(handler).latest_run_metrics("noka-evals")
+
+
+def test_latest_run_metrics_wraps_non_json_body():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>gateway</html>")
+
+    with pytest.raises(MlflowResultsError, match="non-JSON"):
+        make_client(handler).latest_run_metrics("noka-evals")
+
+
+def test_from_env_requires_both_env_vars(monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    with pytest.raises(MlflowResultsError, match="MLFLOW_TRACKING_URI and MLFLOW_WORKSPACE"):
+        MlflowEvalsClient.from_env()
+
+
+def test_from_env_appends_mlflow_prefix_and_reads_a_run(monkeypatch):
+    # A tracking URI without the static /mlflow prefix must get it appended,
+    # and the resulting client must complete a full experiment read.
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.startswith("/mlflow/api/2.0/mlflow/")
+        return experiment_handler([finished_run({"acc": 0.7})])(request)
+
+    client = MlflowEvalsClient.from_env(transport=httpx.MockTransport(handler))
+    assert client.latest_run_metrics("noka-evals") == {"acc": pytest.approx(0.7)}
+
+
+def test_token_loaded_from_sa_file_and_stripped(monkeypatch, tmp_path):
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    token_file = tmp_path / "token"
+    token_file.write_text("  sa-jwt\n")
+    monkeypatch.setattr(mlflow_results, "SA_TOKEN_FILE", token_file)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer sa-jwt"
+        return experiment_handler([finished_run({"acc": 0.7})])(request)
+
+    assert make_client(handler, token=None).latest_run_metrics("noka-evals")
+
+
+def test_token_env_overrides_sa_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "env-jwt")
+    token_file = tmp_path / "token"
+    token_file.write_text("sa-jwt")
+    monkeypatch.setattr(mlflow_results, "SA_TOKEN_FILE", token_file)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer env-jwt"
+        return experiment_handler([finished_run({"acc": 0.7})])(request)
+
+    assert make_client(handler, token=None).latest_run_metrics("noka-evals")
+
+
 def test_gate_inputs_from_metrics_strips_prefixes():
     accuracy, ragas = gate_inputs_from_metrics(
         {
@@ -102,12 +197,55 @@ def test_gate_inputs_from_metrics_strips_prefixes():
     assert ragas == {"faithfulness": 0.8, "answer_relevancy": 0.6}
 
 
+def test_gate_inputs_from_metrics_merges_acc_key_families():
+    # File-mode semantics: a mixed run averages every task's accuracy,
+    # regardless of which lm-eval key family each task reports.
+    accuracy, _ = gate_inputs_from_metrics(
+        {
+            "telecom_qa/acc,none": 0.4,
+            "oranbench_qa/acc": 0.6,
+            **{name: 1.0 for name in RAGAS_METRICS},
+        }
+    )
+    assert accuracy == pytest.approx(0.5)
+
+
+def test_gate_inputs_from_metrics_applies_key_precedence_per_task():
+    # Within one task, acc,none wins over acc (file-mode key precedence).
+    accuracy, _ = gate_inputs_from_metrics(
+        {
+            "telecom_qa/acc,none": 0.8,
+            "telecom_qa/acc": 0.0,
+            **{name: 1.0 for name in RAGAS_METRICS},
+        }
+    )
+    assert accuracy == pytest.approx(0.8)
+
+
 def test_gate_inputs_from_metrics_accepts_bare_names():
     accuracy, ragas = gate_inputs_from_metrics(
         {"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}}
     )
     assert accuracy == pytest.approx(0.7)
     assert ragas == {name: 1.0 for name in RAGAS_METRICS}
+
+
+def test_gate_inputs_from_metrics_rejects_conflicting_ragas_duplicates():
+    with pytest.raises(MlflowResultsError, match="conflicting values for RAGAS metric"):
+        gate_inputs_from_metrics(
+            {
+                "acc": 0.7,
+                "ragas/faithfulness": 0.8,
+                "eval/faithfulness": 0.5,
+            }
+        )
+
+
+def test_gate_inputs_from_metrics_accepts_agreeing_ragas_duplicates():
+    accuracy, ragas = gate_inputs_from_metrics(
+        {"acc": 0.7, "ragas/faithfulness": 0.8, "faithfulness": 0.8}
+    )
+    assert ragas == {"faithfulness": 0.8}
 
 
 def test_gate_inputs_from_metrics_requires_accuracy():

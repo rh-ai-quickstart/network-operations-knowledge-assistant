@@ -3,7 +3,7 @@
 Two input modes:
 
     evals-gate --lm-eval eval-results/lm-eval/results.json --ragas eval-results/ragas.json
-    evals-gate --experiment noka-evals --mlflow-run-id <run>
+    evals-gate --experiment noka-evals
 
 The file mode reads the local JSON artifacts the custom harness wrote; the
 experiment mode reads the latest finished run of a platform-MLflow
