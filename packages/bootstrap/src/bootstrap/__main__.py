@@ -13,6 +13,9 @@ Commands:
     seed-corpus          parse the S4 corpus once with Docling, embed the
                          HybridChunker chunks into OGX, and write the FT
                          dataset (sdg/ft_dataset.jsonl) to S4
+    run-sdg              run the SDG knowledge-tuning flows against the
+                         vLLM teacher and write sdg/sdg_output.jsonl to S4
+                         (VLLM_API_BASE / SDG_WAIT_SECONDS env knobs)
     sync-model           mirror the model-cache PVC snapshot into S4 (GPU path)
     promote-checkpoint   stage + register an OSFT checkpoint, but only
                          when its eval gate report passed (GAP-14);
@@ -28,6 +31,7 @@ from bootstrap.gsma_fetch import fetch_gsma
 from bootstrap.model_sync import sync_model
 from bootstrap.promote import main as promote_main
 from bootstrap.s4 import DOCUMENTS_S3_PREFIX
+from bootstrap.sdg_run import run_sdg
 from bootstrap.seed_corpus import seed_corpus
 from bootstrap.upload_corpus import upload_corpus
 
@@ -35,6 +39,7 @@ COMMANDS = (
     "fetch-artifacts",
     "fetch-gsma",
     "promote-checkpoint",
+    "run-sdg",
     "seed-corpus",
     "sync-model",
     "upload-corpus",
@@ -62,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
         results = fetch_artifacts()
     elif command == "fetch-gsma":
         results = fetch_gsma()
+    elif command == "run-sdg":
+        results = run_sdg()
     elif command == "sync-model":
         results = sync_model()
     elif command == "upload-corpus":

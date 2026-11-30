@@ -67,7 +67,7 @@ flowchart TB
   BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| DEV
   EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
 
-  S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub Workbench notebook, gpt-oss-120b teacher via vLLM TP2"]
+  S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub (in-cluster Job, gpt-oss-120b teacher via vLLM; Workbench notebook for interactive iteration)"]
   SDG -->|"SDG outputs 🔒"| S4
   S4 -->|"synthetic dataset 🔒"| FT["Fine-tuning — OSFT on GPT OSS 20B, Training Hub / Kubeflow TrainJob"]
   FT -->|"checkpoint + GGUF 🔒"| S4

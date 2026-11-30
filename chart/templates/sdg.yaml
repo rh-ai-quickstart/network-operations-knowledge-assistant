@@ -1,0 +1,47 @@
+{{- if .Values.sdg.enabled }}
+# In-cluster SDG (APPENG-7097): replaces the manual
+# notebooks/sdg/knowledge_tuning.ipynb Workbench run. Runs the four SDG
+# Hub knowledge-infusion flows over the seed job's FT dataset
+# (sdg/ft_dataset.jsonl) against the in-cluster vLLM teacher and writes
+# sdg/sdg_output.jsonl to S4 — the OSFT fine-tuning step and the eval
+# fixtures read the same object the notebook used to upload by hand.
+# Runs after the seed job (hook weight 7 > 5); the runner probes the
+# teacher (sdg.waitSeconds) so it also waits out the predictor's initial
+# weight download.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sdg
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "7"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 14400
+  template:
+    metadata:
+      labels:
+        app: sdg
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: sdg
+          image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
+          # Always: the tag is stable and re-pushed on rebuilds
+          imagePullPolicy: Always
+          command: ["python", "-m", "bootstrap", "run-sdg"]
+          env:
+            - name: VLLM_API_BASE
+              value: {{ .Values.sdg.teacherUrl | quote }}
+            - name: SDG_WAIT_SECONDS
+              value: {{ .Values.sdg.waitSeconds | quote }}
+            {{- include "noka.s4Env" . | nindent 12 }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+{{- end }}

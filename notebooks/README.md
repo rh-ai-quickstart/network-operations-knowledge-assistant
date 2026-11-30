@@ -7,14 +7,21 @@ teacher model. Nothing here is needed for the local CPU vertical slice.
 
 | Notebook | Stage | Purpose |
 |----------|-------|---------|
-| [`sdg/knowledge_tuning.ipynb`](sdg/knowledge_tuning.ipynb) | Synthetic data generation | Turn the NOC runbook corpus into instruction/completion pairs using SDG Hub's built-in `knowledge_infusion` flows |
+| [`sdg/knowledge_tuning.ipynb`](sdg/knowledge_tuning.ipynb) | Synthetic data generation | Turn the NOC runbook corpus into instruction/completion pairs using SDG Hub's built-in `knowledge_infusion` flows — the interactive/inspection counterpart of the in-cluster SDG Job |
 | [`osft/osft_finetune.ipynb`](osft/osft_finetune.ipynb) | Fine-tuning | Orchestrate OSFT (orthogonal SFT) training of the base model on the generated data, via a `TrainJob` |
+
+The SDG stage no longer requires the notebook: deploying with the
+GPU+SDG overlay (`-f chart/values-gpu.yaml -f chart/values-sdg.yaml`)
+serves the gpt-oss-120b teacher in-cluster and runs the same four flows as
+a post-install Job (`python -m bootstrap run-sdg`) that writes
+`sdg/sdg_output.jsonl` to S4. The notebook remains the way to inspect and
+iterate on the flows interactively.
 
 The overall GPU pipeline is:
 
 ```
 corpus/runbooks/*.md
-        │  sdg/knowledge_tuning.ipynb   (SDG Hub, teacher = gpt-oss-120b via vLLM)
+        │  sdg job (run-sdg) / sdg/knowledge_tuning.ipynb   (SDG Hub, teacher = gpt-oss-120b via vLLM)
         ▼
 sdg_output.jsonl  ──►  S4 bucket (sdg/ prefix)
         │  osft/osft_finetune.ipynb    (TrainJob → Training Hub)

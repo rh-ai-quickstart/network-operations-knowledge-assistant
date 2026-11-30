@@ -132,6 +132,24 @@ corpus:
     # -- 3GPP mirror release the raw.md twins are fetched from
     threeGppRelease: "Rel-19"
 
+# ─── In-cluster SDG (synthetic data generation) ─────────────────
+# Optional Job that replaces the manual notebooks/sdg Workbench run:
+# runs the four SDG Hub knowledge-infusion flows over the seed job's FT
+# dataset against the in-cluster vLLM teacher and writes
+# sdg/sdg_output.jsonl to S4. Disabled by default: the teacher
+# (gpt-oss-120b — a 117B-total/5B-active MXFP4 MoE) needs GPU-class
+# serving capacity. Enable with the GPU+SDG overlay
+# (chart/values-sdg.yaml), which also enables the teacher
+# InferenceService.
+sdg:
+  enabled: false
+  # -- OpenAI-compatible base URL of the teacher (the Service the
+  # llm-service subchart renders for the gpt-oss-120b model key).
+  teacherUrl: http://gpt-oss-120b-vllm:80/v1
+  # -- How long the job waits for the teacher to pass /models before
+  # failing (the predictor downloads weights before serving).
+  waitSeconds: "1800"
+
 # ─── NeMo Guardrails (chat safety filtering) ────────────────────
 # Optional input/output moderation for the live chat flow (APPENG-7101).
 # When enabled, OGX's responses provider sends user prompts and model
@@ -393,6 +411,31 @@ llm-service:
       # vLLM CPU memory envelope vs the llama.cpp dev pod's 16Gi: the
       # MXFP4 dequant scratch plus KV cache live in host memory, so the
       # limit is raised while the request keeps the dev pod's 12Gi floor.
+      resources:
+        limits:
+          cpu: "8"
+          memory: 24Gi
+        requests:
+          cpu: "4"
+          memory: 12Gi
+
+    # SDG teacher model (in-cluster vLLM serving for the run-sdg job).
+    # Rendered by this subchart as InferenceService "gpt-oss-120b" behind
+    # Service "gpt-oss-120b-vllm:80". Enabled together with the SDG job by
+    # the GPU+SDG overlay (chart/values-sdg.yaml) — a 120B teacher needs
+    # GPU capacity the CPU path does not have.
+    gpt-oss-120b:
+      id: openai/gpt-oss-120b
+      enabled: false
+      storageSize: 10Gi
+      args:
+        - --tool-call-parser
+        - openai
+        - --enable-auto-tool-choice
+        - --max-model-len
+        - "8192"
+        - --download-dir
+        - /model-cache
       resources:
         limits:
           cpu: "8"

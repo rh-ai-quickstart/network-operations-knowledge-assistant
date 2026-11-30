@@ -22,6 +22,17 @@ dependencies = [
     "tree-sitter>=0.27.0",
 ]
 
+[project.optional-dependencies]
+# In-cluster SDG (run-sdg): sdg_hub flows + the OpenAI client for the
+# vLLM teacher + the datasets container the flows generate. Optional so
+# the CPU-path bootstrap/seed jobs stay slim; the image installs it
+# (Containerfile: --extra sdg) because the SDG job runs the same image.
+sdg = [
+    "datasets>=3.0",
+    "openai>=1.60",
+    "sdg_hub>=0.4",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",

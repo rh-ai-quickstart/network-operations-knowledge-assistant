@@ -336,6 +336,19 @@ def test_cli_fetch_gsma_dispatches_and_prints_results(monkeypatch, capsys):
     assert "etsi/en_x -> corpus/etsi/en_x.md" in capsys.readouterr().out
 
 
+def test_cli_run_sdg_dispatches_and_prints_results(monkeypatch, capsys):
+    """``python -m bootstrap run-sdg`` wiring."""
+    import bootstrap.__main__ as main_module
+    from bootstrap.__main__ import main
+
+    monkeypatch.setattr(main_module, "run_sdg", lambda: {"flow-a.yaml": 3})
+
+    exit_code = main(["run-sdg"])
+
+    assert exit_code == 0
+    assert "flow-a.yaml -> 3" in capsys.readouterr().out
+
+
 def test_cli_rejects_unknown_and_malformed_commands():
     from bootstrap.__main__ import main
 

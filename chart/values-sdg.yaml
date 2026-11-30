@@ -1,0 +1,30 @@
+---
+# In-cluster SDG path (APPENG-7097): enables the SDG Job and the vLLM
+# teacher InferenceService so synthetic data generation runs in-cluster,
+# no Workbench notebook. Layered on the GPU path:
+#   helm upgrade --install ... -f chart/values-gpu.yaml -f chart/values-sdg.yaml
+# (or make deploy SERVING_DEVICE=gpu HELM_SET="-f chart/values-sdg.yaml")
+sdg:
+  enabled: true
+
+llm-service:
+  models:
+    # Teacher for the run-sdg job. Args, resources, and the model-cache
+    # download dir come from the base values; only the GPU-node
+    # tolerations (same set the gpu overlay gives gpt-oss-20b) are set
+    # here.
+    gpt-oss-120b:
+      enabled: true
+      # GPU nodes on the target cluster carry NoSchedule taints keyed by
+      # instance family (g5-gpu = A10G, g6e-gpu = L40S); tolerate all so
+      # the teacher can land on any free GPU node (mirrors values-gpu.yaml).
+      tolerations:
+        - key: nvidia.com/gpu
+          effect: NoSchedule
+          operator: Exists
+        - key: g5-gpu
+          effect: NoSchedule
+          operator: Exists
+        - key: g6e-gpu
+          effect: NoSchedule
+          operator: Exists
