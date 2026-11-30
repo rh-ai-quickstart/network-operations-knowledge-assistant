@@ -20,6 +20,7 @@ library those deferred pieces will invoke.
 
 import logging
 import os
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +32,9 @@ from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRAINING_ALGORITHM = "osft"
+# Width (in hex chars) of the random suffix on a default checkpoint name;
+# fixed width keeps same-second names lexicographically well-ordered.
+DEFAULT_NAME_SUFFIX_HEX = 4
 
 
 class CheckpointGateError(Exception):
@@ -117,11 +121,12 @@ def sync_checkpoint(
     env unset) does not silently leave the checkpoint unregistered.
     Returns ``{s3_url: checkpoint_dir}``.
 
-    ``checkpoint_name`` defaults to a fresh UTC timestamp
-    (``osft-YYYYMMDD-HHMMSS``), unique under the model's prefix — every
-    run stages under its own prefix, so a second run is never mistaken
-    for a re-staging of the first and silently skipped. Pass an explicit
-    name only to make re-staging the same checkpoint idempotent.
+    ``checkpoint_name`` defaults to a fresh UTC timestamp plus a
+    fixed-width random suffix (``osft-YYYYMMDD-HHMMSS-xxxx``), unique
+    under the model's prefix — every run stages under its own prefix, so
+    a second run is never mistaken for a re-staging of the first and
+    silently skipped. Pass an explicit name only to make re-staging the
+    same checkpoint idempotent.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -151,16 +156,26 @@ def sync_checkpoint(
 def _unique_checkpoint_name(client, bucket: str, base_model: str) -> str:
     """A UTC-timestamped name not already staged under the model's prefix.
 
-    Timestamped names keep ``promoted_checkpoints`` chronological; the
-    collision loop only guards two promotions landing in the same second.
+    The name is ``osft-YYYYMMDD-HHMMSS-xxxx`` — a UTC stamp plus a
+    fixed-width random hex suffix. The stamp keeps ``promoted_checkpoints``
+    chronological; the random suffix makes every run's name distinct
+    without a check-then-act race, so two promotions landing in the same
+    second — including concurrent ones, which would both observe the
+    other's prefix as absent and interleave uploads into it — stage under
+    their own prefixes instead. The suffix width is fixed, so the
+    lexicographic order ``promoted_checkpoints`` relies on never breaks
+    (a growing ``-2``/``-10`` counter would sort ``-10`` before ``-2``).
     """
     stamp = f"osft-{datetime.now(UTC):%Y%m%d-%H%M%S}"
-    candidate = stamp
-    suffix = 2
-    while _staged(client, bucket, checkpoint_s3_prefix(base_model, candidate)):
-        candidate = f"{stamp}-{suffix}"
-        suffix += 1
-    return candidate
+    while True:
+        candidate = f"{stamp}-{_random_suffix()}"
+        if not _staged(client, bucket, checkpoint_s3_prefix(base_model, candidate)):
+            return candidate
+
+
+def _random_suffix() -> str:
+    """A fixed-width random hex suffix for a default checkpoint name."""
+    return secrets.token_hex(DEFAULT_NAME_SUFFIX_HEX // 2)
 
 
 def _list_keys(client, bucket: str, prefix: str) -> list[str]:
@@ -231,9 +246,9 @@ def promoted_checkpoints(
     Promoted means staged by ``sync_checkpoint``: the completion marker is
     present, so the checkpoint passed the eval gate. Names are returned
     oldest-first and must sort chronologically — the default
-    ``sync_checkpoint`` name is a UTC timestamp, so it does by
-    construction; explicitly named checkpoints must preserve that
-    property.
+    ``sync_checkpoint`` name is a UTC timestamp with a fixed-width random
+    suffix, so it does by construction; explicitly named checkpoints must
+    preserve that property.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)

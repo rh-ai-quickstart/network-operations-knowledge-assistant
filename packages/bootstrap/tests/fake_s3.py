@@ -14,7 +14,7 @@ class Exceptions:
 class FakeS3Client:
     """Duck-typed boto3 S3 client covering head/upload/download used here."""
 
-    def __init__(self, page_size: int | None = None) -> None:
+    def __init__(self, page_size: int | None = None, truncate_without_token: bool = False) -> None:
         self.objects: dict[tuple[str, str], bytes] = {}
         self.exceptions = Exceptions()
         self.upload_calls: list[tuple[str, str]] = []
@@ -26,6 +26,10 @@ class FakeS3Client:
         # call and paginates via IsTruncated/NextContinuationToken,
         # mirroring real S3's 1000-key pages.
         self.page_size = page_size
+        # When set, the first listing page claims IsTruncated without a
+        # NextContinuationToken — the malformed response _list_keys must
+        # refuse rather than return a partial listing.
+        self.truncate_without_token = truncate_without_token
 
     def head_bucket(self, Bucket: str) -> None:  # noqa: N803
         if Bucket not in self.buckets:
@@ -39,11 +43,14 @@ class FakeS3Client:
         self, Bucket: str, Prefix: str = "", ContinuationToken: str | None = None
     ) -> dict:
         keys = sorted(key for b, key in self.objects if b == Bucket and key.startswith(Prefix))
-        if self.page_size is None:
-            return {"Contents": [{"Key": key} for key in keys]}
         start = 0 if ContinuationToken is None else int(ContinuationToken)
-        page = keys[start : start + self.page_size]
-        response: dict = {"Contents": [{"Key": key} for key in page]}
+        page = keys if self.page_size is None else keys[start : start + self.page_size]
+        contents = [{"Key": key} for key in page]
+        if self.truncate_without_token and ContinuationToken is None:
+            return {"Contents": contents, "IsTruncated": True}
+        if self.page_size is None:
+            return {"Contents": contents}
+        response: dict = {"Contents": contents}
         if start + self.page_size < len(keys):
             response["IsTruncated"] = True
             response["NextContinuationToken"] = str(start + self.page_size)

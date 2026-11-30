@@ -1,6 +1,7 @@
 """Checkpoint promotion tests (FakeS3Client + fake registry, no network)."""
 
 import re
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -312,8 +313,18 @@ def test_sync_checks_gate_before_staging(tmp_path):
 
 
 DEFAULT_NAME_URL = re.compile(
-    rf"^s3://{BUCKET}/models/{BASE_MODEL}/osft/osft-\d{{8}}-\d{{6}}(-\d+)?$"
+    rf"^s3://{BUCKET}/models/{BASE_MODEL}/osft/osft-\d{{8}}-\d{{6}}-[0-9a-f]{{4}}$"
 )
+
+FROZEN_STAMP = "osft-20261201-093000"
+
+
+class FrozenDatetime:
+    """Stand-in for datetime that pins now() to one wall-clock second."""
+
+    @staticmethod
+    def now(tz):
+        return datetime(2026, 12, 1, 9, 30, 0, tzinfo=tz)
 
 
 def test_sync_default_checkpoint_name_is_timestamped_and_unique_per_run(tmp_path, monkeypatch):
@@ -349,6 +360,45 @@ def test_sync_default_checkpoint_name_is_timestamped_and_unique_per_run(tmp_path
     assert names == sorted(names)
 
 
+def test_sync_default_name_survives_a_same_second_collision(tmp_path, monkeypatch):
+    """Two promotions in the same wall-clock second must not share a prefix:
+    the second draws a fresh random suffix and still stages and registers
+    (sharing one would freeze the incremental chain at the first run —
+    the second run's weights would never be uploaded). Deterministic: the
+    clock and the suffix draws are pinned, and the first candidate is
+    pre-staged so the retry loop is guaranteed to run."""
+    monkeypatch.setattr(checkpoint_sync, "datetime", FrozenDatetime)
+    suffixes = iter(["aa01", "aa02"])
+    monkeypatch.setattr(checkpoint_sync, "_random_suffix", lambda: next(suffixes))
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    # An earlier promotion already claimed the first candidate name.
+    stage_checkpoint(client, f"{FROZEN_STAMP}-aa01")
+    registrations: list = []
+    fake_registry(registrations, monkeypatch)
+    checkpoint = make_checkpoint(tmp_path)
+
+    results = sync_checkpoint(
+        checkpoint_dir=checkpoint,
+        lineage=make_lineage(),
+        gate_report=make_report(),
+        settings=make_settings(),
+        client=client,
+    )
+
+    expected_url = f"s3://{BUCKET}/models/{BASE_MODEL}/osft/{FROZEN_STAMP}-aa02"
+    assert results == {expected_url: str(checkpoint)}
+    assert registrations[0][1] == expected_url
+    assert f"models/{BASE_MODEL}/osft/{FROZEN_STAMP}-aa02/model.safetensors" in {
+        key for _bucket, key in client.upload_calls
+    }
+    # The suffixed names still sort chronologically in the chain.
+    assert promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client) == [
+        f"{FROZEN_STAMP}-aa01",
+        f"{FROZEN_STAMP}-aa02",
+    ]
+
+
 def test_promoted_checkpoints_follows_s3_pagination():
     """A listing truncated at 1000 keys must not silently drop checkpoints."""
     client = FakeS3Client(page_size=1)
@@ -361,6 +411,17 @@ def test_promoted_checkpoints_follows_s3_pagination():
         "osft-20261130-1200",
         "osft-20261201-0900",
     ]
+
+
+def test_promoted_checkpoints_refuses_a_truncated_listing_without_a_token():
+    """A truncated page with no continuation token is an error, never a
+    partial listing that silently drops the newest checkpoints."""
+    client = FakeS3Client(truncate_without_token=True)
+    stage_checkpoint(client, "osft-20261130-1200")
+    stage_checkpoint(client, "osft-20261201-0900")
+
+    with pytest.raises(ModelSyncError, match="sent no continuation token"):
+        promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client)
 
 
 def test_sync_skip_check_sees_the_marker_across_pages(tmp_path, monkeypatch):

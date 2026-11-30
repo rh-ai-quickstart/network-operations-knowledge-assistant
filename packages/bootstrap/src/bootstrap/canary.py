@@ -40,6 +40,12 @@ CANARY_RAMP_STEPS: tuple[int, ...] = (10, 25, 50, 100)
 
 FULL_TRAFFIC_PERCENT = 100
 
+# Flags predictor_model_args builds itself from new_model_source /
+# served_model_name. vLLM's argparse is last-wins (the chart relies on
+# this), so a copy in extra_args would silently override the validated
+# model identity — the plan would record one model and serve another.
+RESERVED_MODEL_ARGS = frozenset({"--model", "--served-model-name"})
+
 
 class CanaryPlanError(Exception):
     """Canary plan rejected (invalid canary percent or model source)."""
@@ -85,12 +91,25 @@ def predictor_model_args(
 
     A patch that omits a chart flag silently drops it: the canary would
     serve with vLLM defaults instead of the chart's serving contract.
+
+    ``extra_args`` must not carry ``--model`` or ``--served-model-name``
+    (in either the split or the ``=`` form): vLLM's argparse is
+    last-wins, so a copy there would silently override the model
+    identity this function validated — the plan would record the new
+    model while the predictor serves the old one. That is refused.
     """
     if not new_model_source or not served_model_name:
         raise CanaryPlanError(
             f"canary plan needs a model source and served name, got {new_model_source!r} / "
             f"{served_model_name!r}"
         )
+    for arg in extra_args:
+        flag = arg.split("=", 1)[0]
+        if flag in RESERVED_MODEL_ARGS:
+            raise CanaryPlanError(
+                f"extra_args must not set {flag}; it is built from new_model_source / "
+                f"served_model_name (got {arg!r})"
+            )
     return ["--model", new_model_source, "--served-model-name", served_model_name, *extra_args]
 
 

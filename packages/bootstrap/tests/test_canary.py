@@ -58,6 +58,23 @@ def test_predictor_model_args_requires_source_and_name():
         predictor_model_args(MODEL_SOURCE, "")
 
 
+def test_predictor_model_args_rejects_reserved_flags_in_extra_args():
+    """vLLM's argparse is last-wins: an extra_args --model would silently
+    override the validated model identity — the plan would record the new
+    model while the predictor serves the old one. Both the split and the
+    ``=`` form are refused."""
+    with pytest.raises(CanaryPlanError, match="must not set --model"):
+        predictor_model_args(MODEL_SOURCE, SERVED_NAME, ("--model", "s3://old/checkpoint"))
+
+    with pytest.raises(CanaryPlanError, match="must not set --served-model-name"):
+        predictor_model_args(MODEL_SOURCE, SERVED_NAME, ("--served-model-name=openai/old",))
+
+
+def test_plan_rejects_extra_args_that_override_the_model_identity():
+    with pytest.raises(CanaryPlanError, match="must not set --model"):
+        canary_rollout_plan(MODEL_SOURCE, SERVED_NAME, ("--model", "s3://old/checkpoint"))
+
+
 def test_plan_first_step_moves_the_predictor_and_sets_canary():
     plan = canary_rollout_plan(MODEL_SOURCE, SERVED_NAME, EXTRA_ARGS)
 
