@@ -180,9 +180,7 @@ def test_chart_template_substitutes_the_namespace_placeholder():
     """compile.py bakes the placeholder, the chart template replaces it
     with the Helm release namespace — the literal is shared between the
     two files, so a rename on one side silently breaks the other."""
-    template = (REPO_ROOT / "chart" / "templates" / "pipeline.yaml").read_text(
-        encoding="utf-8"
-    )
+    template = (REPO_ROOT / "chart" / "templates" / "pipeline.yaml").read_text(encoding="utf-8")
     assert f'replace "{NAMESPACE_PLACEHOLDER}" .Release.Namespace' in template
 
 
