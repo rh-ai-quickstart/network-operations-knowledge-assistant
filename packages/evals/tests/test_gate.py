@@ -139,6 +139,23 @@ def test_experiment_mode_mlflow_errors_print_error_not_a_traceback(
     assert "Traceback" not in stderr
 
 
+def test_experiment_mode_ca_file_failure_prints_error_not_a_traceback(monkeypatch, capsys):
+    # from_env's CA-file handling raises OSError subclasses BEFORE any
+    # request is made: FileNotFoundError for a missing CA file,
+    # ssl.SSLError for an empty/garbage one. Realistic in-cluster when
+    # the service-ca ConfigMap is mounted before injection populates it.
+    # Same ERROR + exit-1 contract as every other MLflow-mode failure.
+    def missing_ca(transport=None):
+        raise FileNotFoundError("missing CA file: /etc/pki/service-ca/certs.crt")
+
+    monkeypatch.setattr(MlflowEvalsClient, "from_env", missing_ca)
+    code = gate.main(["--experiment", "noka-evals"])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: missing CA file" in stderr
+    assert "Traceback" not in stderr
+
+
 def test_input_modes_are_mutually_exclusive(result_files):
     lm_eval, ragas, _ = result_files
     with pytest.raises(SystemExit):

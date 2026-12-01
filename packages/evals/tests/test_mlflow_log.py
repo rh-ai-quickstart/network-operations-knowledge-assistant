@@ -327,3 +327,35 @@ def test_cli_reports_malformed_input_file(tmp_path, capsys):
     )
     assert code == 1
     assert "ERROR:" in capsys.readouterr().err
+
+
+def test_cli_reports_null_metric_value(tmp_path, capsys):
+    # A null acc value (a task that produced no score) is the adjacent
+    # shape of the truncated-JSON failure mode: without the null guard
+    # float(None) raises TypeError and the job dies in a raw traceback
+    # instead of the ERROR + exit-1 contract.
+    lm_eval = tmp_path / "lm-eval.json"
+    lm_eval.write_text(json.dumps({"results": {"telecom_qa": {"acc,none": None}}}))
+    ragas = tmp_path / "ragas.json"
+    ragas.write_text(json.dumps({name: 0.75 for name in RAGAS_METRICS}))
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: lm-eval metric telecom_qa/acc,none is null" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_cli_reports_null_ragas_metric(tmp_path, result_files, capsys):
+    lm_eval, ragas = result_files
+    scores = {name: 0.75 for name in RAGAS_METRICS}
+    scores[RAGAS_METRICS[0]] = None
+    ragas.write_text(json.dumps(scores))
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert f"ERROR: ragas metric {RAGAS_METRICS[0]} is null" in stderr
+    assert "Traceback" not in stderr

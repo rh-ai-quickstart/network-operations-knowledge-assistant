@@ -57,4 +57,12 @@ def load_ragas_scores(results_path: str) -> dict[str, float]:
     """Load RAGAS metric means from a results JSON file."""
     with open(results_path, encoding="utf-8") as handle:
         results = json.load(handle)
-    return {name: float(results[name]) for name in RAGAS_METRICS if name in results}
+    scores: dict[str, float] = {}
+    for name in RAGAS_METRICS:
+        if name not in results:
+            continue
+        value = results[name]
+        if value is None:
+            raise ValueError(f"ragas metric {name} is null — no score was produced")
+        scores[name] = float(value)
+    return scores

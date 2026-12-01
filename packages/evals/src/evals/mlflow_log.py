@@ -47,9 +47,14 @@ def gate_metrics_from_files(lm_eval_path: str, ragas_path: str) -> dict[str, flo
     for task, task_metrics in results.get("results", {}).items():
         for key in LM_EVAL_ACC_KEYS:
             if key in task_metrics:
-                metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = float(
-                    task_metrics[key]
-                )
+                value = task_metrics[key]
+                if value is None:
+                    # A null metric (a task that produced no score) is the
+                    # adjacent shape of the truncated-JSON failure mode below:
+                    # without this guard float(None) raises TypeError and the
+                    # job dies in a raw traceback instead of ERROR + exit 1.
+                    raise ValueError(f"lm-eval metric {task}/{key} is null — no score was produced")
+                metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = float(value)
                 break
         else:
             raise ValueError(f"no accuracy metric found in task results: {task_metrics}")
@@ -74,9 +79,11 @@ def main(argv: list[str] | None = None) -> int:
         with MlflowEvalsClient.from_env() as client:
             run_id = client.log_finished_run(args.experiment, metrics, run_name=args.run_name)
     # json.JSONDecodeError is a ValueError; missing/unreadable files are
-    # OSError — the job's most likely failure mode (a truncated results
-    # JSON) must hit the ERROR + exit-1 contract, not a raw traceback.
-    except (MlflowResultsError, ValueError, OSError) as error:
+    # OSError; TypeError covers any non-numeric metric value the null
+    # guards don't shape — the job's most likely failure mode (a
+    # truncated or malformed results JSON) must hit the ERROR + exit-1
+    # contract, not a raw traceback.
+    except (MlflowResultsError, ValueError, TypeError, OSError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     print(

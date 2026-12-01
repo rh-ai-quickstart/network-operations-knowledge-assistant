@@ -50,9 +50,12 @@ def main(argv: list[str] | None = None) -> int:
         # Same contract as evals-mlflow-log: an MLflow miss or transport
         # failure must print ERROR + exit 1, not a raw traceback — the
         # in-cluster job's log is the evidence the wait script points at.
+        # OSError too: from_env's CA-file handling raises FileNotFoundError
+        # (missing file) or ssl.SSLError (empty/garbage contents) before any
+        # request is made — evals-mlflow-log catches the same class.
         try:
             accuracy, ragas_scores = _mlflow_inputs(args.experiment, args.run_name)
-        except MlflowResultsError as error:
+        except (MlflowResultsError, OSError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
             return 1
     else:
