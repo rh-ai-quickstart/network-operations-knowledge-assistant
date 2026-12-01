@@ -140,20 +140,72 @@ corpus:
 # (gpt-oss-120b — a 117B-total/5B-active MXFP4 MoE) needs GPU-class
 # serving capacity. Enable with the GPU+SDG overlay
 # (chart/values-sdg.yaml — deployed via `make deploy-sdg`), which also
-# enables the teacher InferenceService.
+# enables the teacher server.
 sdg:
   enabled: false
-  # -- OpenAI-compatible base URL of the teacher (the Service the
-  # llm-service subchart renders for the gpt-oss-120b model key).
-  teacherUrl: http://gpt-oss-120b-vllm:80/v1
-  # -- Teacher model name; must equal the teacher vLLM's
-  # --served-model-name (the llm-service.models.<key>.id value). A
-  # mismatch passes the health probe (any served model answers /models)
-  # but fails deep inside LiteLLM at generation time.
+  # -- OpenAI-compatible base URL of the teacher: the sdg-teacher Service
+  # the chart renders when sdg.teacher.enabled, or any external
+  # OpenAI-compatible endpoint.
+  teacherUrl: http://sdg-teacher:80/v1
+  # -- Teacher model: the HF repo id the teacher vLLM downloads, its
+  # --served-model-name (rendered by templates/sdg-teacher.yaml from this
+  # same value), and the TEACHER_MODEL the SDG job generates against —
+  # one value, so they cannot drift. A mismatch is caught by the runner's
+  # served-model check right after the health probe.
   teacherModel: openai/gpt-oss-120b
   # -- How long the job waits for the teacher to pass /models before
-  # failing (the predictor downloads weights before serving).
+  # failing (the teacher downloads weights before serving).
   waitSeconds: "1800"
+  # In-cluster teacher server (templates/sdg-teacher.yaml): a plain vLLM
+  # Deployment + Service with a dedicated RWO PVC — deliberately not an
+  # llm-service model, because the subchart renders servingRuntime
+  # volumes into every ServingRuntime and a second concurrent predictor
+  # would mount the shared model-cache PVC (Multi-Attach deadlock across
+  # nodes; see the template header). Enabled together with the SDG job by
+  # the GPU+SDG overlay.
+  teacher:
+    enabled: false
+    # -- vLLM server image: the same server version the llm-service
+    # subchart runs on the GPU path, so teacher and gpt-oss-20b behave
+    # alike.
+    image: vllm/vllm-openai:v0.11.1
+    # -- Dedicated weight-cache PVC size (RWO, kept on uninstall).
+    # gpt-oss-120b is ~60GB of MXFP4 safetensors; 70Gi adds download
+    # headroom.
+    cacheSize: 70Gi
+    # -- vLLM args after --model/--served-model-name (those two render
+    # from sdg.teacherModel). The teacher is ~60GB of weights: it does
+    # not fit a single 24GB A10G or 48GB L40S, so it is served with
+    # tensor parallelism over two 48GB L40S-class cards (2 × 48GB × 0.9
+    # utilization ≈ 86GB for weights + KV cache, ~26GB of headroom over
+    # the ~60GB weights).
+    args:
+      - --tool-call-parser
+      - openai
+      - --enable-auto-tool-choice
+      - --max-model-len
+      - "8192"
+      - --tensor-parallel-size
+      - "2"
+      - --gpu-memory-utilization
+      - "0.9"
+      # HF snapshot lands on the persistent cache PVC.
+      - --download-dir
+      - /model-cache
+    # GPU envelope matching --tensor-parallel-size 2 (the limits carry
+    # the two nvidia.com/gpu devices).
+    resources:
+      limits:
+        cpu: "16"
+        memory: 64Gi
+        nvidia.com/gpu: "2"
+      requests:
+        cpu: "8"
+        memory: 32Gi
+        nvidia.com/gpu: "2"
+    # GPU-node tolerations are cluster-specific (taint keys differ per
+    # cluster); the GPU+SDG overlay sets them.
+    tolerations: []
 
 # ─── NeMo Guardrails (chat safety filtering) ────────────────────
 # Optional input/output moderation for the live chat flow (APPENG-7101).
@@ -424,27 +476,3 @@ llm-service:
           cpu: "4"
           memory: 12Gi
 
-    # SDG teacher model (in-cluster vLLM serving for the run-sdg job).
-    # Rendered by this subchart as InferenceService "gpt-oss-120b" behind
-    # Service "gpt-oss-120b-vllm:80". Enabled together with the SDG job by
-    # the GPU+SDG overlay (chart/values-sdg.yaml) — a 120B teacher needs
-    # GPU capacity the CPU path does not have.
-    gpt-oss-120b:
-      id: openai/gpt-oss-120b
-      enabled: false
-      storageSize: 10Gi
-      args:
-        - --tool-call-parser
-        - openai
-        - --enable-auto-tool-choice
-        - --max-model-len
-        - "8192"
-        - --download-dir
-        - /model-cache
-      resources:
-        limits:
-          cpu: "8"
-          memory: 24Gi
-        requests:
-          cpu: "4"
-          memory: 12Gi

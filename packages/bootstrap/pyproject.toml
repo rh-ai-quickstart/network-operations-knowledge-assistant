@@ -30,12 +30,12 @@ dependencies = [
 sdg = [
     "datasets>=3.0",
     "openai>=1.60",
-    # The runner is 0.9.x-only: set_model_config(model=, api_base=, api_key=),
-    # FlowRegistry.list_flows() returning {id, name} dicts, and the
-    # flows/<name>/flow.yaml directory layout. The floor matches the API
-    # actually used; the cap keeps a future API-changing release (the
-    # 0.4 -> 0.9 history shows they happen) from flowing in on a lock
-    # refresh.
+    # The runner is 0.9.x-only: set_model_config(model=, api_base=,
+    # api_key=) and the flows/<name>/flow.yaml directory layout (the
+    # Workbench notebook additionally uses FlowRegistry.list_flows()).
+    # The floor matches the API actually used; the cap keeps a future
+    # API-changing release (the 0.4 -> 0.9 history shows they happen)
+    # from flowing in on a lock refresh.
     "sdg_hub>=0.9,<0.10",
 ]
 

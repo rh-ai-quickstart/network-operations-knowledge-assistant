@@ -32,23 +32,36 @@ SEED_ROWS = [
 
 
 class _FakeModels:
-    def __init__(self, healthy: bool, fail_probes: int = 0) -> None:
+    def __init__(
+        self,
+        healthy: bool,
+        fail_probes: int = 0,
+        served_id: str = "openai/gpt-oss-120b",
+    ) -> None:
         self.healthy = healthy
         self.fail_probes = fail_probes
+        self.served_id = served_id
         self.probes = 0
 
     def list(self) -> list:
         self.probes += 1
         if not self.healthy or self.probes <= self.fail_probes:
             raise RuntimeError("connection refused")
-        return [{"id": "gpt-oss-120b"}]
+        return [{"id": self.served_id}]
 
 
 class FakeTeacher:
-    """OpenAI-compatible teacher double (models.list() is the health probe)."""
+    """OpenAI-compatible teacher double (models.list() is the health probe;
+    served_id is what its /models answer must contain — the runner checks
+    it against TEACHER_MODEL)."""
 
-    def __init__(self, healthy: bool = True, fail_probes: int = 0) -> None:
-        self.models = _FakeModels(healthy, fail_probes)
+    def __init__(
+        self,
+        healthy: bool = True,
+        fail_probes: int = 0,
+        served_id: str = "openai/gpt-oss-120b",
+    ) -> None:
+        self.models = _FakeModels(healthy, fail_probes, served_id)
         self.base_url = "http://teacher-test:80/v1"
 
 
@@ -144,6 +157,25 @@ def test_run_sdg_raises_when_the_teacher_never_becomes_healthy(monkeypatch):
     assert (BUCKET, SDG_OUTPUT_S3_KEY) not in client.objects
 
 
+def test_run_sdg_fails_fast_when_the_teacher_does_not_serve_the_configured_model(monkeypatch):
+    """A healthy endpoint serving the wrong model must fail the run at the
+    probe — not hours later as a raw LiteLLM traceback deep inside
+    generation — and the error must name where the model is configured."""
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
+    client = make_client(SEED_ROWS)
+
+    with pytest.raises(SdgError, match="does not serve") as excinfo:
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=FakeTeacher(served_id="some-other-model"),
+            run_flows=fake_run_flows,
+        )
+    assert "openai/gpt-oss-120b" in str(excinfo.value)
+    assert "TEACHER_MODEL" in str(excinfo.value)
+    assert client.put_calls == []
+
+
 def test_run_sdg_refuses_to_overwrite_when_every_flow_generates_zero_rows():
     client = make_client(SEED_ROWS)
 
@@ -216,6 +248,57 @@ def test_run_sdg_refuses_to_overwrite_when_rows_have_empty_completions():
     assert client.put_calls == []
     previous = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode("utf-8")
     assert "previous good output" in previous
+
+
+def test_run_sdg_refuses_to_overwrite_when_a_flow_keeps_too_few_seed_rows():
+    """sdg_hub 0.9.3's TagParserBlock returns [] for an unparseable teacher
+    completion and every knowledge-infusion flow ends with a faithfulness
+    filter, so a garbage teacher yields shrunken-but-valid rows that pass
+    the zero-row and blank-column guards. A flow below the seed-row floor
+    must fail the run instead of training on a sliver of the corpus."""
+    seed_rows = SEED_ROWS * 5  # 10 rows -> floor max(1, 10 * 0.25) = 2
+    client = make_client(seed_rows)
+    client._put(
+        BUCKET,
+        SDG_OUTPUT_S3_KEY,
+        b'{"question": "previous good output", "response": "answer"}\n',
+    )
+
+    with pytest.raises(
+        SdgError,
+        match=r"seed-row floor: flow-a\.yaml \(1 of 10 seed rows\)",
+    ):
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=FakeTeacher(),
+            run_flows=lambda seed_rows, teacher: {
+                "flow-a.yaml": [{"question": "only row", "response": "answer"}],
+            },
+        )
+    assert client.put_calls == []
+    previous = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode("utf-8")
+    assert "previous good output" in previous
+
+
+def test_run_sdg_allows_a_flow_that_legitimately_filters_rows():
+    """The floor is a fraction, not equality: the flows' faithfulness
+    filter legitimately drops rows, so a flow keeping a healthy share of
+    the seed rows must pass — a strict >= would fail every real run."""
+    seed_rows = SEED_ROWS * 5  # 10 rows -> floor 2; 5 kept is above it
+    client = make_client(seed_rows)
+
+    results = run_sdg(
+        settings=make_settings(),
+        client=client,
+        teacher=FakeTeacher(),
+        run_flows=lambda seed_rows, teacher: {
+            "flow-a.yaml": [{"question": f"question {i}", "response": "answer"} for i in range(5)],
+        },
+    )
+
+    assert results == {"flow-a.yaml": 5}
+    assert (BUCKET, SDG_OUTPUT_S3_KEY) in client.objects
 
 
 def test_run_sdg_retries_until_the_teacher_becomes_healthy(monkeypatch):
@@ -342,6 +425,97 @@ def test_teacher_client_reads_api_base_env(monkeypatch):
     assert isinstance(teacher, FakeOpenAI)
     assert constructed["base_url"] == "http://teacher-chart:80/v1"
     assert constructed["api_key"] == "EMPTY"
+
+
+def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch):
+    """_run_flows is the production collaborator every other test doubles
+    out — this one runs it, against injected fake sdg_hub/datasets modules
+    (the same trick test_teacher_client_reads_api_base_env uses for
+    openai), and asserts the wiring the doubles never exercised: every
+    flow is built from its bundled flow.yaml path, gets set_model_config
+    with the teacher's base_url and the LiteLLM model string, and the
+    seed dataset reaching generate() carries the broadcast icl_* columns
+    next to the seed columns."""
+    import sys
+    import types
+
+    import bootstrap.sdg_run as sdg_run
+
+    class FakeDataset:
+        def __init__(self, rows: list[dict]) -> None:
+            self.rows = rows
+
+        @staticmethod
+        def from_list(rows: list[dict]) -> "FakeDataset":
+            return FakeDataset(rows)
+
+        def to_list(self) -> list[dict]:
+            return list(self.rows)
+
+    class FakeFlow:
+        instances: list["FakeFlow"] = []
+
+        def __init__(self, yaml_path: str) -> None:
+            self.yaml_path = yaml_path
+            self.model_config = None
+            self.generated_from = None
+
+        @classmethod
+        def from_yaml(cls, yaml_path: str) -> "FakeFlow":
+            flow = cls(yaml_path)
+            cls.instances.append(flow)
+            return flow
+
+        def set_model_config(self, **kwargs) -> None:
+            self.model_config = kwargs
+
+        def generate(self, dataset: FakeDataset) -> FakeDataset:
+            self.generated_from = dataset
+            return FakeDataset(
+                [
+                    {
+                        "question": f"question {i}",
+                        "response": "answer",
+                        "icl_document": row["icl_document"],
+                    }
+                    for i, row in enumerate(dataset.rows)
+                ]
+            )
+
+    fake_sdg_hub = types.ModuleType("sdg_hub")
+    fake_sdg_hub.Flow = FakeFlow
+    fake_sdg_hub.__file__ = "/fake/sdg_hub/__init__.py"
+    fake_datasets = types.ModuleType("datasets")
+    fake_datasets.Dataset = FakeDataset
+    monkeypatch.setitem(sys.modules, "sdg_hub", fake_sdg_hub)
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+    monkeypatch.setenv("TEACHER_MODEL", "openai/gpt-oss-120b")
+
+    generated = sdg_run._run_flows(SEED_ROWS, FakeTeacher())
+
+    assert set(generated) == set(FLOW_NAMES)
+    assert len(FakeFlow.instances) == len(FLOW_NAMES)
+    for flow in FakeFlow.instances:
+        # The flow yaml resolved against the installed package path
+        # (_flow_yaml_path), not the process cwd.
+        assert flow.yaml_path.startswith("/fake/sdg_hub/flows/")
+        assert flow.model_config == {
+            "model": "hosted_vllm/openai/gpt-oss-120b",
+            "api_base": "http://teacher-test:80/v1",  # str(teacher.base_url)
+            "api_key": "EMPTY",
+        }
+        # One seed row in, one ICL-broadcast row out: the icl_* columns
+        # the flows require are present next to the seed columns.
+        assert len(flow.generated_from.rows) == len(SEED_ROWS)
+        assert all(
+            row["icl_query_1"] == ICL_EXAMPLE["icl_query_1"] for row in flow.generated_from.rows
+        )
+        assert all("document" in row for row in flow.generated_from.rows)
+    # The generated rows flow back through Dataset.to_list and carry the
+    # columns run_sdg's output guards check.
+    assert all(
+        row["question"] and row["response"] for flow_rows in generated.values() for row in flow_rows
+    )
 
 
 def test_run_sdg_fails_fast_when_the_probe_gets_a_permanent_4xx(monkeypatch):

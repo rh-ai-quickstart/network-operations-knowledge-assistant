@@ -10,9 +10,9 @@ in-cluster reads it; the artifacts fetch deliberately does not download it,
 see ``artifacts.py``).
 
 The teacher endpoint is probed for health first (a freshly deployed vLLM
-predictor downloads its weights before serving), so this is safe to run as a
-post-install/upgrade hook right after the teacher InferenceService is
-rendered. ``sdg_hub``, ``datasets``, and ``openai`` are imported lazily
+server downloads its weights before serving), so this is safe to run as a
+post-install/upgrade hook right after the teacher Deployment is rendered.
+``sdg_hub``, ``datasets``, and ``openai`` are imported lazily
 inside the default collaborators — they are the ``sdg`` optional dependency
 group, not core bootstrap requirements, and unit tests inject doubles.
 
@@ -32,6 +32,7 @@ sdg_hub 0.9.x API notes (the version the lockfile pins):
 
 import json
 import logging
+import math
 import os
 import time
 from pathlib import Path
@@ -54,12 +55,13 @@ FLOW_NAMES = (
 # TrainJob only (deliberately absent from artifacts.py DEFAULT_ARTIFACTS —
 # nothing in-cluster other than the TrainJob reads it).
 SDG_OUTPUT_S3_KEY = "sdg/sdg_output.jsonl"
-# Teacher endpoint: the Service the llm-service subchart renders for the
-# teacher model (chart values sdg.teacherUrl / llm-service.models key).
-DEFAULT_TEACHER_API_BASE = "http://gpt-oss-120b-vllm:80/v1"
+# Teacher endpoint: the sdg-teacher Service the chart renders for the
+# teacher (chart value sdg.teacherUrl).
+DEFAULT_TEACHER_API_BASE = "http://sdg-teacher:80/v1"
 TEACHER_API_BASE_ENV = "VLLM_API_BASE"
 # Teacher model: must equal the teacher vLLM's --served-model-name (the
-# subchart renders it from the llm-service.models.<key>.id value).
+# chart renders both from the sdg.teacherModel value; the runner verifies
+# it against the endpoint's served ids right after the health probe).
 TEACHER_MODEL_ENV = "TEACHER_MODEL"
 DEFAULT_TEACHER_MODEL = "openai/gpt-oss-120b"
 # LiteLLM provider prefix that routes the flows' LLM blocks to an
@@ -87,13 +89,25 @@ ICL_EXAMPLE = {
 # (sdg_hub 0.9.3's LLMResponseExtractorBlock downgrades a None response to
 # "" with only a warning), which would silently poison the training set.
 REQUIRED_GENERATED_COLUMNS = ("question", "response")
+# Conservative per-flow floor on generated rows, as a fraction of the seed
+# row count. The flows' output can legitimately be smaller than the seed
+# set — sdg_hub 0.9.3's TagParserBlock drops unparseable teacher
+# completions and every knowledge-infusion flow ends with a
+# ColumnValueFilterBlock faithfulness filter — so a strict >= would be
+# wrong. But a flow that kept almost nothing means the teacher's
+# completions were mostly garbage, and the zero-row/blank-column guards
+# do not catch a shrunken-but-valid remainder (it would quietly train
+# the OSFT step on a sliver of the corpus). Below this fraction of the
+# seed rows the run fails instead.
+MIN_FLOW_OUTPUT_RATIO = 0.25
 # How long to wait for the teacher to pass /models before giving up.
 DEFAULT_WAIT_TIMEOUT_SECONDS = 1800
 POLL_INTERVAL_SECONDS = 10
 
 
 class SdgError(Exception):
-    """SDG run failed (missing seed dataset, unhealthy teacher, empty/degenerate output)."""
+    """SDG run failed (missing seed dataset, unhealthy or wrong teacher,
+    empty/degenerate/thin output)."""
 
 
 def run_sdg(
@@ -105,9 +119,10 @@ def run_sdg(
     """Generate sdg_output.jsonl from the FT dataset; returns per-flow row counts.
 
     ``teacher`` is an OpenAI-compatible client (``models.list()`` is the
-    health probe; its ``base_url`` is the endpoint the flows' LLM blocks
-    generate against); ``run_flows(seed_rows, teacher)`` maps flow name to
-    its generated rows. Both default to the sdg_hub/openai implementations.
+    health probe, and its response is checked against TEACHER_MODEL; its
+    ``base_url`` is the endpoint the flows' LLM blocks generate against);
+    ``run_flows(seed_rows, teacher)`` maps flow name to its generated rows.
+    Both default to the sdg_hub/openai implementations.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -119,6 +134,17 @@ def run_sdg(
     generated = run_flows(seed_rows, teacher)
 
     counts = {flow_name: len(flow_rows) for flow_name, flow_rows in generated.items()}
+    seed_count = len(seed_rows)
+    for flow_name, count in counts.items():
+        # Surface the seed → output ratio per flow: the shrinkage signal
+        # the guards below act on.
+        logger.info(
+            "%s: %d of %d seed rows kept (%.0f%%)",
+            flow_name,
+            count,
+            seed_count,
+            100.0 * count / seed_count,
+        )
     empty_flows = [flow_name for flow_name, count in counts.items() if count == 0]
     if empty_flows:
         # A single empty flow would silently truncate the training set
@@ -127,6 +153,23 @@ def run_sdg(
         raise SdgError(
             f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
             f"with a partial SDG output (zero rows from: {', '.join(empty_flows)})"
+        )
+    minimum_rows = max(1, math.floor(seed_count * MIN_FLOW_OUTPUT_RATIO))
+    thin_flows = [
+        f"{flow_name} ({count} of {seed_count} seed rows)"
+        for flow_name, count in counts.items()
+        if count < minimum_rows
+    ]
+    if thin_flows:
+        # Mostly-dropped rows mean mostly-garbage teacher completions
+        # (see MIN_FLOW_OUTPUT_RATIO) — fail instead of training on a
+        # sliver of the corpus.
+        raise SdgError(
+            f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
+            f"with a partial SDG output (flows below the "
+            f"{MIN_FLOW_OUTPUT_RATIO:.0%} seed-row floor: {', '.join(thin_flows)}; "
+            f"the teacher's completions were mostly unparseable or "
+            f"faithfulness-filtered)"
         )
     degenerate_flows = []
     for flow_name, flow_rows in generated.items():
@@ -197,27 +240,45 @@ def _has_content(row: dict, column: str) -> bool:
 def _is_permanent_probe_error(error: Exception) -> bool:
     """A probe failure that retrying cannot fix: an HTTP 4xx answer from the
     endpoint (wrong URL/path, auth failure, malformed request) means the
-    teacher is misconfigured — retrying only burns the Job's whole
-    30-minute budget. Connection failures and 5xx/429 are the not-ready-yet
-    signals a vLLM predictor still loading its weights emits, and those are
-    retried. Works duck-typed on ``status_code`` so test doubles need no
-    openai dependency."""
+    teacher is misconfigured — retrying only burns the whole teacher-wait
+    budget (SDG_WAIT_SECONDS, 30 minutes by default) inside the Job's 4-hour
+    deadline. Connection failures and 5xx/429 are the not-ready-yet signals
+    a vLLM server still loading its weights emits, and those are retried.
+    Works duck-typed on ``status_code`` so test doubles need no openai
+    dependency."""
     status_code = getattr(error, "status_code", None)
     if not isinstance(status_code, int):
         return False
     return 400 <= status_code < 500 and status_code != 429
 
 
+def _check_served_model(served_models) -> None:
+    """Fail fast when the configured teacher model is not among the served
+    ids: the health probe alone passes (any served model answers /models),
+    and the mismatch would otherwise surface hours later as a raw LiteLLM
+    traceback deep inside generation."""
+    teacher_model = os.environ.get(TEACHER_MODEL_ENV, DEFAULT_TEACHER_MODEL)
+    served_ids = [
+        model.get("id") if isinstance(model, dict) else model.id for model in served_models
+    ]
+    if teacher_model not in served_ids:
+        raise SdgError(
+            f"teacher endpoint is healthy but does not serve "
+            f"{teacher_model!r} (served: {', '.join(map(str, served_ids)) or 'none'}); "
+            f"check {TEACHER_MODEL_ENV} / the chart's sdg.teacherModel"
+        )
+
+
 def _wait_for_teacher(teacher, timeout_seconds: int | None = None) -> None:
-    """Block until the teacher's /models responds (vLLM ready to serve)."""
+    """Block until the teacher's /models responds (vLLM ready to serve) and
+    confirms it serves the configured teacher model."""
     timeout_seconds = timeout_seconds or int(
         os.environ.get("SDG_WAIT_SECONDS", DEFAULT_WAIT_TIMEOUT_SECONDS)
     )
     deadline = time.monotonic() + timeout_seconds
     while True:
         try:
-            teacher.models.list()
-            return
+            served_models = teacher.models.list()
         except Exception as error:  # noqa: BLE001 - any probe error means not ready
             if _is_permanent_probe_error(error):
                 raise SdgError(
@@ -231,6 +292,11 @@ def _wait_for_teacher(teacher, timeout_seconds: int | None = None) -> None:
                 ) from error
             logger.info("waiting for teacher model ... (%s)", error)
             time.sleep(POLL_INTERVAL_SECONDS)
+            continue
+        # The endpoint is up — make sure it serves the model we generate
+        # against (a mismatch is permanent, so no retry).
+        _check_served_model(served_models)
+        return
 
 
 def _teacher_client():

@@ -7,7 +7,7 @@
 # hand, read by the OSFT fine-tuning step (the artifacts fetch deliberately
 # does not download it; see bootstrap artifacts.py).
 # Runs after the seed job (hook weight 7 > 5); the runner probes the
-# teacher (sdg.waitSeconds) so it also waits out the predictor's initial
+# teacher (sdg.waitSeconds) so it also waits out the teacher's initial
 # weight download.
 apiVersion: batch/v1
 kind: Job

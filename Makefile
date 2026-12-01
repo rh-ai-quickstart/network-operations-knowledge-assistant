@@ -74,8 +74,9 @@ setup:
 	done
 # bootstrap's sdg extra (sdg_hub/openai/datasets) is installed in dev and
 # CI too, not just the image: the SDG tests resolve the real bundled flows
-# against the locked sdg_hub, which is how the flat-file/set_client
-# breakage slipped through (run_flows was only ever a double).
+# against the locked sdg_hub. The earlier flat-file/set_client breakage
+# slipped through precisely because run_flows was only ever exercised via
+# doubles — resolving the real flows is what keeps that from recurring.
 	@echo ">> uv sync packages/bootstrap --extra sdg"
 	@cd packages/bootstrap && uv sync --extra sdg
 	pnpm install

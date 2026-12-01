@@ -1,0 +1,129 @@
+{{- if .Values.sdg.teacher.enabled }}
+# vLLM teacher for the in-cluster SDG job (APPENG-7097): a plain
+# Deployment + Service with a dedicated RWO PVC, deliberately NOT an
+# llm-service model. The subchart (0.5.13) renders servingRuntime.volumes
+# / volumeMounts globally into every per-device ServingRuntime, so a
+# second concurrent predictor next to gpt-oss-20b would mount the same
+# ReadWriteOnce model-cache PVC — RWO attaches to one node at a time, the
+# chart enforces no co-location, so on any cluster with more than one GPU
+# node the two predictors land on different nodes and the second stays
+# stuck in ContainerCreating (Multi-Attach error). Per-model volumes are
+# the shared-chart fix (an ai-architecture-charts change); until such a
+# release, the teacher runs standalone here so the two model servers
+# never share a volume. Modeled on llama-server.yaml (the same
+# single-replica-on-RWO-PVC pattern).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sdg-teacher-cache
+  annotations:
+    # Kept on uninstall: re-downloading ~60GB of teacher weights on every
+    # redeploy would blow the SDG job's teacher-wait budget.
+    helm.sh/resource-policy: keep
+  labels:
+    app: sdg-teacher
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.sdg.teacher.cacheSize }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sdg-teacher
+  labels:
+    app: sdg-teacher
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate: single replica on an RWO PVC. A rolling
+  # update deadlocks whenever the new pod schedules on a different node —
+  # the old pod holds the volume until the new pod is ready, and the new
+  # pod cannot attach the volume until the old pod dies (Multi-Attach).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: sdg-teacher
+  template:
+    metadata:
+      labels:
+        app: sdg-teacher
+      annotations:
+        # Forces a rollout on every helm upgrade (stable dev tag; same
+        # mechanism as bff.yaml / llama-server.yaml).
+        noka.io/helm-revision: {{ .Release.Revision | quote }}
+    spec:
+      containers:
+        - name: vllm
+          image: {{ .Values.sdg.teacher.image | quote }}
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          # --model and --served-model-name render from sdg.teacherModel:
+          # the SDG job's TEACHER_MODEL (also sdg.teacherModel) must equal
+          # --served-model-name, so one value feeds both and they cannot
+          # drift apart.
+          args:
+            - --model
+            - {{ .Values.sdg.teacherModel | quote }}
+            - --served-model-name
+            - {{ .Values.sdg.teacherModel | quote }}
+            {{- range .Values.sdg.teacher.args }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            {{- with .Values.serving.hfToken }}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: HF_TOKEN
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 240 # first start downloads ~60GB of weights
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 20
+          volumeMounts:
+            - name: model-cache
+              mountPath: /model-cache
+          resources:
+            {{- toYaml .Values.sdg.teacher.resources | nindent 12 }}
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: sdg-teacher-cache
+      {{- with .Values.sdg.teacher.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sdg-teacher
+  labels:
+    app: sdg-teacher
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 8080
+      protocol: TCP
+      name: http
+  selector:
+    app: sdg-teacher
+{{- end }}
