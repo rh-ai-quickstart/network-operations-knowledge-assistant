@@ -5,7 +5,8 @@ reads the FT dataset the seed job wrote (``sdg/ft_dataset.jsonl``), runs the
 four SDG Hub ``knowledge_infusion`` flows against the teacher model's
 OpenAI-compatible endpoint, and uploads the concatenated output to S4 as
 ``sdg/sdg_output.jsonl`` — the same object the notebook produced by hand, so
-the OSFT fine-tuning step and the eval fixtures need no manual notebook run.
+the OSFT fine-tuning step and the artifacts fetch (``bootstrap
+fetch-artifacts``) need no manual notebook run.
 
 The teacher endpoint is probed for health first (a freshly deployed vLLM
 predictor downloads its weights before serving), so this is safe to run as a
@@ -13,12 +14,26 @@ post-install/upgrade hook right after the teacher InferenceService is
 rendered. ``sdg_hub``, ``datasets``, and ``openai`` are imported lazily
 inside the default collaborators — they are the ``sdg`` optional dependency
 group, not core bootstrap requirements, and unit tests inject doubles.
+
+sdg_hub 0.9.x API notes (the version the lockfile pins):
+- bundled flows are directories (``flows/<flow name>/flow.yaml`` inside the
+  sdg_hub package) and ``Flow.from_yaml`` resolves relative paths against
+  the process cwd only (the Job's cwd is /app), so flow paths are resolved
+  against the installed package;
+- the flow LLM blocks call LiteLLM directly — there is no ``set_client``;
+  the model is configured per flow via ``flow.set_model_config(model=...,
+  api_base=...)`` with a ``hosted_vllm/<served-model-name>`` string;
+- three of the four flows require in-context-learning example columns the
+  FT dataset does not carry, so the runner broadcasts one static example
+  over the seed rows (the same pattern as upstream's knowledge-tuning
+  tutorial, examples/knowledge_tuning/enhanced_summary_knowledge_tuning).
 """
 
 import json
 import logging
 import os
 import time
+from pathlib import Path
 
 from bootstrap.docling_parse import FT_DATASET_S3_KEY
 from bootstrap.s4 import S4Settings, s4_client
@@ -26,21 +41,44 @@ from bootstrap.s4 import S4Settings, s4_client
 logger = logging.getLogger(__name__)
 
 # The four knowledge-infusion flows the notebook runs over the FT dataset;
-# concatenated they form the mixed summary + Q&A training set.
+# concatenated they form the mixed summary + Q&A training set. sdg_hub
+# 0.9.x ships each as <flows root>/<name>/flow.yaml (see _flow_yaml_path).
 FLOW_NAMES = (
-    "knowledge_infusion/enhanced_multi_summary_qa/extractive_summary.yaml",
-    "knowledge_infusion/enhanced_multi_summary_qa/detailed_summary.yaml",
-    "knowledge_infusion/enhanced_multi_summary_qa/key_facts.yaml",
-    "knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa.yaml",
+    "knowledge_infusion/enhanced_multi_summary_qa/extractive_summary",
+    "knowledge_infusion/enhanced_multi_summary_qa/detailed_summary",
+    "knowledge_infusion/enhanced_multi_summary_qa/key_facts",
+    "knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",
 )
 # Output object: the notebook's manual upload target, consumed by the OSFT
-# notebook and the eval fixtures (also in artifacts.py DEFAULT_ARTIFACTS).
+# TrainJob and the artifacts fetch (also in artifacts.py DEFAULT_ARTIFACTS).
 SDG_OUTPUT_S3_KEY = "sdg/sdg_output.jsonl"
 # Teacher endpoint: the Service the llm-service subchart renders for the
-# teacher model (chart values sdg.teacher.url / llm-service.models key).
+# teacher model (chart values sdg.teacherUrl / llm-service.models key).
 DEFAULT_TEACHER_API_BASE = "http://gpt-oss-120b-vllm:80/v1"
 TEACHER_API_BASE_ENV = "VLLM_API_BASE"
+# Teacher model: must equal the teacher vLLM's --served-model-name (the
+# subchart renders it from the llm-service.models.<key>.id value).
 TEACHER_MODEL_ENV = "TEACHER_MODEL"
+DEFAULT_TEACHER_MODEL = "openai/gpt-oss-120b"
+# LiteLLM provider prefix that routes the flows' LLM blocks to an
+# OpenAI-compatible api_base (sdg_hub docs use the same format).
+LITELLM_HOSTED_VLLM_PREFIX = "hosted_vllm/"
+# In-context-learning example broadcast over every seed row for the three
+# flows that require icl_* columns (all but key_facts): icl_document is a
+# representative excerpt from this corpus's domain (NOC runbooks) and the
+# queries are questions answerable from it.
+ICL_EXAMPLE = {
+    "icl_document": (
+        "## Triggers\n\n"
+        "- `AMF_REG_RATE`: registration requests above 2000/second "
+        "cluster-wide (normal peak: 400/second)\n"
+        "- AMF CPU above 80% with growing N1 message queue depth\n"
+        "- Rising `REG_REJECT` with cause codes 22 (congestion)"
+    ),
+    "icl_query_1": "What registration request rate indicates an AMF registration storm?",
+    "icl_query_2": "Which AMF queue indicator accompanies high CPU during a registration storm?",
+    "icl_query_3": "What reject cause code do retrying UEs carry during a registration storm?",
+}
 # How long to wait for the teacher to pass /models before giving up.
 DEFAULT_WAIT_TIMEOUT_SECONDS = 1800
 POLL_INTERVAL_SECONDS = 10
@@ -58,9 +96,10 @@ def run_sdg(
 ) -> dict[str, int]:
     """Generate sdg_output.jsonl from the FT dataset; returns per-flow row counts.
 
-    ``teacher`` is an OpenAI-compatible client (``models.list()`` as the
-    health probe); ``run_flows(seed_rows, teacher)`` maps flow name to its
-    generated rows. Both default to the sdg_hub/openai implementations.
+    ``teacher`` is an OpenAI-compatible client (``models.list()`` is the
+    health probe; its ``base_url`` is the endpoint the flows' LLM blocks
+    generate against); ``run_flows(seed_rows, teacher)`` maps flow name to
+    its generated rows. Both default to the sdg_hub/openai implementations.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -71,12 +110,17 @@ def run_sdg(
     _wait_for_teacher(teacher)
     generated = run_flows(seed_rows, teacher)
 
-    rows = [row for flow_rows in generated.values() for row in flow_rows]
-    if not rows:
+    counts = {flow_name: len(flow_rows) for flow_name, flow_rows in generated.items()}
+    empty_flows = [flow_name for flow_name, count in counts.items() if count == 0]
+    if empty_flows:
+        # A single empty flow would silently truncate the training set
+        # (the remaining flows' rows would overwrite the previous output),
+        # so any zero-row flow fails the run.
         raise SdgError(
             f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
-            "with an empty SDG output (all flows generated zero rows)"
+            f"with a partial SDG output (zero rows from: {', '.join(empty_flows)})"
         )
+    rows = [row for flow_rows in generated.values() for row in flow_rows]
     body = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
     client.put_object(Bucket=settings.bucket, Key=SDG_OUTPUT_S3_KEY, Body=body)
     logger.info(
@@ -86,7 +130,7 @@ def run_sdg(
         settings.bucket,
         SDG_OUTPUT_S3_KEY,
     )
-    return {flow_name: len(flow_rows) for flow_name, flow_rows in generated.items()}
+    return counts
 
 
 def _read_seed_rows(client, bucket: str) -> list[dict]:
@@ -135,16 +179,28 @@ def _teacher_client():
     )
 
 
+def _flow_yaml_path(flow_name: str) -> str:
+    """Absolute path of a bundled sdg_hub flow's flow.yaml."""
+    import sdg_hub
+
+    return str(Path(sdg_hub.__file__).parent / "flows" / flow_name / "flow.yaml")
+
+
 def _run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
     """Run every knowledge-infusion flow over the seed rows via SDG Hub."""
     from datasets import Dataset
     from sdg_hub import Flow
 
-    seed_dataset = Dataset.from_list(seed_rows)
+    # LiteLLM (which the flow LLM blocks call) routes hosted_vllm/<name>
+    # to an OpenAI-compatible api_base; <name> must match the teacher
+    # vLLM's --served-model-name.
+    model = LITELLM_HOSTED_VLLM_PREFIX + os.environ.get(TEACHER_MODEL_ENV, DEFAULT_TEACHER_MODEL)
+    api_base = str(teacher.base_url)
+    seed_dataset = Dataset.from_list([{**row, **ICL_EXAMPLE} for row in seed_rows])
     generated: dict[str, list[dict]] = {}
     for flow_name in FLOW_NAMES:
-        flow = Flow.from_yaml(flow_name)
-        flow.set_client(teacher)
+        flow = Flow.from_yaml(_flow_yaml_path(flow_name))
+        flow.set_model_config(model=model, api_base=api_base, api_key="EMPTY")
         result = flow.generate(seed_dataset)
         generated[flow_name] = result.to_list()
         logger.info("%s: %d rows", flow_name, len(generated[flow_name]))

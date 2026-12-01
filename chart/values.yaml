@@ -139,8 +139,8 @@ corpus:
 # sdg/sdg_output.jsonl to S4. Disabled by default: the teacher
 # (gpt-oss-120b — a 117B-total/5B-active MXFP4 MoE) needs GPU-class
 # serving capacity. Enable with the GPU+SDG overlay
-# (chart/values-sdg.yaml), which also enables the teacher
-# InferenceService.
+# (chart/values-sdg.yaml — deployed via `make deploy-sdg`), which also
+# enables the teacher InferenceService.
 sdg:
   enabled: false
   # -- OpenAI-compatible base URL of the teacher (the Service the

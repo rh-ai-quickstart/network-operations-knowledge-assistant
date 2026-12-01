@@ -2,27 +2,55 @@
 # In-cluster SDG path (APPENG-7097): enables the SDG Job and the vLLM
 # teacher InferenceService so synthetic data generation runs in-cluster,
 # no Workbench notebook. Layered on the GPU path:
-#   helm upgrade --install ... -f chart/values-gpu.yaml -f chart/values-sdg.yaml
-# (or make deploy SERVING_DEVICE=gpu HELM_SET="-f chart/values-sdg.yaml")
+#   make deploy-sdg
+# (or make deploy SERVING_DEVICE=gpu HELM_SET="-f chart/values-sdg.yaml" \
+#  HELM_TIMEOUT=4h30m — the SDG hook needs the longer deploy timeout, see
+#  the Makefile's deploy-sdg target).
 sdg:
   enabled: true
 
 llm-service:
+  # The model-cache PVC is shared by gpt-oss-20b (~13GB) and the teacher:
+  # gpt-oss-120b is ~60GB of MXFP4 safetensors, so the base 30Gi cannot
+  # hold both snapshots and the teacher's download would fill the volume.
+  # 100Gi covers both with headroom (PVC expansion on upgrade is allowed).
+  modelCache:
+    size: 100Gi
   models:
-    # Teacher for the run-sdg job. Args, resources, and the model-cache
-    # download dir come from the base values; only the GPU-node
-    # tolerations (same set the gpu overlay gives gpt-oss-20b) are set
-    # here.
+    # Teacher for the run-sdg job. The model id, resources, and the
+    # model-cache download dir come from the base values; this overlay
+    # sizes the GPU envelope and adds the GPU-node tolerations.
     gpt-oss-120b:
       enabled: true
+      # The teacher is ~60GB of MXFP4 weights: it does not fit a single
+      # 24GB A10G or 48GB L40S, so it is served with tensor parallelism
+      # over two 48GB L40S-class cards (2 × 48GB × 0.9 utilization ≈ 86GB
+      # for weights + KV cache, ~22GB of headroom over the weights).
+      accelerators: "2"
+      # Args are replaced wholesale (Helm lists), so the base args are
+      # restated and the tensor-parallel/GPU-memory ones added.
+      args:
+        - --tool-call-parser
+        - openai
+        - --enable-auto-tool-choice
+        - --max-model-len
+        - "8192"
+        - --tensor-parallel-size
+        - "2"
+        - --gpu-memory-utilization
+        - "0.9"
+        # Overrides the ServingRuntime's --download-dir /vllm/model so the
+        # HF snapshot lands on the persistent model-cache PVC.
+        - --download-dir
+        - /model-cache
       # GPU nodes on the target cluster carry NoSchedule taints keyed by
-      # instance family (g5-gpu = A10G, g6e-gpu = L40S); tolerate all so
-      # the teacher can land on any free GPU node (mirrors values-gpu.yaml).
+      # instance family (g5-gpu = A10G 24GB, g6e-gpu = L40S 48GB). Only
+      # the L40S family (and the generic nvidia.com/gpu taint every GPU
+      # node carries) is tolerated: a g5 A10G node cannot serve the
+      # teacher even with the two-GPU request above (2 × 24GB < 60GB of
+      # weights), so landing there would only crash-loop the predictor.
       tolerations:
         - key: nvidia.com/gpu
-          effect: NoSchedule
-          operator: Exists
-        - key: g5-gpu
           effect: NoSchedule
           operator: Exists
         - key: g6e-gpu
