@@ -93,7 +93,7 @@ class MlflowEvalsClient:
     def latest_run_metrics(
         self, experiment_name: str, run_name: str | None = None
     ) -> dict[str, float]:
-        """Metrics of the most recent FINISHED run in ``experiment_name``.
+        r"""Metrics of the most recent FINISHED run in ``experiment_name``.
 
         EvalHub creates a fresh run per evaluation; the search asks the
         server for FINISHED runs only, ordered by start time (descending),
@@ -107,25 +107,34 @@ class MlflowEvalsClient:
         scored instead. The name filter is applied client-side: the
         server-side ``tags.\`mlflow.runName\`` filter string is not
         portable across MLflow fronts, but run tags come back in every
-        search response.
+        search response. Search pages are followed (``next_page_token``)
+        until exhausted, so a named run buried under newer finished runs
+        is still found.
         """
         experiment_id = self._experiment_id(experiment_name)
-        response = self._request(
-            "POST",
-            RUNS_SEARCH,
-            json_body={
+        # The run-name filter is client-side, so the search must walk
+        # every page: a named run older than one page (25 newer finished
+        # runs) is a documented re-gate use and must still be found.
+        page_token: str | None = None
+        while True:
+            json_body: dict = {
                 "experiment_ids": [experiment_id],
                 "max_results": MAX_RUNS_PER_SEARCH,
                 "filter": FINISHED_RUN_FILTER,
                 "order_by": ["attributes.start_time DESC"],
-            },
-        )
-        for run in response.get("runs", []):
-            if run.get("info", {}).get("status") != "FINISHED":
-                continue
-            if run_name is not None and _run_name_of(run) != run_name:
-                continue
-            return _metrics_by_name(run)
+            }
+            if page_token:
+                json_body["page_token"] = page_token
+            response = self._request("POST", RUNS_SEARCH, json_body=json_body)
+            for run in response.get("runs", []):
+                if run.get("info", {}).get("status") != "FINISHED":
+                    continue
+                if run_name is not None and _run_name_of(run) != run_name:
+                    continue
+                return _metrics_by_name(run)
+            page_token = response.get("next_page_token")
+            if not page_token:
+                break
         if run_name is not None:
             raise MlflowResultsError(
                 f"no finished run named {run_name!r} in experiment {experiment_name!r}"

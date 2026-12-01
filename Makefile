@@ -251,6 +251,13 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set osft.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
+	# Negative paths: the eval-job template's `fail` guards must reject
+	# an enabled job without a runId, and one without the MLflow it logs
+	# to — a render that silently succeeded would deploy a broken Job.
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true >/dev/null 2>&1; then \
+		echo "helm-template FAILED: evals.job.enabled without evals.job.runId must be rejected"; exit 1; fi
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci --set mlflow.enabled=false >/dev/null 2>&1; then \
+		echo "helm-template FAILED: evals.job.enabled without mlflow.enabled must be rejected"; exit 1; fi
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \
@@ -397,8 +404,8 @@ evals-run:
 ## its completion status is the gate verdict. Requires the noka-evals
 ## image to be built and pushed (make containers-build-evals push-images)
 ## and the release deployed (make deploy). Requires an oc login. The wait
-## logic lives in a bash script (Makefile recipes run under /bin/sh,
-## which has no `wait -n`).
+## logic lives in a bash script (Makefile recipes run under /bin/sh; the
+## poll loop's transient-error handling needs bash).
 evals-in-cluster: helm-dep
 	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) bash scripts/ci/run-evals-in-cluster.sh
 

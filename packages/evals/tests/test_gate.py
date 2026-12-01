@@ -112,6 +112,33 @@ def test_experiment_mode_fails_below_threshold(result_files, monkeypatch):
     assert json.loads(report.read_text())["passed"] is False
 
 
+def test_experiment_mode_mlflow_errors_print_error_not_a_traceback(
+    result_files, monkeypatch, capsys
+):
+    # Same contract as evals-mlflow-log: a missing run or a transport
+    # failure must exit 1 with "ERROR: <msg>" on stderr, not a raw
+    # traceback — the in-cluster job's log is the evidence the wait
+    # script's failure message points at.
+    from evals.mlflow_results import MlflowResultsError
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def latest_run_metrics(self, experiment_name, run_name=None):
+            raise MlflowResultsError("no finished run named 'evals-missing' in ...")
+
+    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
+    code = gate.main(["--experiment", "noka-evals", "--run-name", "evals-missing"])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: no finished run named" in stderr
+    assert "Traceback" not in stderr
+
+
 def test_input_modes_are_mutually_exclusive(result_files):
     lm_eval, ragas, _ = result_files
     with pytest.raises(SystemExit):

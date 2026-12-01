@@ -37,20 +37,35 @@ wait_seconds() { # "125m" | "90s" | "2h" | "7500" -> seconds
 	esac
 }
 
-# Condition status ("True"/"False"/"") of the Job; empty + warn on a
-# transient oc error so the poll loop retries instead of aborting.
-job_condition() { # $1 = condition type (Complete | Failed)
+# Validate EVAL_JOB_WAIT BEFORE the upgrade deploys the Job: a malformed
+# value (e.g. "125M", empty) would otherwise die in bash arithmetic
+# later and leave a running eval Job behind with no verdict.
+budget_secs=$(wait_seconds "$EVAL_JOB_WAIT") || {
+	echo "EVAL_JOB_WAIT: invalid duration '$EVAL_JOB_WAIT' (suffix s/m/h, bare = seconds)" >&2
+	exit 2
+}
+case "$budget_secs" in
+'' | *[!0-9]*)
+	echo "EVAL_JOB_WAIT: invalid duration '$EVAL_JOB_WAIT' (suffix s/m/h, bare = seconds)" >&2
+	exit 2
+	;;
+esac
+if [ "$budget_secs" -le 0 ]; then
+	echo "EVAL_JOB_WAIT: must be positive, got '$EVAL_JOB_WAIT'" >&2
+	exit 2
+fi
+
+# Condition status ("True"/"False"/"") of the Job. Transient oc failures
+# are signalled via exit status — job_condition runs in a command
+# substitution (a subshell), so writing a flag variable here would never
+# reach the caller; the main loop owns the warn-once dedup instead.
+job_condition() { # $1 = condition type (Complete | Failed); exits 1 on oc error
 	local value
 	if value=$(oc get "job/$job" -n "$NAMESPACE" \
 		-o jsonpath="{.status.conditions[?(@.type==\"$1\")].status}" 2>/dev/null); then
-		oc_error=0
 		printf '%s' "$value"
 	else
-		if [ "${oc_error:-0}" -eq 0 ]; then
-			echo "WARN: oc get job/$job failed (transient API error?) — retrying every ${POLL_INTERVAL_SECS}s" >&2
-		fi
-		oc_error=1
-		printf ''
+		return 1
 	fi
 }
 
@@ -64,14 +79,29 @@ helm upgrade --install "$HELM_RELEASE" chart/ \
 	--set evals.job.enabled=true --set evals.job.runId="$run_id" \
 	--timeout 30m
 
-budget_secs=$(wait_seconds "$EVAL_JOB_WAIT")
 deadline=$(( $(date +%s) + budget_secs ))
 echo "Waiting for in-cluster eval job $job (gate verdict = job status, budget ${EVAL_JOB_WAIT})..."
 oc_error=0
 while :; do
-	complete=$(job_condition "Complete")
-	failed=$(job_condition "Failed")
-	if [ "$complete" = "True" ]; then
+	if [ "$(date +%s)" -ge "$deadline" ]; then
+		echo "eval job neither completed nor failed within $EVAL_JOB_WAIT — see: oc logs -n $NAMESPACE job/$job"
+		exit 1
+	fi
+	oc_failed=0
+	complete=$(job_condition "Complete") || oc_failed=1
+	failed=$(job_condition "Failed") || oc_failed=1
+	if [ "$oc_failed" -eq 1 ]; then
+		# Warn once per outage, not once per poll (~500 polls over the
+		# default budget). The deadline check above still ends the wait
+		# if oc stays broken.
+		if [ "$oc_error" -eq 0 ]; then
+			echo "WARN: oc get job/$job failed (transient API error?) — retrying every ${POLL_INTERVAL_SECS}s" >&2
+		fi
+		oc_error=1
+	else
+		oc_error=0
+	fi
+	if [ "$oc_failed" -eq 0 ] && [ "$complete" = "True" ]; then
 		echo "Gate PASSED. Report:"
 		# Cosmetic dump only: a failed log fetch must never flip the
 		# verdict, so it degrades to a warning and the branch exits 0.
@@ -79,12 +109,8 @@ while :; do
 			|| echo "WARN: could not fetch job logs (oc logs -n $NAMESPACE job/$job)"
 		exit 0
 	fi
-	if [ "$failed" = "True" ]; then
+	if [ "$oc_failed" -eq 0 ] && [ "$failed" = "True" ]; then
 		echo "Gate FAILED (composite below threshold or a leg errored) — see: oc logs -n $NAMESPACE job/$job"
-		exit 1
-	fi
-	if [ "$(date +%s)" -ge "$deadline" ]; then
-		echo "eval job neither completed nor failed within $EVAL_JOB_WAIT — see: oc logs -n $NAMESPACE job/$job"
 		exit 1
 	fi
 	sleep "$POLL_INTERVAL_SECS"

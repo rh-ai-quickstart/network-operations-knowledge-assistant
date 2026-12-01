@@ -18,7 +18,7 @@ import json
 import sys
 
 from evals.composite import composite_score, load_lm_eval_accuracy, load_ragas_scores
-from evals.mlflow_results import MlflowEvalsClient, gate_inputs_from_metrics
+from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError, gate_inputs_from_metrics
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,7 +47,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.experiment:
         if args.ragas:
             parser.error("--ragas applies to file mode only; not valid with --experiment")
-        accuracy, ragas_scores = _mlflow_inputs(args.experiment, args.run_name)
+        # Same contract as evals-mlflow-log: an MLflow miss or transport
+        # failure must print ERROR + exit 1, not a raw traceback — the
+        # in-cluster job's log is the evidence the wait script points at.
+        try:
+            accuracy, ragas_scores = _mlflow_inputs(args.experiment, args.run_name)
+        except MlflowResultsError as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
     else:
         if args.run_name:
             parser.error("--run-name applies to MLflow mode only; not valid with --lm-eval")

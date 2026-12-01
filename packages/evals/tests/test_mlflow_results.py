@@ -133,6 +133,24 @@ def test_latest_run_metrics_with_run_name_requires_named_run():
         )
 
 
+def test_latest_run_metrics_with_run_name_follows_search_pages():
+    # The run-name filter is client-side, so the named run can sit beyond
+    # the first search page (25 runs by default) under newer finished
+    # runs — re-gating an older run by name is a documented use.
+    def paged_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        body = json.loads(request.content)
+        if "page_token" not in body:
+            newer = [finished_run({"acc": 0.9}, start_time=t) for t in range(100, 50, -1)]
+            return httpx.Response(200, json={"runs": newer, "next_page_token": "page-2"})
+        assert body["page_token"] == "page-2"
+        return search_response([finished_run({"acc": 0.4}, start_time=2, run_name="evals-old")])
+
+    metrics = make_client(paged_handler).latest_run_metrics("noka-evals", run_name="evals-old")
+    assert metrics == {"acc": pytest.approx(0.4)}
+
+
 def test_latest_run_metrics_requires_finished_run():
     with pytest.raises(MlflowResultsError, match="no finished run"):
         make_client(experiment_handler([])).latest_run_metrics("noka-evals")
