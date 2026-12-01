@@ -156,6 +156,21 @@ def test_experiment_mode_ca_file_failure_prints_error_not_a_traceback(monkeypatc
     assert "Traceback" not in stderr
 
 
+def test_experiment_mode_invalid_tracking_uri_prints_error_not_a_traceback(monkeypatch, capsys):
+    # A malformed MLFLOW_TRACKING_URI (a typo'd helm-set value) makes
+    # httpx.Request raise InvalidURL at construction — not a TransportError,
+    # and not caught by either CLI's tuple. _request wraps it at the seam;
+    # same ERROR + exit-1 contract as every other MLflow-mode failure.
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://[::1")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "token")
+    code = gate.main(["--experiment", "noka-evals"])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: MLflow" in stderr
+    assert "Traceback" not in stderr
+
+
 def test_input_modes_are_mutually_exclusive(result_files):
     lm_eval, ragas, _ = result_files
     with pytest.raises(SystemExit):

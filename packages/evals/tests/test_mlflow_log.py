@@ -331,9 +331,9 @@ def test_cli_reports_malformed_input_file(tmp_path, capsys):
 
 def test_cli_reports_null_metric_value(tmp_path, capsys):
     # A null acc value (a task that produced no score) is the adjacent
-    # shape of the truncated-JSON failure mode: without the null guard
-    # float(None) raises TypeError and the job dies in a raw traceback
-    # instead of the ERROR + exit-1 contract.
+    # shape of the truncated-JSON failure mode: the guard's value is the
+    # message naming the task and key — without it the job prints an
+    # opaque float() TypeError the operator cannot act on.
     lm_eval = tmp_path / "lm-eval.json"
     lm_eval.write_text(json.dumps({"results": {"telecom_qa": {"acc,none": None}}}))
     ragas = tmp_path / "ragas.json"
@@ -358,4 +358,57 @@ def test_cli_reports_null_ragas_metric(tmp_path, result_files, capsys):
     assert code == 1
     stderr = capsys.readouterr().err
     assert f"ERROR: ragas metric {RAGAS_METRICS[0]} is null" in stderr
+    assert "Traceback" not in stderr
+
+
+@pytest.mark.parametrize("lm_eval_payload", ["[]", '{"results": []}'])
+def test_cli_reports_non_object_results_json(tmp_path, capsys, lm_eval_payload):
+    # A non-object results JSON (or a non-object "results" value) would
+    # otherwise die in AttributeError — outside the ERROR + exit-1
+    # contract. The message must name the shape problem.
+    lm_eval = tmp_path / "lm-eval.json"
+    lm_eval.write_text(lm_eval_payload)
+    ragas = tmp_path / "ragas.json"
+    ragas.write_text(json.dumps({name: 0.75 for name in RAGAS_METRICS}))
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: lm-eval results JSON must be an object" in stderr
+    assert "Traceback" not in stderr
+
+
+@pytest.mark.parametrize("ragas_payload", ["[]", "{}", '{"unrelated": 0.5}'])
+def test_cli_reports_empty_ragas_results(tmp_path, result_files, capsys, ragas_payload):
+    # The silent failure round 7 blocked on: an empty or key-mismatched
+    # ragas.json used to return {} — the CLI logged a run with no RAGAS
+    # metrics and exited 0, and the failure only surfaced two stages
+    # later at evals-gate as an MLflow-pointing error. Empty must be an
+    # error at this stage.
+    lm_eval, ragas = result_files
+    ragas.write_text(ragas_payload)
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: ragas results" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_cli_reports_invalid_tracking_uri(tmp_path, result_files, monkeypatch, capsys):
+    # A malformed MLFLOW_TRACKING_URI makes httpx.Request raise
+    # InvalidURL at construction — not a TransportError, so it escaped
+    # the CLI's tuple. _request wraps it at the seam now.
+    lm_eval, ragas = result_files
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://[::1")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "token")
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: MLflow" in stderr
     assert "Traceback" not in stderr

@@ -44,7 +44,12 @@ def load_lm_eval_accuracy(results_path: str) -> float:
     for task_metrics in results.get("results", {}).values():
         for key in LM_EVAL_ACC_KEYS:
             if key in task_metrics:
-                accuracies.append(task_metrics[key])
+                value = task_metrics[key]
+                if value is None:
+                    # Symmetry with the ragas null guard: name the metric
+                    # instead of failing later at sum() with a TypeError.
+                    raise ValueError(f"lm-eval metric {key} is null — no score was produced")
+                accuracies.append(value)
                 break
         else:
             raise ValueError(f"no accuracy metric found in task results: {task_metrics}")
@@ -57,6 +62,8 @@ def load_ragas_scores(results_path: str) -> dict[str, float]:
     """Load RAGAS metric means from a results JSON file."""
     with open(results_path, encoding="utf-8") as handle:
         results = json.load(handle)
+    if not isinstance(results, dict):
+        raise ValueError("ragas results JSON must be an object")
     scores: dict[str, float] = {}
     for name in RAGAS_METRICS:
         if name not in results:
@@ -65,4 +72,11 @@ def load_ragas_scores(results_path: str) -> dict[str, float]:
         if value is None:
             raise ValueError(f"ragas metric {name} is null — no score was produced")
         scores[name] = float(value)
+    if not scores:
+        # Empty must be an error, not a silent {}: the in-cluster CLI has
+        # no same-stage safety net, and the failure would otherwise first
+        # surface two stages later at evals-gate as an MLflow-pointing
+        # "no RAGAS scores" that hides the real cause (missing/renamed
+        # keys in ragas.json).
+        raise ValueError("ragas results contain no metrics — no scores were produced")
     return scores

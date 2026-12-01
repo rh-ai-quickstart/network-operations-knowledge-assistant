@@ -87,7 +87,9 @@ def test_compare_cli_rejects_missing_ragas_metrics(tmp_path: Path):
     base_path = write_lm_eval_results(tmp_path / "base.json", 0.6)
     tuned_path = write_lm_eval_results(tmp_path / "tuned.json", 0.7)
     ragas_path = write_ragas(tmp_path / "ragas.json", {"stray": 1.0})
-    with pytest.raises(ValueError, match="at least one"):
+    # Fires at load time now (naming the file's missing metrics), not
+    # later at composite_score's "at least one of" check — same rejection.
+    with pytest.raises(ValueError, match="contain no metrics"):
         compare_main(
             [
                 "--lm-eval-base",

@@ -43,16 +43,20 @@ def gate_metrics_from_files(lm_eval_path: str, ragas_path: str) -> dict[str, flo
     """
     with open(lm_eval_path, encoding="utf-8") as handle:
         results = json.load(handle)
+    task_results = results.get("results", {}) if isinstance(results, dict) else None
+    if not isinstance(task_results, dict):
+        # A non-object results JSON (e.g. a bare list) would otherwise die
+        # in AttributeError — outside the CLI's ERROR + exit-1 contract.
+        raise ValueError("lm-eval results JSON must be an object with a 'results' object")
     metrics: dict[str, float] = {}
-    for task, task_metrics in results.get("results", {}).items():
+    for task, task_metrics in task_results.items():
         for key in LM_EVAL_ACC_KEYS:
             if key in task_metrics:
                 value = task_metrics[key]
                 if value is None:
-                    # A null metric (a task that produced no score) is the
-                    # adjacent shape of the truncated-JSON failure mode below:
-                    # without this guard float(None) raises TypeError and the
-                    # job dies in a raw traceback instead of ERROR + exit 1.
+                    # Names the task and key: with TypeError in main's
+                    # tuple this would otherwise surface as an opaque
+                    # float() error the operator cannot act on.
                     raise ValueError(f"lm-eval metric {task}/{key} is null — no score was produced")
                 metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = float(value)
                 break

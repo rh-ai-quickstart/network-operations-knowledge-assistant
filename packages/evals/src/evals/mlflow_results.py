@@ -221,13 +221,23 @@ class MlflowEvalsClient:
         json_body: dict | None = None,
         params: dict | None = None,
     ) -> dict:
-        request = httpx.Request(method, f"{self._base_url}{path}", json=json_body, params=params)
-        request.headers["Authorization"] = f"Bearer {self._token}"
-        request.headers["X-MLFLOW-WORKSPACE"] = self._workspace
         try:
+            request = httpx.Request(
+                method, f"{self._base_url}{path}", json=json_body, params=params
+            )
+            request.headers["Authorization"] = f"Bearer {self._token}"
+            request.headers["X-MLFLOW-WORKSPACE"] = self._workspace
             response = self._client.send(request)
         except httpx.TransportError as error:
             raise MlflowResultsError(f"MLflow {path} request failed: {error}") from error
+        except httpx.InvalidURL as error:
+            # A malformed MLFLOW_TRACKING_URI (e.g. 'https://[::1' — a
+            # typo'd helm-set value) fails at Request construction, not
+            # send(): InvalidURL is not a TransportError, so without this
+            # catch it escapes both CLIs' error contracts as a traceback.
+            raise MlflowResultsError(
+                f"MLflow {path} has a malformed URL — check MLFLOW_TRACKING_URI: {error}"
+            ) from error
         if response.status_code != 200:
             raise MlflowResultsError(
                 f"MLflow {path} failed: HTTP {response.status_code} {response.text}",
