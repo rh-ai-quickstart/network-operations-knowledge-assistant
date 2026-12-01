@@ -81,7 +81,8 @@ def predictor_model_args(
     (Helm/Kubernetes merge patches do not merge lists), so the caller
     must rebuild the full list here: model, served name, and **every**
     flag the chart's predictor sets, passed in ``extra_args`` — currently
-    (``chart/values.yaml``, llm-service predictor args):
+    (``chart/values-gpu.yaml``, llm-service predictor args — the GPU overlay
+    is the serving contract the canary patches must reproduce):
 
     - ``--tool-call-parser openai --enable-auto-tool-choice``
     - ``--max-model-len 32768`` (OGX maxTokens budget needs the 32k

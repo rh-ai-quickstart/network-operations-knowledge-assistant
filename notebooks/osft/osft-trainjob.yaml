@@ -46,9 +46,11 @@ spec:
         - --train-data=s3://$(S4_BUCKET)/sdg/sdg_output.jsonl
         # Incremental refresh (GAP-05): stage the previous promoted
         # checkpoint (bootstrap.checkpoint_sync.resolve_training_base →
-        # S4) onto the artifacts PVC and point --resume-from-checkpoint
-        # at it, so a re-run on new corpus documents continues from the
-        # tuned weights instead of the base model. Empty = fresh run.
+        # S4) onto the noka-model-output PVC — the same volume /output
+        # lives on; the chart renders no fetch job, so staging is a
+        # manual copy — and point --resume-from-checkpoint at it, so a
+        # re-run on new corpus documents continues from the tuned
+        # weights instead of the base model. Empty = fresh run.
         # No trainer image honors this flag yet (APPENG-7098 tracks the
         # real trainer); staging the checkpoint is manual until then.
         - --resume-from-checkpoint=

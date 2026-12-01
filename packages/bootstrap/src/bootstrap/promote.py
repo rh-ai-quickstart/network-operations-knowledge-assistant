@@ -12,7 +12,17 @@ GGUF path resolves its served model through MLflow.)
 
     python -m bootstrap promote-checkpoint <checkpoint-dir> \
         --gate-report eval-results/gate.json \
-        --base-model openai/gpt-oss-20b
+        --base-model openai/gpt-oss-20b \
+        --checkpoint-name osft-$(date -u +%Y%m%d-%H%M%S)
+
+``--checkpoint-name`` defaults to the checkpoint directory's name, which
+makes retrying the same promotion idempotent (already staged → only
+registration is re-attempted) — but a second training run staged from the
+same directory (every TrainJob writes ``/output/model``) would be treated
+as that re-staging and silently skipped, so pass a fresh per-run name
+(the notebook's convention is a UTC stamp). ``--parent-checkpoint``
+records the S3 URL of the checkpoint this run continued from, so the
+incremental chain is visible in the registry.
 
 S4 credentials come from the same S4_* env model-sync reads. Registration
 requires both MLFLOW_TRACKING_URI and MLFLOW_WORKSPACE (skipped, at info
@@ -55,17 +65,36 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="training sample count (recorded as lineage)",
     )
+    parser.add_argument(
+        "--checkpoint-name",
+        default=None,
+        help="S4 prefix name for this checkpoint (default: the checkpoint"
+        " directory's name). Pass a fresh per-run name — e.g. a UTC stamp,"
+        " osft-$(date -u +%Y%m%d-%H%M%S) — so a second run staged from the"
+        " same directory is not treated as an already-promoted re-staging"
+        " and silently skipped.",
+    )
+    parser.add_argument(
+        "--parent-checkpoint",
+        default="",
+        help="S3 URL of the checkpoint this run continued from (recorded as"
+        " lineage; empty means trained from the base model directly)",
+    )
     args = parser.parse_args(argv)
 
     lineage = CheckpointLineage(
         base_model=args.base_model,
         training_data=args.training_data,
         training_samples=args.training_samples,
+        parent_checkpoint=args.parent_checkpoint,
     )
     try:
         report = load_gate_report(args.gate_report)
         results = sync_checkpoint(
-            checkpoint_dir=args.checkpoint_dir, lineage=lineage, gate_report=report
+            checkpoint_dir=args.checkpoint_dir,
+            lineage=lineage,
+            gate_report=report,
+            checkpoint_name=args.checkpoint_name,
         )
     except CheckpointGateError as error:
         print(f"promotion refused: {error}", file=sys.stderr)

@@ -80,6 +80,40 @@ def test_promote_stages_and_registers_on_passed_gate(tmp_path, monkeypatch, caps
     assert f"s3://{BUCKET}/{PREFIX}" in capsys.readouterr().out
 
 
+def test_promote_forwards_checkpoint_name_and_parent_checkpoint(tmp_path, monkeypatch, capsys):
+    """The CLI gives the caller a way to keep the incremental chain moving.
+
+    Without ``--checkpoint-name`` every promotion of the TrainJob's fixed
+    ``/output/model`` directory would land under the same S4 prefix and be
+    silently skipped as an already-promoted re-staging; without
+    ``--parent-checkpoint`` the registry never records which checkpoint a
+    run continued from.
+    """
+    client = fake_s3(monkeypatch, registrations := [])
+    gate_report = write_gate_report(tmp_path)
+    parent = f"s3://{BUCKET}/models/{BASE_MODEL}/osft/osft-20261130-1200"
+    args = [
+        str(make_checkpoint(tmp_path)),
+        "--gate-report",
+        str(gate_report),
+        "--base-model",
+        BASE_MODEL,
+        "--checkpoint-name",
+        "osft-20261201-0900",
+        "--parent-checkpoint",
+        parent,
+    ]
+
+    exit_code = promote_main(args)
+
+    assert exit_code == 0
+    prefix = f"models/{BASE_MODEL}/osft/osft-20261201-0900"
+    assert client.objects[(BUCKET, f"{prefix}/_complete")] == b""
+    lineage, source, _score = registrations[0]
+    assert lineage.parent_checkpoint == parent
+    assert source == f"s3://{BUCKET}/{prefix}"
+
+
 def test_promote_refuses_failed_gate(tmp_path, monkeypatch, capsys):
     """A failed gate blocks the promotion: nothing staged, exit 1."""
     client = fake_s3(monkeypatch, registrations := [])
