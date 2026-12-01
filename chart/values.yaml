@@ -288,7 +288,8 @@ osft:
   # the gated promotion prefix models/<base>/osft/...).
   checkpointS3Prefix: checkpoints
   # -- Checkpoint name (S4 segment under the raw prefix). Bump per
-  # training run: a completed upload (S4 _complete marker) is skipped.
+  # training run: the trainer refuses an already-uploaded name (S4
+  # _complete marker) before any GPU time is spent.
   checkpointName: model-1
   # -- OSFT knobs (see notebooks/osft/osft_finetune.ipynb):
   # unfreeze_rank_ratio 0.2-0.3 is the recommended band.

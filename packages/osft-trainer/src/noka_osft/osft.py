@@ -43,12 +43,17 @@ class OsftLinear(nn.Module):
         if base.bias is not None:
             self.base.bias.requires_grad_(False)
         # A: frozen orthonormal rows (rank × in) — the fixed subspace.
-        self.a = nn.Parameter(
-            orthogonal_rows(base.in_features, rank, generator), requires_grad=False
-        )
+        # A/B must match the base weight's dtype: a bf16 base (e.g.
+        # gpt-oss-20b loaded with torch_dtype="auto") against fp32
+        # adapters crashes the first training step with a dtype
+        # mismatch. The QR itself runs in fp32 (see orthogonal_rows);
+        # only the stored matrices are cast.
+        dtype = base.weight.dtype
+        rows = orthogonal_rows(base.in_features, rank, generator)
+        self.a = nn.Parameter(rows.to(dtype), requires_grad=False)
         # B: trainable, zero-initialized (rank × out) — the update starts
         # as a no-op and only the subspace coefficients learn.
-        self.b = nn.Parameter(torch.zeros(rank, base.out_features))
+        self.b = nn.Parameter(torch.zeros(rank, base.out_features, dtype=dtype))
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         # y = x·Wᵀ + (x·Aᵀ)·B  ==  base(x) + x·(BᵀA)ᵀ
@@ -66,14 +71,16 @@ class OsftLinear(nn.Module):
 
 
 def orthogonal_rows(in_features: int, rank: int, generator: torch.Generator) -> torch.Tensor:
-    """A (rank × in_features) matrix with orthonormal rows.
+    """A (rank × in_features) fp32 matrix with orthonormal rows.
 
     QR of a random Gaussian matrix; the first ``rank`` rows of R's Q are
     orthonormal by construction. ``rank`` is clamped to the layer width
     (ratio 1.0 on a narrow layer means full-rank, still orthonormal).
+    Always fp32 for QR numerical stability — the caller casts to the
+    base weight's dtype.
     """
     rank = min(rank, in_features)
-    gaussian = torch.randn(in_features, in_features, generator=generator)
+    gaussian = torch.randn(in_features, in_features, dtype=torch.float32, generator=generator)
     q, _ = torch.linalg.qr(gaussian)
     return q.transpose(0, 1)[:rank].contiguous()
 

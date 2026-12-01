@@ -35,11 +35,14 @@ python -m noka_osft.train \
 
 The raw prefix is deliberately distinct from the gated promotion prefix
 (`models/<base>/osft/<name>`, `packages/bootstrap` `checkpoint_sync`).
-Nothing served reads the raw prefix: the promotion flow downloads from
-it, runs the eval gate (`packages/evals` `evals-gate`), and only a
-passing checkpoint is staged to the serving prefix and registered in
-MLflow. A completed upload (S4 `_complete` marker) is skipped on
-re-runs — bump `osft.checkpointName` for a new run.
+Nothing served reads the raw prefix. The promotion flow that will
+consume it — download from the raw prefix, run the eval gate
+(`packages/evals` `evals-gate`), stage a passing checkpoint to the
+serving prefix and register it in MLflow — is deferred work (GAP-14):
+today `sync_checkpoint` takes a local checkpoint directory plus a
+pre-computed gate report. An already-uploaded checkpoint name (S4
+`_complete` marker) is refused by the trainer before training starts —
+bump `osft.checkpointName` for a new run.
 
 ## Development
 

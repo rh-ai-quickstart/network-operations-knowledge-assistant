@@ -3,11 +3,16 @@
 The trainer uploads its output under ``checkpoints/`` — deliberately a
 DIFFERENT prefix from the promotion seam (``packages/bootstrap``
 ``checkpoint_sync``, which stages gated checkpoints under
-``models/<base>/osft/<name>``). Nothing served ever reads this prefix
-directly: the eval-gated promotion flow downloads from here, runs the
-gate, and only then re-stages to the serving prefix. A raw upload must
-never reuse the promotion prefix — its ``_complete`` marker would make
-``sync_checkpoint`` skip the gate.
+``models/<base>/osft/<name>``). Nothing served reads this prefix
+directly. The promotion flow that will consume it (download from here,
+run the eval gate, re-stage to the serving prefix) is not implemented
+yet — GAP-14; today ``sync_checkpoint`` takes a local checkpoint
+directory plus a pre-computed gate report. When it exists it must keep
+the prefixes separate: not because the raw ``_complete`` marker could
+bypass the gate (``sync_checkpoint`` parses the gate report and refuses
+a failed one before its own staging marker is even considered — the
+marker only skips re-upload/MLflow registration), but because the two
+flows would otherwise overwrite each other's artifacts.
 """
 
 import logging
@@ -38,6 +43,35 @@ def _sanitize(model_id: str) -> str:
     return model_id.replace("/", "_")
 
 
+def _existing_keys(client, bucket: str, prefix: str) -> set[str]:
+    """Object keys under ``prefix`` (used for the marker checks)."""
+    return {
+        entry["Key"]
+        for entry in client.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
+    }
+
+
+def uploaded_checkpoint_uri(
+    base_model: str,
+    checkpoint_name: str,
+    settings: S4Settings | None = None,
+    client=None,
+) -> str | None:
+    """The s3:// URI of an already-completed upload, or None.
+
+    Called BEFORE training starts: a reused checkpoint name would make
+    ``upload_checkpoint`` a silent no-op (marker present), discarding
+    hours of GPU time with the old artifact kept and a green exit code.
+    The trainer refuses up front instead.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    prefix = checkpoint_s3_prefix(base_model, checkpoint_name)
+    if f"{prefix}/{COMPLETE_MARKER}" in _existing_keys(client, settings.bucket, prefix):
+        return f"s3://{settings.bucket}/{prefix}"
+    return None
+
+
 def upload_checkpoint(
     checkpoint_dir: str | Path,
     base_model: str,
@@ -61,13 +95,7 @@ def upload_checkpoint(
 
     prefix = checkpoint_s3_prefix(base_model, checkpoint_name)
     marker_key = f"{prefix}/{COMPLETE_MARKER}"
-    existing = {
-        entry["Key"]
-        for entry in client.list_objects_v2(Bucket=settings.bucket, Prefix=prefix).get(
-            "Contents", []
-        )
-    }
-    if marker_key in existing:
+    if marker_key in _existing_keys(client, settings.bucket, prefix):
         logger.info("checkpoint already uploaded: s3://%s/%s", settings.bucket, prefix)
         return f"s3://{settings.bucket}/{prefix}"
 

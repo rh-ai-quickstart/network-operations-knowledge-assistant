@@ -58,3 +58,8 @@ def test_out_of_range_values_are_rejected(overrides, message):
 def test_unfreeze_ratio_one_is_valid_full_rank():
     args = [arg for arg in TRAIN_ARGS if not arg.startswith("--unfreeze-rank-ratio")]
     assert TrainConfig.from_cli(args + ["--unfreeze-rank-ratio=1.0"]).unfreeze_rank_ratio == 1.0
+
+
+def test_upload_required_flag_defaults_off_and_parses():
+    assert TrainConfig.from_cli(TRAIN_ARGS).upload_required is False
+    assert TrainConfig.from_cli(TRAIN_ARGS + ["--upload-required"]).upload_required is True

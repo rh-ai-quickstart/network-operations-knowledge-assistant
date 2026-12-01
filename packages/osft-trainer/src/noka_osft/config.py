@@ -27,6 +27,12 @@ class TrainConfig:
     effective_batch_size: int
     learning_rate: float
     seed: int = 0
+    # In-cluster (the chart's TrainJob passes --upload-required): a run
+    # whose checkpoint cannot reach S4 must fail loudly — the trainer
+    # pod's emptyDir is destroyed on exit, so a green run without an
+    # upload is silent artifact loss. Local/Workbench runs leave it off
+    # and keep the checkpoint on disk.
+    upload_required: bool = False
 
     def __post_init__(self) -> None:
         if not self.base_model:
@@ -58,4 +64,10 @@ class TrainConfig:
         parser.add_argument("--effective-batch-size", type=int, default=32)
         parser.add_argument("--learning-rate", type=float, default=1e-4)
         parser.add_argument("--seed", type=int, default=0)
+        parser.add_argument(
+            "--upload-required",
+            action="store_true",
+            help="fail when the S4 env is not configured (in-cluster: the "
+            "checkpoint must be uploaded before the pod's emptyDir is gone)",
+        )
         return cls(**vars(parser.parse_args(argv)))

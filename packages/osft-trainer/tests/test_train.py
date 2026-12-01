@@ -11,6 +11,7 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
+from noka_osft.checkpoint_store import CheckpointUploadError  # noqa: E402
 from noka_osft.config import TrainConfig  # noqa: E402
 from noka_osft.samples import ChatSample  # noqa: E402
 from noka_osft.train import METADATA_FILENAME, run_training, tokenize_sample  # noqa: E402
@@ -22,8 +23,19 @@ CHAT_TEMPLATE = (
     "{% if add_generation_prompt %}assistant: {% endif %}"
 )
 
+# A template whose full rendering does NOT start with the generation-
+# prompt rendering (the prompt branch emits a different prefix token):
+# prompt-masking is impossible, tokenize_sample must fall back to
+# full-sequence loss.
+NON_PREFIX_TEMPLATE = (
+    "{% if add_generation_prompt %}<prompt> {% else %}<full> {% endif %}"
+    "{% for message in messages %}"
+    "{{ message['role'] }}: {{ message['content'] }}\n"
+    "{% endfor %}"
+)
 
-def build_tiny_base_model(tmp_path):
+
+def build_tiny_base_model(tmp_path, chat_template=CHAT_TEMPLATE):
     """A 2-layer llama-like model + word-level tokenizer on disk."""
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import (
@@ -38,6 +50,8 @@ def build_tiny_base_model(tmp_path):
         "user:",
         "assistant:",
         "system:",
+        "<prompt>",
+        "<full>",
         "alarm",
         "site",
         "down",
@@ -57,7 +71,7 @@ def build_tiny_base_model(tmp_path):
     )
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     fast = PreTrainedTokenizerFast(
-        tokenizer_object=tokenizer, pad_token="<pad>", chat_template=CHAT_TEMPLATE
+        tokenizer_object=tokenizer, pad_token="<pad>", chat_template=chat_template
     )
     config = LlamaConfig(
         vocab_size=len(vocab),
@@ -97,9 +111,27 @@ def test_tokenization_masks_prompt_tokens(tmp_path):
     assert example["input_ids"]
     assert len(example["labels"]) == len(example["input_ids"])
     assert example["labels"][0] == -100  # prompt tokens are masked
+    assert example["full_loss_fallback"] is False
     trainable = [label for label in example["labels"] if label != -100]
     assert trainable, "assistant tokens must be trainable"
     assert trainable == example["input_ids"][-len(trainable) :]
+
+
+def test_tokenization_falls_back_to_full_sequence_loss(tmp_path):
+    # Template whose full rendering is not an extension of the prompt
+    # rendering: prompt-masking is impossible; the sample must fall back
+    # to full-sequence loss (flagged, so the run reports it once and
+    # train_metadata.json counts it).
+    base_dir = build_tiny_base_model(tmp_path, chat_template=NON_PREFIX_TEMPLATE)
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(base_dir)
+    example = tokenize_sample(
+        tokenizer,
+        ChatSample(user="alarm site down", assistant="check power ok"),
+    )
+    assert example["full_loss_fallback"] is True
+    assert example["labels"] == example["input_ids"]  # nothing masked
 
 
 def test_run_training_produces_hf_checkpoint(tmp_path, monkeypatch):
@@ -133,8 +165,123 @@ def test_run_training_produces_hf_checkpoint(tmp_path, monkeypatch):
     metadata = json.loads((output_dir / METADATA_FILENAME).read_text(encoding="utf-8"))
     assert metadata["samples"] == 3
     assert metadata["unfreeze_rank_ratio"] == 0.5
+    assert metadata["full_sequence_loss_samples"] == 0
+    assert metadata["upload_required"] is False
 
     # It is the base model with the learned update folded in — the merged
     # checkpoint loads as a plain model and its weights actually moved.
     after = AutoModelForCausalLM.from_pretrained(output_dir)
     assert not torch.equal(after.model.layers[0].self_attn.q_proj.weight, before_weight)
+
+
+def test_run_training_counts_full_sequence_fallback_in_metadata(tmp_path, monkeypatch):
+    # The path the TrainJob actually takes when the chat template breaks
+    # prefix-extension: the fallback is counted once per run in
+    # train_metadata.json, not logged per sample.
+    for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
+        monkeypatch.delenv(name, raising=False)
+    base_dir = build_tiny_base_model(tmp_path, chat_template=NON_PREFIX_TEMPLATE)
+    output_dir = tmp_path / "output" / "model"
+    config = TrainConfig(
+        base_model=str(base_dir),
+        train_data_path=str(train_data_path(tmp_path)),
+        output_dir=str(output_dir),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-2,
+    )
+    run_training(config)
+    metadata = json.loads((output_dir / METADATA_FILENAME).read_text(encoding="utf-8"))
+    assert metadata["full_sequence_loss_samples"] == 3  # every sample fell back
+
+
+def test_run_training_uploads_checkpoint_when_s4_configured(tmp_path, monkeypatch):
+    # The TrainJob's actual wiring: chart sets the S4_* env (via
+    # noka.s4Env) and CHECKPOINT_NAME; the trainer resolves the name from
+    # the env and uploads the finished checkpoint to the raw prefix.
+    for name, value in [
+        ("S4_ENDPOINT", "http://s4:7480"),
+        ("S4_ACCESS_KEY", "k"),
+        ("S4_SECRET_KEY", "s"),
+        ("S4_BUCKET", "noka-artifacts"),
+        ("CHECKPOINT_NAME", "run-42"),
+    ]:
+        monkeypatch.setenv(name, value)
+    uploads = []
+
+    def fake_upload_checkpoint(output_dir, base_model, checkpoint_name, settings):
+        uploads.append((str(output_dir), base_model, checkpoint_name))
+        return "s3://noka-artifacts/checkpoints/x/run-42"
+
+    # No S3 traffic from the test: the preflight marker probe is stubbed
+    # out (it has its own tests in test_s4_and_store.py).
+    monkeypatch.setattr("noka_osft.train.uploaded_checkpoint_uri", lambda *a, **k: None)
+    monkeypatch.setattr("noka_osft.train.upload_checkpoint", fake_upload_checkpoint)
+
+    base_dir = build_tiny_base_model(tmp_path)
+    config = TrainConfig(
+        base_model=str(base_dir),
+        train_data_path=str(train_data_path(tmp_path)),
+        output_dir=str(tmp_path / "output" / "model"),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-2,
+    )
+    output_dir = run_training(config)
+
+    assert uploads == [(str(output_dir), str(base_dir), "run-42")]
+
+
+def test_run_training_refuses_reused_checkpoint_name(tmp_path, monkeypatch):
+    # A completed upload under the same name would make the upload a
+    # silent no-op and discard the fresh run — the trainer must refuse
+    # BEFORE training starts (no model download, no GPU time).
+    for name, value in [
+        ("S4_ENDPOINT", "http://s4:7480"),
+        ("S4_ACCESS_KEY", "k"),
+        ("S4_SECRET_KEY", "s"),
+        ("S4_BUCKET", "noka-artifacts"),
+        ("CHECKPOINT_NAME", "run-42"),
+    ]:
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        "noka_osft.train.uploaded_checkpoint_uri",
+        lambda *a, **k: "s3://noka-artifacts/checkpoints/x/run-42",
+    )
+
+    config = TrainConfig(
+        base_model=str(build_tiny_base_model(tmp_path)),
+        train_data_path=str(train_data_path(tmp_path)),
+        output_dir=str(tmp_path / "output" / "model"),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-2,
+    )
+    with pytest.raises(CheckpointUploadError, match="already uploaded"):
+        run_training(config)
+    assert not (tmp_path / "output" / "model").exists()  # refused before any work
+
+
+def test_upload_required_without_s4_env_fails_fast(tmp_path, monkeypatch):
+    # In-cluster contract: --upload-required with an unset S4 env (e.g.
+    # s4-credentials secret with empty keys) must fail loudly — a green
+    # run would lose the checkpoint with the emptyDir pod.
+    for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
+        monkeypatch.delenv(name, raising=False)
+
+    config = TrainConfig(
+        base_model=str(build_tiny_base_model(tmp_path)),
+        train_data_path=str(train_data_path(tmp_path)),
+        output_dir=str(tmp_path / "output" / "model"),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-2,
+        upload_required=True,
+    )
+    with pytest.raises(CheckpointUploadError, match="--upload-required"):
+        run_training(config)
+    assert not (tmp_path / "output" / "model").exists()

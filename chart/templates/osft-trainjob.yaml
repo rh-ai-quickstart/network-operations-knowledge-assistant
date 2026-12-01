@@ -14,10 +14,16 @@
        Promotion to the serving prefix stays gate-controlled
        (packages/bootstrap checkpoint_sync): this job never serves.
 
+       The trainer spec is FLAT (trainer.kubeflow.org/v1alpha1 CRD:
+       image/command/args/env/resourcesPerNode — anything else is
+       silently pruned by the API server); pod-level concerns (volumes,
+       imagePullPolicy) live in the chart-owned TrainingRuntime this
+       TrainJob references.
+
        Immutable-by-name: to re-train with new parameters, delete the
        TrainJob (oc delete trainjob osft-train) and bump
        osft.checkpointName — an uploaded name (S4 _complete marker) is
-       skipped on re-runs. */}}
+       refused by the trainer itself before any GPU time is spent. */}}
 apiVersion: trainer.kubeflow.org/v1alpha1
 kind: TrainJob
 metadata:
@@ -26,56 +32,50 @@ metadata:
     app: osft-train
 spec:
   runtimeRef:
-    # Built-in CPU/GPU runtime shipped by the Training Operator.
-    name: training-runtime
+    # Chart-owned namespaced runtime (osft-trainingruntime.yaml): single
+    # plain trainer process, scratch volume, Always image pull.
+    kind: TrainingRuntime
+    name: osft-trainer
   trainer:
-    resources:
-      perReplica:
-        requests:
-          {{- toYaml .Values.osft.resources.requests | nindent 10 }}
-        limits:
-          {{- toYaml .Values.osft.resources.limits | nindent 10 }}
-    trainer:
-      image: "{{ include "noka.image" (dict "root" . "component" .Values.osft) }}"
-      # Always: the tag is stable and re-pushed on rebuilds
-      imagePullPolicy: Always
-      command:
-        - python
-        - -m
-        - noka_osft.train
-        - --base-model={{ .Values.osft.baseModel }}
-        - --train-data-path=s3://{{ .Values.bootstrap.bucket }}/{{ .Values.osft.trainDataS3Key }}
-        - --output-dir=/scratch/output/model
-        - --unfreeze-rank-ratio={{ .Values.osft.unfreezeRankRatio }}
-        - --epochs={{ .Values.osft.epochs }}
-        - --effective-batch-size={{ .Values.osft.effectiveBatchSize }}
-        - --learning-rate={{ .Values.osft.learningRate }}
-      env:
-        - name: HOME
-          value: /tmp
-        - name: CHECKPOINT_NAME
-          value: {{ .Values.osft.checkpointName | quote }}
-        - name: CHECKPOINT_S3_PREFIX
-          value: {{ .Values.osft.checkpointS3Prefix | quote }}
-        # hf-xet's chunk cache would double-count the ~13GB snapshot
-        # against the ephemeral-storage limit (see model-sync.yaml).
-        - name: HF_HUB_DISABLE_XET
-          value: "1"
-        {{- include "noka.s4Env" . | nindent 8 }}
-        {{- if .Values.serving.hfToken }}
-        - name: HF_TOKEN
-          valueFrom:
-            secretKeyRef:
-              name: hf-token
-              key: HF_TOKEN
-        {{- end }}
-      volumeMounts:
-        - name: scratch
-          mountPath: /scratch
-    volumes:
-      # Base-model snapshot (HF_HOME) + checkpoint output; the trainer
-      # uploads the finished checkpoint to S4 before exiting.
-      - name: scratch
-        emptyDir:
-          sizeLimit: {{ .Values.osft.scratchSize }}
+    image: "{{ include "noka.image" (dict "root" . "component" .Values.osft) }}"
+    command:
+      - python
+      - -m
+      - noka_osft.train
+    args:
+      - --base-model={{ .Values.osft.baseModel }}
+      - --train-data-path=s3://{{ .Values.bootstrap.bucket }}/{{ .Values.osft.trainDataS3Key }}
+      - --output-dir=/scratch/output/model
+      - --unfreeze-rank-ratio={{ .Values.osft.unfreezeRankRatio }}
+      - --epochs={{ .Values.osft.epochs }}
+      - --effective-batch-size={{ .Values.osft.effectiveBatchSize }}
+      - --learning-rate={{ .Values.osft.learningRate }}
+      # In-cluster the checkpoint MUST reach S4: without this flag an
+      # unset S4 env would exit 0 with the checkpoint lost to the
+      # emptyDir pod.
+      - --upload-required
+    resourcesPerNode:
+      requests:
+        {{- toYaml .Values.osft.resources.requests | nindent 8 }}
+      limits:
+        {{- toYaml .Values.osft.resources.limits | nindent 8 }}
+    env:
+      - name: HOME
+        value: /tmp
+      - name: CHECKPOINT_NAME
+        value: {{ .Values.osft.checkpointName | quote }}
+      - name: CHECKPOINT_S3_PREFIX
+        value: {{ .Values.osft.checkpointS3Prefix | quote }}
+      # hf-xet's chunk cache would double-count the ~13GB snapshot
+      # against the ephemeral-storage limit (see model-sync.yaml).
+      - name: HF_HUB_DISABLE_XET
+        value: "1"
+      {{- include "noka.s4Env" . | nindent 6 }}
+      {{- if .Values.serving.hfToken }}
+      - name: HF_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: hf-token
+            key: HF_TOKEN
+      {{- end }}
 {{- end }}

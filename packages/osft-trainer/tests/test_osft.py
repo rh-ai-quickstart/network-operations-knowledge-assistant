@@ -56,6 +56,35 @@ def test_zero_initialized_update_is_a_noop():
     assert torch.allclose(adapter(inputs), base(inputs))
 
 
+def test_adapter_matches_base_weight_dtype():
+    # Production path: gpt-oss-20b loads as bf16 (torch_dtype="auto").
+    # fp32 A/B against a bf16 base crashes the first training step with
+    # "expected m1 and m2 to have the same dtype" — the adapters must
+    # be created in the base weight's dtype (QR itself stays fp32).
+    base = nn.Linear(16, 8, dtype=torch.bfloat16)
+    adapter = OsftLinear(base, 4, torch.Generator().manual_seed(0))
+    assert adapter.a.dtype == torch.bfloat16
+    assert adapter.b.dtype == torch.bfloat16
+    inputs = torch.randn(3, 16, dtype=torch.bfloat16)
+    assert adapter(inputs).dtype == torch.bfloat16  # must not raise
+    assert adapter.delta_weight().dtype == torch.bfloat16
+
+
+def test_bf16_adapter_trains_and_merges():
+    base = nn.Linear(16, 8, dtype=torch.bfloat16)
+    adapter = OsftLinear(base, 4, torch.Generator().manual_seed(0))
+    optimizer = torch.optim.AdamW((p for p in adapter.parameters() if p.requires_grad), lr=1e-2)
+    inputs = torch.randn(4, 16, dtype=torch.bfloat16)
+    target = torch.randn(4, 8, dtype=torch.bfloat16)
+    for _ in range(3):
+        optimizer.zero_grad()
+        loss = nn.functional.mse_loss(adapter(inputs), target)
+        loss.backward()
+        optimizer.step()
+    merged = adapter.merge()
+    assert merged.weight.dtype == torch.bfloat16
+
+
 def test_attach_adapters_freezes_everything_but_b():
     model = attach_adapters(named_projection_model(), 0.25, seed=0)
     trainable = [name for name, parameter in model.named_parameters() if parameter.requires_grad]
