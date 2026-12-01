@@ -152,7 +152,9 @@ in-cluster endpoints (the model-server Service and the BFF Service — no
 CI port-forward). The Job runs the tuned MCQ leg + the RAGAS leg, logs
 the gating metrics as one finished MLflow run via `evals-mlflow-log`
 (the write side of the seam above; same file inputs as the gate's file
-mode), and then runs `evals-gate --experiment` itself — the Job's exit
+mode — lm-eval's `,none` aggregation suffix is stripped from the logged
+metric names, since MLflow rejects commas in metric names), and then runs
+`evals-gate --experiment` itself — the Job's exit
 status is the gate verdict:
 
 ```bash

@@ -14,7 +14,7 @@ RUN_ID = "run-42"
 BASE_URL = "https://mlflow.example.svc:8443/mlflow"
 
 METRICS = {
-    "telecom_qa/acc,none": 0.8,
+    "telecom_qa/acc": 0.8,
     "oranbench_qa/acc": 0.6,
     **{f"ragas/{name}": 0.75 for name in RAGAS_METRICS},
 }
@@ -39,6 +39,9 @@ def test_gate_metrics_from_files_mirrors_file_mode_inputs(result_files):
     lm_eval, ragas = result_files
     metrics = gate_metrics_from_files(str(lm_eval), str(ragas))
     assert metrics == METRICS
+    # MLflow metric names must match [/\w.\- :] (server-side validation
+    # on log-batch) — lm-eval's ",none" aggregation suffix is stripped.
+    assert all("," not in name for name in metrics)
     # Round trip: the metrics the gate reads back from MLflow must equal
     # the file-mode gate inputs the same JSONs produce.
     accuracy, ragas_scores = gate_inputs_from_metrics(metrics)
@@ -245,3 +248,33 @@ def test_cli_reports_errors(result_files, monkeypatch, capsys):
     )
     assert code == 1
     assert "HTTP 403" in capsys.readouterr().err
+
+
+def test_cli_reports_missing_input_file(tmp_path, capsys):
+    # The job's most likely failure mode (a leg never wrote its results)
+    # must hit the ERROR + exit-1 contract, not a raw traceback.
+    code = mlflow_log.main(
+        [
+            "--lm-eval",
+            str(tmp_path / "missing.json"),
+            "--ragas",
+            str(tmp_path / "ragas.json"),
+            "--experiment",
+            "noka-evals",
+        ]
+    )
+    assert code == 1
+    assert "ERROR:" in capsys.readouterr().err
+
+
+def test_cli_reports_malformed_input_file(tmp_path, capsys):
+    # A truncated results JSON (e.g. the pod was killed mid-write).
+    lm_eval = tmp_path / "lm-eval.json"
+    lm_eval.write_text('{"results": {"telecom_qa": {"acc,none"')
+    ragas = tmp_path / "ragas.json"
+    ragas.write_text("{}")
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    assert "ERROR:" in capsys.readouterr().err

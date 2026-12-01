@@ -11,13 +11,20 @@
 # metrics as one finished MLflow run and runs the promotion gate on it,
 # so its exit status IS the gate verdict. The Job name carries runId:
 # bumping it creates a fresh Job (Job specs are immutable), and past runs
-# stay for audit until the release is uninstalled.
+# are kept (helm.sh/resource-policy) so their logs — the evidence the
+# Makefile failure message points at — survive the runId bump and later
+# redeploys. Cleanup is the operator's call: oc delete job/evals-<runId>.
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: "evals-{{ .Values.evals.job.runId }}"
   labels:
     app: evals
+  annotations:
+    # Without keep, the next upgrade (runId bump, or any redeploy that
+    # resets evals.job.enabled to its default false) deletes the previous
+    # Job from the old release — along with its pods and logs.
+    helm.sh/resource-policy: keep
 spec:
   # One attempt: an eval run is expensive, and a transient failure is
   # better re-triggered deliberately (bump runId) than retried blindly.
@@ -111,7 +118,8 @@ spec:
               value: /etc/mlflow-ca/service-ca.crt
             {{- with .Values.serving.hfToken }}
             # lm-eval pulls the GSMA/ot-lite dataset; the token is mounted
-            # only into serving/ingestion workloads, never the BFF or UI.
+            # only into serving/ingestion/eval workloads, never the BFF
+            # or UI.
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:

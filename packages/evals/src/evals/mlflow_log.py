@@ -24,6 +24,10 @@ import sys
 from evals.composite import LM_EVAL_ACC_KEYS, load_ragas_scores
 from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError
 
+# lm-eval 0.4.x suffixes aggregation-only metrics with ",none" (e.g.
+# "acc,none"); the comma is invalid in an MLflow metric name.
+LM_EVAL_AGGREGATION_SUFFIX = ",none"
+
 
 def gate_metrics_from_files(lm_eval_path: str, ragas_path: str) -> dict[str, float]:
     """Flatten lm-eval + RAGAS result JSONs into the gate's MLflow metrics.
@@ -32,6 +36,10 @@ def gate_metrics_from_files(lm_eval_path: str, ragas_path: str) -> dict[str, flo
     contributes ``<task>/<acc-key>`` (first key found, file-mode
     precedence), each RAGAS metric contributes ``ragas/<metric>`` — so a
     round trip through MLflow yields exactly the file-mode gate inputs.
+    lm-eval's ``<key>,none`` aggregation suffix is stripped (MLflow metric
+    names may not contain a comma — the server rejects log-batch requests
+    carrying one); the read side matches the bare key after the last ``/``,
+    so ``telecom_qa/acc`` still reads back.
     """
     with open(lm_eval_path, encoding="utf-8") as handle:
         results = json.load(handle)
@@ -39,7 +47,9 @@ def gate_metrics_from_files(lm_eval_path: str, ragas_path: str) -> dict[str, flo
     for task, task_metrics in results.get("results", {}).items():
         for key in LM_EVAL_ACC_KEYS:
             if key in task_metrics:
-                metrics[f"{task}/{key}"] = float(task_metrics[key])
+                metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = float(
+                    task_metrics[key]
+                )
                 break
         else:
             raise ValueError(f"no accuracy metric found in task results: {task_metrics}")
@@ -59,11 +69,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-name", default=None, help="Optional MLflow run name")
     args = parser.parse_args(argv)
 
-    metrics = gate_metrics_from_files(args.lm_eval, args.ragas)
     try:
+        metrics = gate_metrics_from_files(args.lm_eval, args.ragas)
         with MlflowEvalsClient.from_env() as client:
             run_id = client.log_finished_run(args.experiment, metrics, run_name=args.run_name)
-    except (MlflowResultsError, ValueError) as error:
+    # json.JSONDecodeError is a ValueError; missing/unreadable files are
+    # OSError — the job's most likely failure mode (a truncated results
+    # JSON) must hit the ERROR + exit-1 contract, not a raw traceback.
+    except (MlflowResultsError, ValueError, OSError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     print(
