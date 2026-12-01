@@ -18,12 +18,14 @@
 # Pipeline artifacts land in the shared bucket under the `pipelines`
 # basePath. Namespace footprint: enabling this has the DSPO deploy the
 # DSPA control plane into the namespace — the api-server,
-# persistenceagent, scheduledworkflow, and pipeline UI deployments (each
-# has a `deploy` flag in the CRD if the footprint must shrink) — plus
-# the operator-managed MariaDB that backs the metadata database.
-# MariaDB is the only additional stateful/backing service; object
-# storage is external S4, so no MinIO comes with it.
-apiVersion: datasciencepipelinesapplications.opendatahub.io/v1alpha1
+# persistenceagent, scheduledworkflow, and workflow-controller
+# deployments (each has a `deploy` flag in the CRD if the footprint
+# must shrink; mlmd is off by default) — plus the operator-managed
+# MariaDB that backs the metadata database. MariaDB is the only
+# additional stateful/backing service; object storage is external S4,
+# so no MinIO comes with it. The pipeline run UI is the OpenShift AI
+# console, not a deployment in this namespace.
+apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
 kind: DataSciencePipelineApplication
 metadata:
   name: {{ .Values.pipelines.name }}
