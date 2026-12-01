@@ -20,9 +20,7 @@ library those deferred pieces will invoke.
 
 import logging
 import os
-import secrets
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 
 from bootstrap.mlflow_registry import find_model_version, register_model_version
@@ -32,9 +30,6 @@ from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRAINING_ALGORITHM = "osft"
-# Width (in hex chars) of the random suffix on a default checkpoint name;
-# fixed width keeps same-second names lexicographically well-ordered.
-DEFAULT_NAME_SUFFIX_HEX = 4
 
 
 class CheckpointGateError(Exception):
@@ -121,24 +116,24 @@ def sync_checkpoint(
     env unset) does not silently leave the checkpoint unregistered.
     Returns ``{s3_url: checkpoint_dir}``.
 
-    ``checkpoint_name`` defaults to a fresh UTC timestamp plus a
-    fixed-width random suffix (``osft-YYYYMMDD-HHMMSS-xxxx``), unique
-    under the model's prefix — every run stages under its own prefix, so
-    a second run is never mistaken for a re-staging of the first and
-    silently skipped. Pass an explicit name only to make re-staging the
-    same checkpoint idempotent.
+    ``checkpoint_name`` defaults to
+    the staged directory's name, so retrying the same promotion (same
+    directory) is idempotent: the completion marker is found, the upload
+    is skipped, and only registration is re-attempted. Stage each
+    training run from its own directory (or pass an explicit per-run
+    ``checkpoint_name``) so a new run is never mistaken for a re-staging
+    of the previous one and silently skipped.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
     checkpoint_dir = Path(checkpoint_dir)
+    checkpoint_name = checkpoint_name or checkpoint_dir.name
     evaluation_score = parse_gate_report(gate_report)
 
     if not checkpoint_dir.is_dir() or not any(checkpoint_dir.rglob("*")):
         raise ModelSyncError(f"checkpoint directory is missing or empty: {checkpoint_dir}")
 
     ensure_bucket(client, settings.bucket)
-    if checkpoint_name is None:
-        checkpoint_name = _unique_checkpoint_name(client, settings.bucket, lineage.base_model)
     prefix = checkpoint_s3_prefix(lineage.base_model, checkpoint_name)
     s3_url = f"s3://{settings.bucket}/{prefix}"
 
@@ -151,31 +146,6 @@ def sync_checkpoint(
     logger.info("checkpoint staged: %d files at %s", len(uploaded), s3_url)
     _register_mlflow(lineage, s3_url, evaluation_score)
     return {s3_url: str(checkpoint_dir)}
-
-
-def _unique_checkpoint_name(client, bucket: str, base_model: str) -> str:
-    """A UTC-timestamped name not already staged under the model's prefix.
-
-    The name is ``osft-YYYYMMDD-HHMMSS-xxxx`` — a UTC stamp plus a
-    fixed-width random hex suffix. The stamp keeps ``promoted_checkpoints``
-    chronological; the random suffix makes every run's name distinct
-    without a check-then-act race, so two promotions landing in the same
-    second — including concurrent ones, which would both observe the
-    other's prefix as absent and interleave uploads into it — stage under
-    their own prefixes instead. The suffix width is fixed, so the
-    lexicographic order ``promoted_checkpoints`` relies on never breaks
-    (a growing ``-2``/``-10`` counter would sort ``-10`` before ``-2``).
-    """
-    stamp = f"osft-{datetime.now(UTC):%Y%m%d-%H%M%S}"
-    while True:
-        candidate = f"{stamp}-{_random_suffix()}"
-        if not _staged(client, bucket, checkpoint_s3_prefix(base_model, candidate)):
-            return candidate
-
-
-def _random_suffix() -> str:
-    """A fixed-width random hex suffix for a default checkpoint name."""
-    return secrets.token_hex(DEFAULT_NAME_SUFFIX_HEX // 2)
 
 
 def _list_keys(client, bucket: str, prefix: str) -> list[str]:
@@ -245,10 +215,9 @@ def promoted_checkpoints(
 
     Promoted means staged by ``sync_checkpoint``: the completion marker is
     present, so the checkpoint passed the eval gate. Names are returned
-    oldest-first and must sort chronologically — the default
-    ``sync_checkpoint`` name is a UTC timestamp with a fixed-width random
-    suffix, so it does by construction; explicitly named checkpoints must
-    preserve that property.
+    oldest-first; per-run names that start with a UTC stamp
+    (``osft-YYYYMMDD-HHMMSS``, as the notebook instructs) sort
+    chronologically by construction.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)

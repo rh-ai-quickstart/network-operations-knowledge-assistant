@@ -1,7 +1,5 @@
 """Checkpoint promotion tests (FakeS3Client + fake registry, no network)."""
 
-import re
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -312,31 +310,20 @@ def test_sync_checks_gate_before_staging(tmp_path):
     assert client.objects == {}
 
 
-DEFAULT_NAME_URL = re.compile(
-    rf"^s3://{BUCKET}/models/{BASE_MODEL}/osft/osft-\d{{8}}-\d{{6}}-[0-9a-f]{{4}}$"
-)
-
-FROZEN_STAMP = "osft-20261201-093000"
-
-
-class FrozenDatetime:
-    """Stand-in for datetime that pins now() to one wall-clock second."""
-
-    @staticmethod
-    def now(tz):
-        return datetime(2026, 12, 1, 9, 30, 0, tzinfo=tz)
-
-
-def test_sync_default_checkpoint_name_is_timestamped_and_unique_per_run(tmp_path, monkeypatch):
-    """Two runs never share a prefix: run two is not mistaken for a re-staging
-    of run one and silently skipped (the chain would freeze at run one)."""
+def test_sync_default_name_is_the_directory_name(tmp_path, monkeypatch):
+    """Two runs stage from their own directories (never mistaken for a
+    re-staging of each other — the chain does not freeze at run one), and a
+    retry of the same directory takes the already-staged path with
+    registration re-attempted (a failed registration must not strand the
+    checkpoint)."""
     client = FakeS3Client()
     client.buckets.add(BUCKET)
     registrations: list = []
     fake_registry(registrations, monkeypatch)
 
+    run_one = make_checkpoint(tmp_path, "run-one")
     first = sync_checkpoint(
-        checkpoint_dir=make_checkpoint(tmp_path, "run-one"),
+        checkpoint_dir=run_one,
         lineage=make_lineage(),
         gate_report=make_report(),
         settings=make_settings(),
@@ -349,54 +336,22 @@ def test_sync_default_checkpoint_name_is_timestamped_and_unique_per_run(tmp_path
         settings=make_settings(),
         client=client,
     )
-
-    assert set(first) != set(second)
-    for s3_url in set(first) | set(second):
-        assert DEFAULT_NAME_URL.match(s3_url), s3_url
-    assert len(registrations) == 2
-    # Both runs are promoted, oldest-first.
-    names = promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client)
-    assert len(names) == 2
-    assert names == sorted(names)
-
-
-def test_sync_default_name_survives_a_same_second_collision(tmp_path, monkeypatch):
-    """Two promotions in the same wall-clock second must not share a prefix:
-    the second draws a fresh random suffix and still stages and registers
-    (sharing one would freeze the incremental chain at the first run —
-    the second run's weights would never be uploaded). Deterministic: the
-    clock and the suffix draws are pinned, and the first candidate is
-    pre-staged so the retry loop is guaranteed to run."""
-    monkeypatch.setattr(checkpoint_sync, "datetime", FrozenDatetime)
-    suffixes = iter(["aa01", "aa02"])
-    monkeypatch.setattr(checkpoint_sync, "_random_suffix", lambda: next(suffixes))
-    client = FakeS3Client()
-    client.buckets.add(BUCKET)
-    # An earlier promotion already claimed the first candidate name.
-    stage_checkpoint(client, f"{FROZEN_STAMP}-aa01")
-    registrations: list = []
-    fake_registry(registrations, monkeypatch)
-    checkpoint = make_checkpoint(tmp_path)
-
-    results = sync_checkpoint(
-        checkpoint_dir=checkpoint,
+    retry = sync_checkpoint(
+        checkpoint_dir=run_one,
         lineage=make_lineage(),
         gate_report=make_report(),
         settings=make_settings(),
         client=client,
     )
 
-    expected_url = f"s3://{BUCKET}/models/{BASE_MODEL}/osft/{FROZEN_STAMP}-aa02"
-    assert results == {expected_url: str(checkpoint)}
-    assert registrations[0][1] == expected_url
-    assert f"models/{BASE_MODEL}/osft/{FROZEN_STAMP}-aa02/model.safetensors" in {
-        key for _bucket, key in client.upload_calls
-    }
-    # The suffixed names still sort chronologically in the chain.
-    assert promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client) == [
-        f"{FROZEN_STAMP}-aa01",
-        f"{FROZEN_STAMP}-aa02",
-    ]
+    run_one_url = f"s3://{BUCKET}/models/{BASE_MODEL}/osft/run-one"
+    assert set(first) == set(retry) == {run_one_url}
+    assert set(second) == {f"s3://{BUCKET}/models/{BASE_MODEL}/osft/run-two"}
+    assert retry[run_one_url] == "(already staged)"
+    assert len(registrations) == 3  # both runs, plus the retry's re-attempt
+    # Both runs are promoted, oldest-first.
+    names = promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client)
+    assert names == ["run-one", "run-two"]
 
 
 def test_promoted_checkpoints_follows_s3_pagination():
@@ -443,7 +398,9 @@ def test_sync_skip_check_sees_the_marker_across_pages(tmp_path, monkeypatch):
     )
 
     assert client.upload_calls == []
-    assert registrations == []
+    # The skip path still attempts registration (idempotent by source
+    # inside _register_mlflow; the monkeypatch records the attempt).
+    assert [source for _lineage, source, _score in registrations] == [f"s3://{BUCKET}/{PREFIX}"]
     assert results == {f"s3://{BUCKET}/{PREFIX}": "(already staged)"}
 
 
