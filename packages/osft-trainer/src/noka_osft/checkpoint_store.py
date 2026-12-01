@@ -59,7 +59,24 @@ class UploadResult:
 
 
 def checkpoint_s3_prefix(base_model: str, checkpoint_name: str) -> str:
-    """S3 key prefix for a raw trained checkpoint (not the gated prefix)."""
+    """S3 key prefix for a raw trained checkpoint (not the gated prefix).
+
+    ``checkpoint_name`` becomes the LAST segment of the prefix, and the
+    upload's stale-key sweep deletes everything under it. An empty name
+    (the ``--output-dir .`` fallback) widens the boundary to every
+    checkpoint of the base model; a ``/`` inside the name shifts it so
+    the sweep no longer recognizes the prefix's own marker. Both would
+    delete the wrong objects and still exit 0 — refuse here, at the
+    single choke point the preflight, the upload, and the marker probe
+    all go through.
+    """
+    if not checkpoint_name or checkpoint_name in {".", ".."} or set(checkpoint_name) & {"/", "\\"}:
+        raise CheckpointUploadError(
+            f"invalid checkpoint name {checkpoint_name!r}: the name becomes the S3 "
+            "prefix segment checkpoints/<base>/<name> — an empty or path-like "
+            "name would delete sibling checkpoints in the stale-key sweep; "
+            "use a plain name (chart: osft.checkpointName / env: CHECKPOINT_NAME)"
+        )
     prefix = os.environ.get(CHECKPOINT_S3_PREFIX_ENV, DEFAULT_CHECKPOINT_S3_PREFIX)
     return f"{prefix}/{_sanitize(base_model)}/{checkpoint_name}"
 
@@ -162,7 +179,11 @@ def upload_checkpoint(
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
     checkpoint_dir = Path(checkpoint_dir)
-    checkpoint_name = checkpoint_name or checkpoint_dir.name
+    # Only None falls back to the dir name: an explicit "" (the
+    # --output-dir . case) must reach checkpoint_s3_prefix and be
+    # refused there, not be silently replaced.
+    if checkpoint_name is None:
+        checkpoint_name = checkpoint_dir.name
     files = sorted(path for path in checkpoint_dir.rglob("*") if path.is_file())
     if not files:
         raise CheckpointUploadError(f"checkpoint directory is missing or empty: {checkpoint_dir}")

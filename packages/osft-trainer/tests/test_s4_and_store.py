@@ -135,6 +135,19 @@ def test_checkpoint_prefix_env_override(monkeypatch):
     assert checkpoint_s3_prefix("m", "r") == "raw-checkpoints/m/r"
 
 
+def test_checkpoint_prefix_refuses_empty_or_path_like_names():
+    # The name becomes the prefix's LAST segment, and the upload's
+    # stale-key sweep deletes everything under it: "" (the --output-dir
+    # . fallback) widens the boundary to every checkpoint of the base
+    # model, and a "/" inside the name shifts it so the sweep no longer
+    # recognizes the prefix's own marker — both delete the wrong
+    # objects and still exit 0. Validated at the single choke point the
+    # preflight, the marker probe, and the upload all go through.
+    for name in ("", ".", "..", "model-1/", "/absolute", "a/b", "a\\b"):
+        with pytest.raises(CheckpointUploadError, match="invalid checkpoint name"):
+            checkpoint_s3_prefix("openai/gpt-oss-20b", name)
+
+
 def test_upload_checkpoint_writes_all_files_then_marker(tmp_path):
     checkpoint = tmp_path / "model"
     (checkpoint / "sub").mkdir(parents=True)
@@ -323,6 +336,51 @@ def test_uploaded_checkpoint_uri_none_when_prefix_absent():
 def test_upload_checkpoint_empty_dir_is_an_error(tmp_path):
     with pytest.raises(CheckpointUploadError, match="missing or empty"):
         upload_checkpoint(tmp_path, "m", settings=settings(), client=FakeS3Client())
+
+
+def test_upload_checkpoint_refuses_trailing_slash_name_before_any_delete(tmp_path):
+    # Regression of the round-6 review's destructive repro: with
+    # CHECKPOINT_NAME="model-1/" the marker key carried a double slash
+    # and never matched, the preflight passed, and the stale sweep
+    # deleted the completed model-1 checkpoint INCLUDING its marker —
+    # then the fresh run uploaded to unreachable model-1// keys with
+    # uploaded=True. The name validation must refuse before any of that.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    completed = [
+        "checkpoints/m/model-1/model.safetensors",
+        "checkpoints/m/model-1/" + COMPLETE_MARKER,
+    ]
+    client = FakeS3Client(existing_keys=completed)
+
+    with pytest.raises(CheckpointUploadError, match="invalid checkpoint name"):
+        upload_checkpoint(checkpoint, "m", "model-1/", settings=settings(), client=client)
+
+    assert client.deletes == []  # the completed checkpoint is untouched
+    assert client.uploads == []
+    assert all(key in client.existing_keys for key in completed)
+
+
+def test_upload_checkpoint_refuses_empty_name_before_any_delete(tmp_path):
+    # --output-dir . resolves the name to "": the sweep boundary would
+    # become checkpoints/<base>/ and delete EVERY sibling checkpoint of
+    # the base model. Also refused before any S3 traffic.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    siblings = [
+        "checkpoints/m/run-1/" + COMPLETE_MARKER,
+        "checkpoints/m/run-1/model.safetensors",
+    ]
+    client = FakeS3Client(existing_keys=siblings)
+
+    with pytest.raises(CheckpointUploadError, match="invalid checkpoint name"):
+        upload_checkpoint(checkpoint, "m", "", settings=settings(), client=client)
+
+    assert client.deletes == []
+    assert client.uploads == []
+    assert all(key in client.existing_keys for key in siblings)
 
 
 # ─── checkpoint download (incremental refresh, GAP-05) ──────────────

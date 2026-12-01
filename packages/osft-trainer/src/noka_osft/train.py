@@ -124,9 +124,11 @@ def _resolve_model_source(config: TrainConfig) -> str | Path:
     if not resume:
         return config.base_model
     if resume.startswith("s3://"):
-        # The temp dir outlives this function (the model holds it open);
-        # in-cluster the pod's emptyDir reclaims it on exit, and locally
-        # a stale dir is a few GB, not lost state.
+        # mkdtemp, not TemporaryDirectory: the staged files must still
+        # exist when _build_setup loads from them, and from_pretrained
+        # may keep them mapped after loading — deleting the dir on scope
+        # exit is not safe. In-cluster the pod's emptyDir reclaims it on
+        # exit; locally a stale dir is a few GB, not lost state.
         staged = Path(tempfile.mkdtemp(prefix="noka-osft-resume-"))
         logger.info("staging resume checkpoint %s to %s", resume, staged)
         download_checkpoint(resume, staged)
@@ -245,11 +247,36 @@ def _optimizer_step(model, optimizer) -> None:
     optimizer.zero_grad()
 
 
+def _assert_finite_weights(model) -> None:
+    """No NaN/inf weights may reach the saved checkpoint.
+
+    ``_assert_finite_loss`` fires BEFORE backward(), but a finite loss
+    can still produce inf gradients (bf16 backward overflow):
+    ``clip_grad_norm_`` with ``total_norm=inf`` clamps to a zero scale,
+    inf * 0 = NaN, and the optimizer step folds NaN into the weights.
+    On the last step of the last epoch there is no further forward pass
+    to catch it — this sweep, after the adapters are merged, is the only
+    thing between NaN weights and save/upload/``_complete``/exit 0.
+    """
+    import torch
+
+    offending = [
+        name for name, parameter in model.named_parameters() if not torch.isfinite(parameter).all()
+    ]
+    if offending:
+        raise RuntimeError(
+            f"non-finite weights after training in {offending[:5]} — training diverged "
+            "(finite loss with inf gradients on the final step); refusing to save "
+            "or upload a NaN checkpoint"
+        )
+
+
 def _save_checkpoint(config: TrainConfig, setup: _TrainingSetup) -> Path:
     """Merge the adapters and write the vanilla HF checkpoint + metadata."""
     from noka_osft.osft import merge_adapters
 
     merge_adapters(setup.model)
+    _assert_finite_weights(setup.model)
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     setup.model.save_pretrained(output_dir)

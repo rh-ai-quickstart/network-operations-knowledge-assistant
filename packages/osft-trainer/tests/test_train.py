@@ -498,3 +498,93 @@ def test_run_training_refuses_non_finite_loss(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="non-finite loss"):
         run_training(config)
     assert not (tmp_path / "output" / "model").exists()  # refused before any save
+
+
+def test_run_training_refuses_path_like_checkpoint_name(tmp_path, monkeypatch):
+    # CHECKPOINT_NAME="model-1/" with S4 configured: the shifted prefix
+    # boundary would make the upload's stale sweep delete the completed
+    # model-1 checkpoint (its marker included) and exit 0 — the name
+    # validation in checkpoint_s3_prefix must refuse in the preflight,
+    # before any training.
+    for name, value in [
+        ("S4_ENDPOINT", "http://s4:7480"),
+        ("S4_ACCESS_KEY", "k"),
+        ("S4_SECRET_KEY", "s"),
+        ("S4_BUCKET", "noka-artifacts"),
+        ("CHECKPOINT_NAME", "model-1/"),
+    ]:
+        monkeypatch.setenv(name, value)
+
+    config = TrainConfig(
+        base_model="openai/gpt-oss-20b",  # never loaded: the preflight refuses first
+        train_data_path="unused.jsonl",
+        output_dir=str(tmp_path / "output" / "model"),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-2,
+    )
+    with pytest.raises(CheckpointUploadError, match="invalid checkpoint name"):
+        run_training(config)
+    assert not (tmp_path / "output" / "model").exists()  # refused before any work
+
+
+def test_run_training_refuses_empty_checkpoint_name(tmp_path, monkeypatch):
+    # --output-dir . with no CHECKPOINT_NAME env: Path(".").name == ""
+    # — the sweep boundary would widen to every checkpoint of the base
+    # model. Also refused by the preflight, before any work.
+    for name, value in [
+        ("S4_ENDPOINT", "http://s4:7480"),
+        ("S4_ACCESS_KEY", "k"),
+        ("S4_SECRET_KEY", "s"),
+        ("S4_BUCKET", "noka-artifacts"),
+    ]:
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("CHECKPOINT_NAME", raising=False)
+
+    config = TrainConfig(
+        base_model="openai/gpt-oss-20b",
+        train_data_path="unused.jsonl",
+        output_dir=".",
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-2,
+    )
+    with pytest.raises(CheckpointUploadError, match="invalid checkpoint name"):
+        run_training(config)
+
+
+def test_run_training_refuses_non_finite_weights(tmp_path, monkeypatch):
+    # The loss guard fires BEFORE backward() and is not enough: a finite
+    # loss with inf gradients (bf16 backward overflow) makes
+    # clip_grad_norm_'s scale zero, and inf * 0 = NaN lands in the
+    # weights on the FINAL optimizer step — after the last loss check,
+    # with no further forward pass to catch it. The post-merge weight
+    # sweep must refuse before any save.
+    for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
+        monkeypatch.delenv(name, raising=False)
+    base_dir = build_tiny_base_model(tmp_path)
+
+    def nan_step(model, optimizer):
+        parameter = next(model.parameters())
+        with torch.no_grad():
+            parameter.fill_(float("nan"))
+
+    monkeypatch.setattr("noka_osft.train._optimizer_step", nan_step)
+
+    config = TrainConfig(
+        base_model=str(base_dir),
+        train_data_path=str(train_data_path(tmp_path)),
+        output_dir=str(tmp_path / "output" / "model"),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        # > the 3 samples, so the ONLY optimizer step is the end-of-epoch
+        # flush: no forward pass follows the NaN landing in the weights,
+        # which is exactly the hole the sweep exists to close.
+        effective_batch_size=32,
+        learning_rate=1e-2,
+    )
+    with pytest.raises(RuntimeError, match="non-finite weights"):
+        run_training(config)
+    assert not (tmp_path / "output" / "model").exists()  # refused before any save
