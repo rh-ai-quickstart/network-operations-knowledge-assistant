@@ -210,7 +210,6 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set corpus.gsma.enabled=true > /dev/null
-<<<<<<< HEAD
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \

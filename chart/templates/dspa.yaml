@@ -17,14 +17,17 @@
 # seed/model-sync jobs use — so no extra MinIO deployment is needed.
 # Pipeline artifacts land in the shared bucket under the `pipelines`
 # basePath. Namespace footprint: enabling this has the DSPO deploy the
-# DSPA control plane into the namespace — the api-server,
-# persistenceagent, scheduledworkflow, and workflow-controller
-# deployments (each has a `deploy` flag in the CRD if the footprint
-# must shrink; mlmd is off by default) — plus the operator-managed
-# MariaDB that backs the metadata database. MariaDB is the only
-# additional stateful/backing service; object storage is external S4,
-# so no MinIO comes with it. The pipeline run UI is the OpenShift AI
-# console, not a deployment in this namespace.
+# DSPA control plane into the namespace — seven Deployments: api-server,
+# persistenceagent, scheduledworkflow, and workflow-controller (each has
+# a `deploy` flag in the CRD if the footprint must shrink), plus the
+# operator-managed MariaDB backing the metadata database and the
+# metadata-envoy/metadata-grpc pair serving it. MLMD metadata cannot be
+# turned off: it is a required DSPO component (the controller forces
+# Deploy: true when the field is omitted and rejects an explicit disable
+# with MlmdIsRequired), so this CR simply leaves it at its forced
+# default. MariaDB is the only additional stateful/backing service;
+# object storage is external S4, so no MinIO comes with it. The pipeline
+# run UI is the OpenShift AI console, not a deployment in this namespace.
 apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
 kind: DataSciencePipelineApplication
 metadata:
