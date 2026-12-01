@@ -257,6 +257,16 @@ pipelines:
   # their artifacts, keeping them clear of the corpus/, documents/,
   # models/, and sdg/ prefixes the other Jobs use.
   artifactBasePath: pipelines
+  # -- Create the run-pod RBAC (templates/pipeline-rbac.yaml): the
+  # DSPA's pipeline-runner-<name> service account gets the TrainJob/
+  # InferenceService/Deployment/Service verbs the chain's steps need,
+  # plus the platform-MLflow bindings. Set false when pre-provisioned
+  # out-of-band — same escape hatch as mlflow.rbac.create (the nightly
+  # CI namespace-admin token cannot create the ClusterRole-referencing
+  # RoleBinding; scripts/ci/setup-nightly-namespace.sh would mirror
+  # them there if the CI cluster ever runs pipelines).
+  rbac:
+    create: true
 
 # ─── OSFT fine-tuning (GAP-12) ──────────────────────────────────
 # In-cluster orthogonal-subspace fine-tuning of the served base model,

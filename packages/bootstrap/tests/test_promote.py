@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from bootstrap import checkpoint_sync
 from bootstrap.checkpoint_sync import CheckpointLineage
 from bootstrap.mlflow_registry import MlflowRegistryError
@@ -212,3 +213,57 @@ def test_promote_fails_clean_on_missing_checkpoint_dir(tmp_path, monkeypatch, ca
     assert "Traceback" not in stderr
     assert client.upload_calls == []
     assert registrations == []
+
+
+def test_promote_requires_exactly_one_checkpoint_source(tmp_path, monkeypatch):
+    """The local directory and the raw S4 prefix are mutually exclusive."""
+    gate_report = write_gate_report(tmp_path)
+    base_args = ["--gate-report", str(gate_report), "--base-model", BASE_MODEL]
+
+    with pytest.raises(SystemExit) as both:
+        promote_main(
+            [
+                str(make_checkpoint(tmp_path)),
+                "--checkpoint-s3-uri",
+                f"s3://{BUCKET}/checkpoints/x/y",
+                *base_args,
+            ]
+        )
+    with pytest.raises(SystemExit) as neither:
+        promote_main(base_args)
+
+    assert both.value.code == 2
+    assert neither.value.code == 2
+
+
+def test_promote_dispatches_s3_uri_to_prefix_seam(tmp_path, monkeypatch, capsys):
+    """``--checkpoint-s3-uri`` routes to the pipeline's S4 server-side copy."""
+    gate_report = write_gate_report(tmp_path)
+    calls: list = []
+    monkeypatch.setattr(
+        checkpoint_sync,
+        "sync_checkpoint_from_prefix",
+        lambda **kwargs: calls.append(kwargs) or {f"s3://{BUCKET}/{PREFIX}": "src"},
+    )
+    raw_uri = f"s3://{BUCKET}/checkpoints/openai_gpt-oss-20b/pipeline-r1"
+
+    exit_code = promote_main(
+        [
+            "--checkpoint-s3-uri",
+            raw_uri,
+            "--gate-report",
+            str(gate_report),
+            "--base-model",
+            BASE_MODEL,
+            "--checkpoint-name",
+            CHECKPOINT_NAME,
+        ]
+    )
+
+    assert exit_code == 0
+    assert len(calls) == 1
+    assert calls[0]["checkpoint_uri"] == raw_uri
+    assert calls[0]["checkpoint_name"] == CHECKPOINT_NAME
+    assert calls[0]["lineage"].base_model == BASE_MODEL
+    assert calls[0]["gate_report"]["passed"] is True
+    assert f"s3://{BUCKET}/{PREFIX}" in capsys.readouterr().out

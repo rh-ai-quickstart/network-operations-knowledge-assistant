@@ -42,6 +42,24 @@ data:
           api_token: {{ index .Values "ogx-ai" "models" "noka-llm" "apiToken" | default "fake" }}
           max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
           tls_verify: {{ index .Values "ogx-ai" "models" "noka-llm" "tlsVerify" | default false }}
+      {{- if .Values.pipelines.enabled }}
+      # Tuned-checkpoint provider for the fine-tuning pipeline's eval
+      # legs (APPENG-7105): the fixed-name bridge Service that the
+      # per-run eval endpoints repoint at each run's InferenceService
+      # (packages/bootstrap eval_endpoints.py). Inert outside a pipeline
+      # run — nothing selects it unless a BFF sets
+      # OGX_MODEL=noka-llm-tuned/<id> (the per-run eval BFF does).
+      # Remote providers are lazy: no connection is made to the (often
+      # nonexistent) bridge until a request routes through it. Same
+      # max_tokens budget as noka-llm: it serves the same model, tuned.
+      - provider_id: noka-llm-tuned
+        provider_type: remote::vllm
+        config:
+          base_url: http://noka-tuned-llm:80/v1
+          api_token: fake
+          max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
+          tls_verify: false
+      {{- end }}
       - provider_id: sentence-transformers
         provider_type: inline::sentence-transformers
       vector_io:

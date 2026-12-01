@@ -39,6 +39,20 @@ spec:
   apiServer:
     # The Iris sample pipeline is demo noise in a purpose-built namespace.
     enableSamplePipeline: false
+    # Kubernetes-native pipeline store: Pipeline/PipelineVersion CRs
+    # (rendered by templates/pipeline.yaml from the compiled manifest)
+    # instead of the api-server's database — the versioned-artifact
+    # packaging for the fine-tuning chain (APPENG-7105). Runs are
+    # submitted via the kfp REST API against the operator-created
+    # ds-pipeline Route.
+    pipelineStore: kubernetes
+    # The Route is cluster-visible; OAuth delegates every API request's
+    # authn/authz to the Kubernetes token (TokenReview/
+    # SubjectAccessReview) — the trigger token needs pipeline RBAC, and
+    # run pods talk to in-cluster resources under their own SA, not
+    # through this Route. Verified shape: the telco-agent DSPA on the
+    # shared dev cluster runs this exact combination.
+    enableOauth: true
   database:
     # Operator-managed MariaDB (the DSPA metadata store).
     mariaDB: {}

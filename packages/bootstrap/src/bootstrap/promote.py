@@ -15,12 +15,22 @@ GGUF path resolves its served model through MLflow.)
         --base-model openai/gpt-oss-20b \
         --checkpoint-name osft-$(date -u +%Y%m%d-%H%M%S)
 
-``--checkpoint-name`` defaults to the checkpoint directory's name, which
-makes retrying the same promotion idempotent (already staged → only
-registration is re-attempted) — but a second training run staged from the
-same directory (every TrainJob writes ``/output/model``) would be treated
-as that re-staging and silently skipped, so pass a fresh per-run name
-(the notebook's convention is a UTC stamp). ``--parent-checkpoint``
+The fine-tuning pipeline (APPENG-7105) promotes from the TrainJob's raw
+S4 prefix instead of a local directory — the gate report arrives as a
+pipeline artifact:
+
+    python -m bootstrap promote-checkpoint \
+        --checkpoint-s3-uri s3://<bucket>/checkpoints/<base>/<name> \
+        --gate-report <artifact>/gate.json \
+        --base-model openai/gpt-oss-20b
+
+``--checkpoint-name`` defaults to the checkpoint directory's name (local
+source) or the raw prefix's last segment (S4 source), which makes
+retrying the same promotion idempotent (already staged → only
+registration is re-attempted) — but a second training run staged from
+the same directory (every TrainJob writes ``/output/model``) would be
+treated as that re-staging and silently skipped, so pass a fresh per-run
+name (the notebook's convention is a UTC stamp). ``--parent-checkpoint``
 records the S3 URL of the checkpoint this run continued from, so the
 incremental chain is visible in the registry.
 
@@ -43,7 +53,18 @@ from bootstrap.model_sync import ModelSyncError
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="promote-checkpoint", description=__doc__)
-    parser.add_argument("checkpoint_dir", help="OSFT checkpoint directory to promote")
+    parser.add_argument(
+        "checkpoint_dir",
+        nargs="?",
+        help="OSFT checkpoint directory to promote (local source)",
+    )
+    parser.add_argument(
+        "--checkpoint-s3-uri",
+        default=None,
+        help="raw S4 prefix of the checkpoint to promote (s3://bucket/"
+        "checkpoints/<base>/<name> — the pipeline's TrainJob output); "
+        "promoted via S4 server-side copy, no local staging",
+    )
     parser.add_argument(
         "--gate-report",
         required=True,
@@ -82,6 +103,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if bool(args.checkpoint_dir) == bool(args.checkpoint_s3_uri):
+        parser.error(
+            "give exactly one checkpoint source: the positional directory or --checkpoint-s3-uri"
+        )
+
     lineage = CheckpointLineage(
         base_model=args.base_model,
         training_data=args.training_data,
@@ -90,12 +116,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         report = load_gate_report(args.gate_report)
-        results = sync_checkpoint(
-            checkpoint_dir=args.checkpoint_dir,
-            lineage=lineage,
-            gate_report=report,
-            checkpoint_name=args.checkpoint_name,
-        )
+        if args.checkpoint_s3_uri:
+            from bootstrap.checkpoint_sync import sync_checkpoint_from_prefix
+
+            results = sync_checkpoint_from_prefix(
+                checkpoint_uri=args.checkpoint_s3_uri,
+                lineage=lineage,
+                gate_report=report,
+                checkpoint_name=args.checkpoint_name,
+            )
+        else:
+            results = sync_checkpoint(
+                checkpoint_dir=args.checkpoint_dir,
+                lineage=lineage,
+                gate_report=report,
+                checkpoint_name=args.checkpoint_name,
+            )
     except CheckpointGateError as error:
         print(f"promotion refused: {error}", file=sys.stderr)
         return 1

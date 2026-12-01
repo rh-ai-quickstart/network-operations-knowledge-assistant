@@ -256,3 +256,154 @@ def resolve_training_base(
         source=f"s3://{settings.bucket}/{checkpoint_s3_prefix(base_model, latest)}",
         incremental=True,
     )
+
+
+# ─── Raw-prefix promotion seam (GAP-14, APPENG-7105) ───────────────────
+#
+# The in-cluster TrainJob uploads its checkpoint to the RAW S4 prefix
+# (checkpoints/<sanitized-base>/<name>, written by the trainer — see
+# noka_osft.checkpoint_store, the upload-side twin of these helpers; both
+# images need the logic, so it is deliberately mirrored rather than
+# imported). The pipeline consumes that prefix without a local
+# checkpoint directory: the eval endpoint fetches it for serving, and
+# promotion stages it to the gated serving prefix with an S4 server-side
+# copy.
+
+
+def parse_s3_uri(uri: str) -> tuple[str, str]:
+    """(bucket, key-prefix) of an s3:// URI, without the scheme."""
+    if not uri.startswith("s3://"):
+        raise ModelSyncError(f"not an s3:// URI: {uri}")
+    bucket, _, prefix = uri.removeprefix("s3://").partition("/")
+    if not bucket or not prefix:
+        raise ModelSyncError(f"s3:// URI must name a bucket and a prefix: {uri}")
+    return bucket, prefix.rstrip("/")
+
+
+def raw_checkpoint_prefix(base_model: str, checkpoint_name: str) -> str:
+    """Raw S4 key prefix a TrainJob uploads to (mirrors the trainer's layout).
+
+    The base model is sanitized to a single path segment on the raw side
+    (``openai/gpt-oss-20b`` -> ``openai_gpt-oss-20b``) but NOT on the
+    gated side (``models/openai/gpt-oss-20b/osft/...``) — each prefix
+    keeps the convention its writer established.
+    """
+    return f"checkpoints/{base_model.replace('/', '_')}/{checkpoint_name}"
+
+
+def _list_keys_bounded(client, bucket: str, prefix: str) -> set[str]:
+    """Keys strictly under ``prefix/`` (slash boundary), following pagination.
+
+    S3 prefixes are raw string matches, so a listing of
+    ``checkpoints/base/pipeline-1`` also returns ``pipeline-10``-style
+    siblings; the boundary filter keeps marker checks and copies from
+    leaking them in (same reasoning as noka_osft.checkpoint_store).
+    """
+    boundary = prefix.rstrip("/") + "/"
+    keys: set[str] = set()
+    request: dict = {"Bucket": bucket, "Prefix": prefix}
+    while True:
+        page = client.list_objects_v2(**request)
+        keys.update(
+            entry["Key"] for entry in page.get("Contents", []) if entry["Key"].startswith(boundary)
+        )
+        if not page.get("IsTruncated"):
+            return keys
+        request["ContinuationToken"] = page["NextContinuationToken"]
+
+
+def fetch_checkpoint(
+    checkpoint_uri: str,
+    destination_dir: str | Path,
+    settings: S4Settings | None = None,
+    client=None,
+) -> Path:
+    """Materialize a raw-prefix checkpoint into ``destination_dir``.
+
+    Serves the pipeline's eval endpoint (the InferenceService
+    initContainer): the gate must score the checkpoint the TrainJob just
+    produced, so the fetch refuses a prefix without the completion
+    marker (partial upload) exactly like the trainer's own
+    ``download_checkpoint``. The marker itself is upload bookkeeping and
+    is not written. Returns ``destination_dir``.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    bucket, prefix = parse_s3_uri(checkpoint_uri)
+    keys = _list_keys_bounded(client, bucket, prefix)
+    marker_key = f"{prefix}/{COMPLETE_MARKER}"
+    if marker_key not in keys:
+        raise ModelSyncError(
+            f"no completed checkpoint at {checkpoint_uri} "
+            f"({COMPLETE_MARKER} marker missing: partial upload or wrong URI)"
+        )
+    files = sorted(key for key in keys if key != marker_key)
+    if not files:
+        raise ModelSyncError(f"checkpoint at {checkpoint_uri} has no files")
+    destination = Path(destination_dir)
+    for key in files:
+        target = destination / key.removeprefix(prefix + "/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        logger.info("downloading %s", key)
+        client.download_file(bucket, key, str(target))
+    return destination
+
+
+def sync_checkpoint_from_prefix(
+    checkpoint_uri: str,
+    lineage: CheckpointLineage,
+    gate_report: dict,
+    settings: S4Settings | None = None,
+    client=None,
+    checkpoint_name: str | None = None,
+) -> dict[str, str]:
+    """Promote a raw-prefix checkpoint (S4 server-side copy), gate-gated.
+
+    The GAP-14 seam the fine-tuning pipeline calls: the TrainJob's raw
+    ``s3://bucket/checkpoints/<base>/<name>`` prefix is copied to the
+    gated serving prefix (``models/<base>/osft/<name>``) and registered
+    with lineage — only when the gate report passed, exactly like the
+    local-directory ``sync_checkpoint``. No local staging: the pipeline's
+    promote step never holds the ~13GB of weights. Skips the copy when
+    the destination is already staged (retry-safe) but still attempts
+    registration. Returns ``{s3_url: source_uri}``.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    source_bucket, source_prefix = parse_s3_uri(checkpoint_uri)
+    checkpoint_name = checkpoint_name or source_prefix.rstrip("/").split("/")[-1]
+    evaluation_score = parse_gate_report(gate_report)
+
+    source_keys = _list_keys_bounded(client, source_bucket, source_prefix)
+    if f"{source_prefix}/{COMPLETE_MARKER}" not in source_keys:
+        raise ModelSyncError(
+            f"no completed checkpoint at {checkpoint_uri} "
+            f"({COMPLETE_MARKER} marker missing: partial upload or wrong URI)"
+        )
+
+    ensure_bucket(client, settings.bucket)
+    destination_prefix = checkpoint_s3_prefix(lineage.base_model, checkpoint_name)
+    s3_url = f"s3://{settings.bucket}/{destination_prefix}"
+
+    if _staged(client, settings.bucket, destination_prefix):
+        logger.info("checkpoint already staged in S4; ensuring registry registration")
+        _register_mlflow(lineage, s3_url, evaluation_score)
+        return {s3_url: "(already staged)"}
+
+    copied = 0
+    for key in sorted(source_keys):
+        if key == f"{source_prefix}/{COMPLETE_MARKER}":
+            continue
+        destination_key = f"{destination_prefix}/{key.removeprefix(source_prefix + '/')}"
+        client.copy_object(
+            Bucket=settings.bucket,
+            Key=destination_key,
+            CopySource={"Bucket": source_bucket, "Key": key},
+        )
+        copied += 1
+    client.put_object(
+        Bucket=settings.bucket, Key=f"{destination_prefix}/{COMPLETE_MARKER}", Body=b""
+    )
+    logger.info("checkpoint staged: %d objects at %s (source %s)", copied, s3_url, checkpoint_uri)
+    _register_mlflow(lineage, s3_url, evaluation_score)
+    return {s3_url: checkpoint_uri}

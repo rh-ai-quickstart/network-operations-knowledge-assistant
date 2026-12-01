@@ -1,0 +1,234 @@
+"""Launch and wait for the pipeline's per-run OSFT TrainJob (APPENG-7105).
+
+The chart's static TrainJob (templates/osft-trainjob.yaml) is immutable by
+name, so the fine-tuning pipeline cannot reuse it: each pipeline run
+applies its own TrainJob (``osft-train-<runId>``) with the same trainer
+spec — the manifest built here mirrors that template field-for-field, and
+the TrainingRuntime it references (``osft-trainer``) is chart-owned and
+shared by both paths.
+
+The launcher applies the TrainJob and then polls its status conditions
+until the Training Operator reports Succeeded or Failed (the wall-clock
+cap keeps a wedged run from blocking the pipeline forever). A failed
+TrainJob fails the step — the pipeline's eval and promotion steps never
+run on a checkpoint that was not fully produced.
+"""
+
+import argparse
+import json
+import logging
+import sys
+import time
+
+from bootstrap.k8s import K8sClient, K8sError
+
+logger = logging.getLogger(__name__)
+
+TRAINING_RUNTIME_NAME = "osft-trainer"
+# Training Operator JobCondition types (trainer.kubeflow.org/v1alpha1);
+# the launcher stops at the first terminal one.
+TERMINAL_CONDITIONS = ("Succeeded", "Failed")
+DEFAULT_POLL_INTERVAL_SECONDS = 30.0
+
+
+class TrainJobError(Exception):
+    """TrainJob launch or wait failed."""
+
+
+def build_trainjob_manifest(
+    run_id: str,
+    trainer_image: str,
+    base_model: str,
+    bucket: str,
+    train_data_s3_key: str,
+    checkpoint_s3_prefix: str,
+    unfreeze_rank_ratio: str,
+    epochs: int,
+    effective_batch_size: int,
+    learning_rate: str,
+    resume_from_checkpoint: str = "",
+    resources: dict | None = None,
+) -> dict:
+    """Per-run TrainJob manifest, mirroring templates/osft-trainjob.yaml.
+
+    The checkpoint name is derived from the run id (``pipeline-<runId>``)
+    so every run uploads under a fresh raw S4 prefix — the trainer refuses
+    a reused name before any GPU time is spent. S4 credentials reach the
+    trainer pod via the same s4-credentials Secret the chart path uses.
+    """
+    checkpoint_name = f"pipeline-{run_id}"
+    return {
+        "apiVersion": "trainer.kubeflow.org/v1alpha1",
+        "kind": "TrainJob",
+        "metadata": {
+            "name": f"osft-train-{run_id}",
+            "labels": {"app": "osft-train", "noka-pipeline-run": run_id},
+        },
+        "spec": {
+            "runtimeRef": {"kind": "TrainingRuntime", "name": TRAINING_RUNTIME_NAME},
+            "trainer": {
+                "image": trainer_image,
+                "command": ["python", "-m", "noka_osft.train"],
+                "args": [
+                    f"--base-model={base_model}",
+                    f"--train-data-path=s3://{bucket}/{train_data_s3_key}",
+                    "--output-dir=/scratch/output/model",
+                    f"--unfreeze-rank-ratio={unfreeze_rank_ratio}",
+                    f"--epochs={epochs}",
+                    f"--effective-batch-size={effective_batch_size}",
+                    f"--learning-rate={learning_rate}",
+                    f"--resume-from-checkpoint={resume_from_checkpoint}",
+                    # In-cluster the checkpoint MUST reach S4: without this
+                    # flag an unset S4 env would exit 0 with the checkpoint
+                    # lost to the emptyDir pod.
+                    "--upload-required",
+                ],
+                "resourcesPerNode": resources or {},
+                "env": [
+                    {"name": "HOME", "value": "/tmp"},
+                    {"name": "CHECKPOINT_NAME", "value": checkpoint_name},
+                    {"name": "CHECKPOINT_S3_PREFIX", "value": checkpoint_s3_prefix},
+                    # hf-xet's chunk cache would double-count the ~13GB
+                    # snapshot against the scratch emptyDir's sizeLimit
+                    # budget (see osft-trainingruntime.yaml).
+                    {"name": "HF_HUB_DISABLE_XET", "value": "1"},
+                    {"name": "S4_ENDPOINT", "value": "http://s4:7480"},
+                    {"name": "S4_SECURE", "value": "false"},
+                    {"name": "S4_BUCKET", "value": bucket},
+                    {
+                        "name": "S4_ACCESS_KEY",
+                        "valueFrom": {
+                            "secretKeyRef": {
+                                "name": "s4-credentials",
+                                "key": "AWS_ACCESS_KEY_ID",
+                            }
+                        },
+                    },
+                    {
+                        "name": "S4_SECRET_KEY",
+                        "valueFrom": {
+                            "secretKeyRef": {
+                                "name": "s4-credentials",
+                                "key": "AWS_SECRET_ACCESS_KEY",
+                            }
+                        },
+                    },
+                ],
+            },
+        },
+    }
+
+
+def terminal_condition(trainjob: dict) -> tuple[str, str] | None:
+    """(type, status) of the first terminal JobCondition, or None.
+
+    Conditions carry a reason string in ``message``; only the Succeeded /
+    Failed types with status True end the wait.
+    """
+    for condition in (trainjob.get("status") or {}).get("conditions") or []:
+        if condition.get("type") in TERMINAL_CONDITIONS:
+            return condition.get("type"), condition.get("status", "")
+    return None
+
+
+def launch_trainjob(
+    client: K8sClient,
+    manifest: dict,
+    timeout_seconds: float,
+    poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> dict:
+    """Apply the TrainJob and block until it reaches a terminal condition.
+
+    Returns the final TrainJob object. Raises ``TrainJobError`` on
+    timeout or a Failed condition.
+    """
+    name = manifest["metadata"]["name"]
+    client.apply(manifest)
+    logger.info("TrainJob %s applied; waiting for completion", name)
+    deadline = clock() + timeout_seconds
+    while True:
+        trainjob = client.get("TrainJob", name)
+        if trainjob is None:
+            raise TrainJobError(f"TrainJob {name} disappeared after apply")
+        condition = terminal_condition(trainjob)
+        if condition is not None:
+            condition_type, status = condition
+            if condition_type == "Succeeded" and status == "True":
+                logger.info("TrainJob %s succeeded", name)
+                return trainjob
+            raise TrainJobError(f"TrainJob {name} terminal condition: {condition_type}={status}")
+        if clock() >= deadline:
+            raise TrainJobError(
+                f"TrainJob {name} not terminal after {timeout_seconds:.0f}s; "
+                "leaving it running — delete it (oc delete trainjob "
+                f"{name}) before re-running with the same run id"
+            )
+        sleep(poll_interval_seconds)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="launch-trainjob", description="Apply and wait for the pipeline's OSFT TrainJob"
+    )
+    parser.add_argument("--run-id", required=True, help="pipeline run id (names the TrainJob)")
+    parser.add_argument("--trainer-image", required=True, help="noka-osft-trainer image reference")
+    parser.add_argument("--base-model", required=True, help="model being fine-tuned (HF id)")
+    parser.add_argument("--bucket", required=True, help="S4 bucket for data and checkpoint")
+    parser.add_argument("--train-data-s3-key", required=True, help="SDG output key in the bucket")
+    parser.add_argument(
+        "--checkpoint-s3-prefix", default="checkpoints", help="raw checkpoint prefix"
+    )
+    parser.add_argument("--unfreeze-rank-ratio", default="0.25")
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--effective-batch-size", type=int, default=32)
+    parser.add_argument("--learning-rate", default="1.0e-4")
+    parser.add_argument(
+        "--resume-from-checkpoint",
+        default="",
+        help="s3:// URI of a previously uploaded checkpoint to continue from",
+    )
+    parser.add_argument(
+        "--resources-json",
+        default="{}",
+        help="trainer resourcesPerNode as JSON (requests/limits)",
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=43200.0,
+        help="wall-clock cap for the training wait (12h default)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        resources = json.loads(args.resources_json)
+        manifest = build_trainjob_manifest(
+            run_id=args.run_id,
+            trainer_image=args.trainer_image,
+            base_model=args.base_model,
+            bucket=args.bucket,
+            train_data_s3_key=args.train_data_s3_key,
+            checkpoint_s3_prefix=args.checkpoint_s3_prefix,
+            unfreeze_rank_ratio=args.unfreeze_rank_ratio,
+            epochs=args.epochs,
+            effective_batch_size=args.effective_batch_size,
+            learning_rate=args.learning_rate,
+            resume_from_checkpoint=args.resume_from_checkpoint,
+            resources=resources,
+        )
+        launch_trainjob(K8sClient(), manifest, args.timeout_seconds)
+    except (K8sError, TrainJobError, ValueError) as error:
+        print(f"train step failed: {error}", file=sys.stderr)
+        return 1
+    checkpoint_name = f"pipeline-{args.run_id}"
+    print(
+        f"checkpoint uploaded: s3://{args.bucket}/{args.checkpoint_s3_prefix}/"
+        f"{args.base_model.replace('/', '_')}/{checkpoint_name}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

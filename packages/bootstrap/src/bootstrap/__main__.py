@@ -17,27 +17,46 @@ Commands:
                          vLLM teacher and write sdg/sdg_output.jsonl to S4
                          (VLLM_API_BASE / SDG_WAIT_SECONDS env knobs)
     sync-model           mirror the model-cache PVC snapshot into S4 (GPU path)
+    fetch-checkpoint URI DIR
+                         materialize a raw-prefix checkpoint from S4 into
+                         DIR (the pipeline eval endpoint's initContainer;
+                         refuses a prefix without the completion marker)
     promote-checkpoint   stage + register an OSFT checkpoint, but only
                          when its eval gate report passed (GAP-14);
                          flags: --gate-report --base-model
                          [--training-data --training-samples]
+                         [--checkpoint-s3-uri (pipeline: promote from the
+                         TrainJob's raw S4 prefix)]
+    launch-trainjob      apply the pipeline's per-run OSFT TrainJob and
+                         wait for completion (flag-rich, parsed by
+                         bootstrap.trainjob)
+    eval-endpoints       stand up / tear down the pipeline's per-run eval
+                         endpoints (tuned-model InferenceService + bridge
+                         Service + per-run BFF; flag-rich, parsed by
+                         bootstrap.eval_endpoints)
 """
 
 import logging
 import sys
 
 from bootstrap.artifacts import fetch_artifacts
+from bootstrap.checkpoint_sync import fetch_checkpoint
+from bootstrap.eval_endpoints import main as eval_endpoints_main
 from bootstrap.gsma_fetch import fetch_gsma
 from bootstrap.model_sync import sync_model
 from bootstrap.promote import main as promote_main
 from bootstrap.s4 import DOCUMENTS_S3_PREFIX
 from bootstrap.sdg_run import run_sdg
 from bootstrap.seed_corpus import seed_corpus
+from bootstrap.trainjob import main as trainjob_main
 from bootstrap.upload_corpus import upload_corpus
 
 COMMANDS = (
+    "eval-endpoints",
     "fetch-artifacts",
+    "fetch-checkpoint",
     "fetch-gsma",
+    "launch-trainjob",
     "promote-checkpoint",
     "run-sdg",
     "seed-corpus",
@@ -45,8 +64,14 @@ COMMANDS = (
     "upload-corpus",
     "upload-documents",
 )
-# Commands taking exactly one positional argument.
-ARG_COMMANDS = {"upload-documents"}
+# Commands taking positional arguments: command -> count.
+ARG_COMMANDS = {"fetch-checkpoint": 2, "upload-documents": 1}
+# Flag-rich commands: parsed by their own argparse modules.
+COMMAND_PARSERS = {
+    "eval-endpoints": eval_endpoints_main,
+    "launch-trainjob": trainjob_main,
+    "promote-checkpoint": promote_main,
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,10 +79,9 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     command, args = (argv[0], argv[1:]) if argv else ("", [])
-    if command == "promote-checkpoint":
-        # Flag-rich command: parsed by its own argparse in bootstrap.promote.
-        return promote_main(args)
-    expected = 1 if command in ARG_COMMANDS else 0
+    if command in COMMAND_PARSERS:
+        return COMMAND_PARSERS[command](args)
+    expected = ARG_COMMANDS.get(command, 0)
     if command not in COMMANDS or len(args) != expected:
         usage = f"usage: python -m bootstrap <command> [args]\ncommands: {', '.join(COMMANDS)}"
         print(usage, file=sys.stderr)
@@ -65,6 +89,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if command == "fetch-artifacts":
         results = fetch_artifacts()
+    elif command == "fetch-checkpoint":
+        checkpoint_dir = fetch_checkpoint(args[0], args[1])
+        print(f"{args[0]} -> {checkpoint_dir}")
+        return 0
     elif command == "fetch-gsma":
         results = fetch_gsma()
     elif command == "run-sdg":

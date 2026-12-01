@@ -1,0 +1,429 @@
+apiVersion: pipelines.kubeflow.org/v2beta1
+kind: Pipeline
+metadata:
+  name: noka-fine-tuning
+  namespace: noka-ofridman
+spec:
+  description: SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + promotion
+    gate -> MLflow registry promotion
+  displayName: NOKA fine-tuning chain
+---
+apiVersion: pipelines.kubeflow.org/v2beta1
+kind: PipelineVersion
+metadata:
+  name: noka-fine-tuning-0.1.0
+  namespace: noka-ofridman
+spec:
+  description: SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + promotion
+    gate -> MLflow registry promotion
+  displayName: noka-fine-tuning-0.1.0
+  pipelineName: noka-fine-tuning
+  pipelineSpec:
+    components:
+      comp-eval-endpoints-down:
+        executorLabel: exec-eval-endpoints-down
+      comp-eval-endpoints-up:
+        executorLabel: exec-eval-endpoints-up
+      comp-evals:
+        executorLabel: exec-evals
+        outputDefinitions:
+          artifacts:
+            gate_report:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+      comp-exit-handler-1:
+        dag:
+          tasks:
+            eval-endpoints-up:
+              cachingOptions: {}
+              componentRef:
+                name: comp-eval-endpoints-up
+              dependentTasks:
+              - osft-train
+              taskInfo:
+                name: eval-endpoints-up
+            evals:
+              cachingOptions: {}
+              componentRef:
+                name: comp-evals
+              dependentTasks:
+              - eval-endpoints-up
+              taskInfo:
+                name: evals
+            osft-train:
+              cachingOptions: {}
+              componentRef:
+                name: comp-osft-train
+              dependentTasks:
+              - sdg
+              inputs:
+                parameters:
+                  effective_batch_size:
+                    componentInputParameter: pipelinechannel--effective_batch_size
+                  epochs:
+                    componentInputParameter: pipelinechannel--epochs
+                  learning_rate:
+                    componentInputParameter: pipelinechannel--learning_rate
+                  unfreeze_rank_ratio:
+                    componentInputParameter: pipelinechannel--unfreeze_rank_ratio
+              taskInfo:
+                name: osft-train
+            promote:
+              cachingOptions: {}
+              componentRef:
+                name: comp-promote
+              dependentTasks:
+              - evals
+              inputs:
+                artifacts:
+                  gate_report:
+                    taskOutputArtifact:
+                      outputArtifactKey: gate_report
+                      producerTask: evals
+              taskInfo:
+                name: promote
+            sdg:
+              cachingOptions: {}
+              componentRef:
+                name: comp-sdg
+              taskInfo:
+                name: sdg
+        inputDefinitions:
+          parameters:
+            pipelinechannel--effective_batch_size:
+              parameterType: NUMBER_INTEGER
+            pipelinechannel--epochs:
+              parameterType: NUMBER_INTEGER
+            pipelinechannel--learning_rate:
+              parameterType: STRING
+            pipelinechannel--unfreeze_rank_ratio:
+              parameterType: STRING
+      comp-osft-train:
+        executorLabel: exec-osft-train
+        inputDefinitions:
+          parameters:
+            effective_batch_size:
+              defaultValue: 32.0
+              isOptional: true
+              parameterType: NUMBER_INTEGER
+            epochs:
+              defaultValue: 3.0
+              isOptional: true
+              parameterType: NUMBER_INTEGER
+            learning_rate:
+              defaultValue: '1.0e-4'
+              isOptional: true
+              parameterType: STRING
+            unfreeze_rank_ratio:
+              defaultValue: '0.25'
+              isOptional: true
+              parameterType: STRING
+      comp-promote:
+        executorLabel: exec-promote
+        inputDefinitions:
+          artifacts:
+            gate_report:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+      comp-sdg:
+        executorLabel: exec-sdg
+    deploymentSpec:
+      executors:
+        exec-eval-endpoints-down:
+          container:
+            args:
+            - --run-id
+            - '{{$.pipeline_job_uuid}}'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - down
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-eval-endpoints-up:
+          container:
+            args:
+            - --run-id
+            - '{{$.pipeline_job_uuid}}'
+            - --base-model
+            - openai/gpt-oss-20b
+            - --checkpoint-s3-uri
+            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-{{$.pipeline_job_uuid}}
+            - --bucket
+            - noka-artifacts
+            - --bootstrap-image
+            - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+            - --vllm-image
+            - vllm/vllm-openai:v0.11.1
+            - --bff-image
+            - quay.io/rh-ai-quickstart/noka-bff:0.1.0
+            - --vector-store-name
+            - noc-corpus
+            - --vllm-args-json
+            - '["--tool-call-parser", "openai", "--enable-auto-tool-choice", "--max-model-len",
+              "8192"]'
+            - --resources-json
+            - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
+              "memory": "12Gi"}}'
+            - --tolerations-json
+            - '[]'
+            - --wait-seconds
+            - '1800.0'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - up
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-evals:
+          container:
+            command:
+            - /bin/sh
+            - -c
+            - 'set -e
+
+              cd /app
+
+              echo "== lm-eval (telecom MCQ, tuned checkpoint) =="
+
+              BASE_URL="$MODEL_URL" MODEL_NAME="$MODEL_NAME"   OUTPUT_DIR=eval-results/lm-eval-tuned
+              ./run_lm_eval.sh
+
+              echo "== RAGAS (RAG quality, tuned checkpoint) =="
+
+              evals-ragas   --bff-url "$1"   --questions /app/ragas/noc_questions.jsonl   --output
+              eval-results/ragas.json
+
+              echo "== Log gating metrics to MLflow =="
+
+              evals-mlflow-log   --lm-eval eval-results/lm-eval-tuned/results.json   --ragas
+              eval-results/ragas.json   --experiment "$MLFLOW_EXPERIMENT"   --run-name
+              "evals-$2"
+
+              echo "== Promotion gate (tuned checkpoint) =="
+
+              evals-gate   --experiment "$MLFLOW_EXPERIMENT"   --run-name "evals-$2"   --output
+              "$3"
+
+              '
+            - --
+            - http://noka-eval-bff-{{$.pipeline_job_uuid}}:8000
+            - '{{$.pipeline_job_uuid}}'
+            - '{{$.outputs.artifacts[''gate_report''].path}}'
+            env:
+            - name: MODEL_URL
+              value: http://noka-tuned-llm
+            - name: MODEL_NAME
+              value: openai/gpt-oss-20b
+            - name: EVAL_MODEL_API_URL
+              value: http://noka-tuned-llm/v1
+            - name: EVAL_MODEL_NAME
+              value: openai/gpt-oss-20b
+            - name: LM_EVAL_CMD
+              value: lm_eval
+            - name: HF_HOME
+              value: /app/hf-cache
+            - name: MLFLOW_TRACKING_URI
+              value: https://mlflow.redhat-ods-applications.svc:8443
+            - name: MLFLOW_WORKSPACE
+              value: noka-ofridman
+            - name: MLFLOW_EXPERIMENT
+              value: noka-evals
+            - name: MLFLOW_CA_FILE
+              value: /etc/mlflow-ca/service-ca.crt
+            image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
+        exec-osft-train:
+          container:
+            args:
+            - --run-id
+            - '{{$.pipeline_job_uuid}}'
+            - --trainer-image
+            - quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0
+            - --base-model
+            - openai/gpt-oss-20b
+            - --bucket
+            - noka-artifacts
+            - --train-data-s3-key
+            - sdg/sdg_output.jsonl
+            - --checkpoint-s3-prefix
+            - checkpoints
+            - --unfreeze-rank-ratio
+            - '{{$.inputs.parameters[''unfreeze_rank_ratio'']}}'
+            - --epochs
+            - '{{$.inputs.parameters[''epochs'']}}'
+            - --effective-batch-size
+            - '{{$.inputs.parameters[''effective_batch_size'']}}'
+            - --learning-rate
+            - '{{$.inputs.parameters[''learning_rate'']}}'
+            - --resources-json
+            - '{"requests": {"cpu": "8", "memory": "48Gi", "nvidia.com/gpu": "1"},
+              "limits": {"cpu": "8", "memory": "64Gi", "nvidia.com/gpu": "1"}}'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - launch-trainjob
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-promote:
+          container:
+            args:
+            - --checkpoint-s3-uri
+            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-{{$.pipeline_job_uuid}}
+            - --gate-report
+            - '{{$.inputs.artifacts[''gate_report''].path}}'
+            - --base-model
+            - openai/gpt-oss-20b
+            - --checkpoint-name
+            - pipeline-{{$.pipeline_job_uuid}}
+            - --training-data
+            - s3://noka-artifacts/sdg/sdg_output.jsonl
+            command:
+            - python
+            - -m
+            - bootstrap
+            - promote-checkpoint
+            env:
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            - name: MLFLOW_TRACKING_URI
+              value: https://mlflow.redhat-ods-applications.svc:8443
+            - name: MLFLOW_WORKSPACE
+              value: noka-ofridman
+            - name: MLFLOW_EXPERIMENT
+              value: noka-evals
+            - name: MLFLOW_CA_FILE
+              value: /etc/mlflow-ca/service-ca.crt
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-sdg:
+          container:
+            command:
+            - python
+            - -m
+            - bootstrap
+            - run-sdg
+            env:
+            - name: VLLM_API_BASE
+              value: http://sdg-teacher:80/v1
+            - name: TEACHER_MODEL
+              value: openai/gpt-oss-120b
+            - name: SDG_WAIT_SECONDS
+              value: '3600'
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+    pipelineInfo:
+      description: SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + promotion
+        gate -> MLflow registry promotion
+      displayName: NOKA fine-tuning chain
+      name: noka-fine-tuning
+    root:
+      dag:
+        tasks:
+          eval-endpoints-down:
+            cachingOptions: {}
+            componentRef:
+              name: comp-eval-endpoints-down
+            dependentTasks:
+            - exit-handler-1
+            taskInfo:
+              name: eval-endpoints-down
+            triggerPolicy:
+              strategy: ALL_UPSTREAM_TASKS_COMPLETED
+          exit-handler-1:
+            componentRef:
+              name: comp-exit-handler-1
+            inputs:
+              parameters:
+                pipelinechannel--effective_batch_size:
+                  componentInputParameter: effective_batch_size
+                pipelinechannel--epochs:
+                  componentInputParameter: epochs
+                pipelinechannel--learning_rate:
+                  componentInputParameter: learning_rate
+                pipelinechannel--unfreeze_rank_ratio:
+                  componentInputParameter: unfreeze_rank_ratio
+            taskInfo:
+              name: exit-handler-1
+      inputDefinitions:
+        parameters:
+          effective_batch_size:
+            defaultValue: 32.0
+            isOptional: true
+            parameterType: NUMBER_INTEGER
+          epochs:
+            defaultValue: 3.0
+            isOptional: true
+            parameterType: NUMBER_INTEGER
+          learning_rate:
+            defaultValue: '1.0e-4'
+            isOptional: true
+            parameterType: STRING
+          unfreeze_rank_ratio:
+            defaultValue: '0.25'
+            isOptional: true
+            parameterType: STRING
+    schemaVersion: 2.1.0
+    sdkVersion: kfp-2.18.2
+  platformSpec:
+    platforms:
+      kubernetes:
+        deploymentSpec:
+          executors:
+            exec-eval-endpoints-up:
+              activeDeadlineSeconds: '7200'
+            exec-evals:
+              activeDeadlineSeconds: '14400'
+              configMapAsVolume:
+              - configMapName: openshift-service-ca.crt
+                configMapNameParameter:
+                  runtimeValue:
+                    constant: openshift-service-ca.crt
+                mountPath: /etc/mlflow-ca
+                optional: false
+            exec-osft-train:
+              activeDeadlineSeconds: '43200'
+            exec-promote:
+              activeDeadlineSeconds: '1800'
+              configMapAsVolume:
+              - configMapName: openshift-service-ca.crt
+                configMapNameParameter:
+                  runtimeValue:
+                    constant: openshift-service-ca.crt
+                mountPath: /etc/mlflow-ca
+                optional: false
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials
+            exec-sdg:
+              activeDeadlineSeconds: '14400'
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials

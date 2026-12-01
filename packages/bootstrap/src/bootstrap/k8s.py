@@ -1,0 +1,154 @@
+"""Minimal Kubernetes API client for the fine-tuning pipeline steps.
+
+The pipeline's orchestration steps (``launch-trainjob``, ``eval-endpoints``,
+``promote-checkpoint``) run in pods with the standard service-account
+projection: API server from KUBERNETES_SERVICE_HOST/_PORT, bearer token and
+CA from /var/run/secrets/kubernetes.io/serviceaccount/. Off-cluster
+overrides for local experimentation: K8S_API_URL, K8S_TOKEN, K8S_CA_FILE,
+K8S_NAMESPACE.
+
+Only the operations the chain needs — server-side apply (create or
+update), get, delete — for exactly the kinds the chain manages. No CRD
+discovery: kind -> (group, version, plural) is an explicit table, so an
+unsupported kind is a loud build-time error, not a silent 404. Follows
+the mlflow_registry.py conventions (stdlib-shaped errors, per-connection
+CA) but uses requests, already a bootstrap dependency.
+"""
+
+import json
+import os
+from pathlib import Path
+
+import requests
+
+SA_TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+SA_CA_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+SA_NAMESPACE_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+FIELD_MANAGER = "noka-bootstrap"
+REQUEST_TIMEOUT_SECONDS = 30.0
+
+# (group, version, plural) per managed kind; group "" is core v1.
+KIND_API = {
+    "ConfigMap": ("", "v1", "configmaps"),
+    "Deployment": ("apps", "v1", "deployments"),
+    "InferenceService": ("serving.kserve.io", "v1beta1", "inferenceservices"),
+    "Service": ("", "v1", "services"),
+    "TrainJob": ("trainer.kubeflow.org", "v1alpha1", "trainjobs"),
+}
+
+
+class K8sError(Exception):
+    """Kubernetes API request failed (non-2xx beyond tolerated, or transport)."""
+
+
+class K8sClient:
+    """Authenticated client for one namespace of the cluster API."""
+
+    def __init__(
+        self,
+        api_url: str | None = None,
+        token: str | None = None,
+        ca_file: str | None = None,
+        namespace: str | None = None,
+    ) -> None:
+        host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
+        port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+        self.api_url = (
+            api_url or os.environ.get("K8S_API_URL") or f"https://{host}:{port}"
+        ).rstrip("/")
+        self.token = token or os.environ.get("K8S_TOKEN") or _read_file(SA_TOKEN_FILE)
+        self.ca_file = ca_file or os.environ.get("K8S_CA_FILE") or str(SA_CA_FILE)
+        self.namespace = (
+            namespace or os.environ.get("K8S_NAMESPACE") or _read_file(SA_NAMESPACE_FILE)
+        )
+        if not (self.api_url and self.token and self.namespace):
+            raise K8sError(
+                "Kubernetes API address, token, and namespace are all required "
+                "(in-cluster service-account projection, or K8S_API_URL/K8S_TOKEN/"
+                "K8S_NAMESPACE)"
+            )
+
+    def apply(self, manifest: dict) -> dict:
+        """Create or update one object via server-side apply; returns it.
+
+        The manifest must carry apiVersion, kind, and metadata.name. JSON
+        is valid apply-patch YAML, so the manifest is sent as-is.
+        """
+        kind = manifest.get("kind")
+        name = (manifest.get("metadata") or {}).get("name")
+        if kind not in KIND_API:
+            raise K8sError(f"unsupported kind for apply: {kind!r}")
+        if not name:
+            raise K8sError(f"{kind} manifest has no metadata.name")
+        response = self._request(
+            "POST",
+            self._url(kind, name),
+            params={"fieldManager": FIELD_MANAGER, "force": "true"},
+            headers={"Content-Type": "application/apply-patch+yaml"},
+            body=manifest,
+        )
+        return response
+
+    def get(self, kind: str, name: str) -> dict | None:
+        """One object as raw JSON, or None when it does not exist."""
+        self._check_kind(kind)
+        return self._request("GET", self._url(kind, name), tolerated_codes=(404,))
+
+    def delete(self, kind: str, name: str) -> bool:
+        """Delete one object; True when deleted, False when already gone."""
+        self._check_kind(kind)
+        self._request("DELETE", self._url(kind, name), tolerated_codes=(404,))
+        return True
+
+    def _url(self, kind: str, name: str) -> str:
+        group, version, plural = KIND_API[kind]
+        resource_root = (
+            f"{self.api_url}/api/{version}"
+            if not group
+            else f"{self.api_url}/apis/{group}/{version}"
+        )
+        return f"{resource_root}/namespaces/{self.namespace}/{plural}/{name}"
+
+    def _check_kind(self, kind: str) -> None:
+        if kind not in KIND_API:
+            raise K8sError(f"unsupported kind: {kind!r}")
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        params: dict | None = None,
+        headers: dict | None = None,
+        body: dict | None = None,
+        tolerated_codes: tuple[int, ...] = (),
+    ) -> dict | None:
+        request = requests.Request(
+            method,
+            url,
+            params=params,
+            headers={**(headers or {}), "Authorization": f"Bearer {self.token}"},
+            data=json.dumps(body).encode() if body is not None else None,
+        )
+        try:
+            response = requests.Session().send(
+                request.prepare(),
+                timeout=REQUEST_TIMEOUT_SECONDS,
+                verify=self.ca_file if Path(self.ca_file).is_file() else True,
+            )
+        except requests.RequestException as error:
+            raise K8sError(f"Kubernetes API unreachable for {method} {url}: {error}") from error
+        if response.status_code in tolerated_codes:
+            return None
+        if not response.ok:
+            raise K8sError(
+                f"Kubernetes API {method} {url} failed: HTTP {response.status_code} "
+                f"{response.text[:500]}"
+            )
+        return response.json() if response.content else {}
+
+
+def _read_file(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
