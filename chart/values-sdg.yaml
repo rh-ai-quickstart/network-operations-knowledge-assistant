@@ -13,7 +13,9 @@ llm-service:
   # The model-cache PVC is shared by gpt-oss-20b (~13GB) and the teacher:
   # gpt-oss-120b is ~60GB of MXFP4 safetensors, so the base 30Gi cannot
   # hold both snapshots and the teacher's download would fill the volume.
-  # 100Gi covers both with headroom (PVC expansion on upgrade is allowed).
+  # 100Gi covers both with headroom (shrinking later is not possible, and
+  # growing again on upgrade only works if the default StorageClass has
+  # allowVolumeExpansion: true).
   modelCache:
     size: 100Gi
   models:
@@ -44,11 +46,15 @@ llm-service:
         - --download-dir
         - /model-cache
       # GPU nodes on the target cluster carry NoSchedule taints keyed by
-      # instance family (g5-gpu = A10G 24GB, g6e-gpu = L40S 48GB). Only
-      # the L40S family (and the generic nvidia.com/gpu taint every GPU
-      # node carries) is tolerated: a g5 A10G node cannot serve the
-      # teacher even with the two-GPU request above (2 × 24GB < 60GB of
-      # weights), so landing there would only crash-loop the predictor.
+      # instance family (g5-gpu = A10G 24GB, g6e-gpu = L40S 48GB) plus the
+      # generic nvidia.com/gpu taint every GPU node carries; tolerating
+      # the generic one is what admits this pod onto GPU nodes at all.
+      # NOTE: placement is NOT enforced by the chart — there is no
+      # nodeSelector or affinity here, and the generic nvidia.com/gpu
+      # toleration also admits g5 A10G nodes, where 2 x 24GB cannot hold
+      # the ~60GB teacher weights and the predictor would crash-loop.
+      # If the cluster's GPU nodes carry a family/instance-type label,
+      # add a nodeSelector to actually pin L40S placement.
       tolerations:
         - key: nvidia.com/gpu
           effect: NoSchedule

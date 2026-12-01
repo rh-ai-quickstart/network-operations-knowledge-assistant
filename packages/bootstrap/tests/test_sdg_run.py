@@ -32,13 +32,14 @@ SEED_ROWS = [
 
 
 class _FakeModels:
-    def __init__(self, healthy: bool) -> None:
+    def __init__(self, healthy: bool, fail_probes: int = 0) -> None:
         self.healthy = healthy
+        self.fail_probes = fail_probes
         self.probes = 0
 
     def list(self) -> list:
         self.probes += 1
-        if not self.healthy:
+        if not self.healthy or self.probes <= self.fail_probes:
             raise RuntimeError("connection refused")
         return [{"id": "gpt-oss-120b"}]
 
@@ -46,8 +47,8 @@ class _FakeModels:
 class FakeTeacher:
     """OpenAI-compatible teacher double (models.list() is the health probe)."""
 
-    def __init__(self, healthy: bool = True) -> None:
-        self.models = _FakeModels(healthy)
+    def __init__(self, healthy: bool = True, fail_probes: int = 0) -> None:
+        self.models = _FakeModels(healthy, fail_probes)
         self.base_url = "http://teacher-test:80/v1"
 
 
@@ -71,14 +72,17 @@ def make_client(seed_rows: list[dict] | None = None) -> FakeS3Client:
 
 
 def fake_run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
-    """Double of _run_flows: one generated row per seed row per flow."""
+    """Double of _run_flows: one generated row per seed row per flow.
+
+    Rows carry the generated columns the real flows output (question /
+    response), which run_sdg's content guard validates."""
     assert teacher.models.probes >= 1  # the runner probed the teacher first
     flow_a = [
-        {"instruction": f"summarize {i}", "completion": "summary"} for i, _ in enumerate(seed_rows)
+        {"question": f"summarize {i}", "response": "summary"} for i, _ in enumerate(seed_rows)
     ]
     return {
         "flow-a.yaml": flow_a,
-        "flow-b.yaml": [{"instruction": "qa", "completion": "answer"}],
+        "flow-b.yaml": [{"question": "qa", "response": "answer"}],
     }
 
 
@@ -96,8 +100,8 @@ def test_run_sdg_writes_concatenated_output_to_s4():
     output = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode("utf-8")
     rows = [json.loads(line) for line in output.splitlines()]
     assert len(rows) == len(SEED_ROWS) + 1
-    assert rows[0] == {"instruction": "summarize 0", "completion": "summary"}
-    assert rows[-1] == {"instruction": "qa", "completion": "answer"}
+    assert rows[0] == {"question": "summarize 0", "response": "summary"}
+    assert rows[-1] == {"question": "qa", "response": "answer"}
 
 
 def test_run_sdg_raises_when_the_seed_dataset_is_missing():
@@ -169,7 +173,7 @@ def test_run_sdg_refuses_to_overwrite_when_one_flow_generates_zero_rows():
             client=client,
             teacher=FakeTeacher(),
             run_flows=lambda seed_rows, teacher: {
-                "flow-a.yaml": [{"instruction": "qa", "completion": "answer"}],
+                "flow-a.yaml": [{"question": "qa", "response": "answer"}],
                 "flow-b.yaml": [],
             },
         )
@@ -177,6 +181,78 @@ def test_run_sdg_refuses_to_overwrite_when_one_flow_generates_zero_rows():
     assert client.put_calls == []
     previous = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode("utf-8")
     assert "previous good output" in previous
+
+
+def test_run_sdg_refuses_to_overwrite_when_rows_have_empty_completions():
+    """The zero-row guard is not enough: sdg_hub 0.9.3's response
+    extractor downgrades a None teacher response to "" with only a
+    warning, so a flow can return non-empty rows whose generated columns
+    are blank. Those must fail the run, not train the OSFT step on empty
+    strings."""
+    client = make_client(SEED_ROWS)
+    client._put(
+        BUCKET,
+        SDG_OUTPUT_S3_KEY,
+        b'{"question": "previous good output", "response": "answer"}\n',
+    )
+
+    with pytest.raises(
+        SdgError,
+        match=r"blank question/response in: flow-b\.yaml \(2 of 2 rows\)",
+    ):
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=FakeTeacher(),
+            run_flows=lambda seed_rows, teacher: {
+                "flow-a.yaml": [{"question": "qa", "response": "answer"}],
+                "flow-b.yaml": [
+                    {"question": "q", "response": ""},  # extractor downgraded None
+                    {"question": "   ", "response": "a"},  # whitespace-only
+                ],
+            },
+        )
+    # The previous good output is untouched.
+    assert client.put_calls == []
+    previous = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode("utf-8")
+    assert "previous good output" in previous
+
+
+def test_run_sdg_retries_until_the_teacher_becomes_healthy(monkeypatch):
+    """The normal production path: the first probes fail (vLLM is still
+    downloading weights) and a later one succeeds — the runner must sleep
+    and retry, not raise on first failure."""
+    import bootstrap.sdg_run as sdg_run
+
+    monkeypatch.setattr(sdg_run, "POLL_INTERVAL_SECONDS", 0)
+    client = make_client(SEED_ROWS)
+    teacher = FakeTeacher(fail_probes=3)
+
+    results = run_sdg(
+        settings=make_settings(),
+        client=client,
+        teacher=teacher,
+        run_flows=fake_run_flows,
+    )
+
+    # Three failed probes retried, the fourth succeeded.
+    assert teacher.models.probes == 4
+    assert results == {"flow-a.yaml": len(SEED_ROWS), "flow-b.yaml": 1}
+    assert (BUCKET, SDG_OUTPUT_S3_KEY) in client.objects
+
+
+def test_run_sdg_names_the_line_of_a_malformed_seed_row():
+    client = make_client()
+    client._put(BUCKET, FT_DATASET_KEY, b'{"document": "ok"}\n{not json}\n')
+
+    with pytest.raises(SdgError, match=r"malformed JSON.*line 2"):
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=FakeTeacher(),
+            run_flows=fake_run_flows,
+        )
+    assert (BUCKET, SDG_OUTPUT_S3_KEY) not in client.objects
 
 
 # ─── Real sdg_hub (installed via make setup's --extra sdg) ─────────────

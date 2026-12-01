@@ -79,13 +79,19 @@ ICL_EXAMPLE = {
     "icl_query_2": "Which AMF queue indicator accompanies high CPU during a registration storm?",
     "icl_query_3": "What reject cause code do retrying UEs carry during a registration storm?",
 }
+# Generated columns every knowledge-infusion flow outputs (see the flows'
+# output_columns) and the OSFT trainer consumes: a row whose question or
+# response is blank means the teacher's completion failed response parsing
+# (sdg_hub 0.9.3's LLMResponseExtractorBlock downgrades a None response to
+# "" with only a warning), which would silently poison the training set.
+REQUIRED_GENERATED_COLUMNS = ("question", "response")
 # How long to wait for the teacher to pass /models before giving up.
 DEFAULT_WAIT_TIMEOUT_SECONDS = 1800
 POLL_INTERVAL_SECONDS = 10
 
 
 class SdgError(Exception):
-    """SDG run failed (missing seed dataset, unhealthy teacher, empty output)."""
+    """SDG run failed (missing seed dataset, unhealthy teacher, empty/degenerate output)."""
 
 
 def run_sdg(
@@ -120,6 +126,19 @@ def run_sdg(
             f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
             f"with a partial SDG output (zero rows from: {', '.join(empty_flows)})"
         )
+    degenerate_flows = []
+    for flow_name, flow_rows in generated.items():
+        degenerate_rows = _degenerate_row_count(flow_rows)
+        if degenerate_rows:
+            degenerate_flows.append(f"{flow_name} ({degenerate_rows} of {len(flow_rows)} rows)")
+    if degenerate_flows:
+        # Rows with blank question/response look like healthy counts but
+        # train on empty strings (see REQUIRED_GENERATED_COLUMNS).
+        raise SdgError(
+            f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
+            f"with degenerate SDG output (blank {'/'.join(REQUIRED_GENERATED_COLUMNS)} "
+            f"in: {', '.join(degenerate_flows)})"
+        )
     rows = [row for flow_rows in generated.values() for row in flow_rows]
     body = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
     client.put_object(Bucket=settings.bucket, Key=SDG_OUTPUT_S3_KEY, Body=body)
@@ -142,11 +161,35 @@ def _read_seed_rows(client, bucket: str) -> list[dict]:
             f"cannot read the FT dataset s3://{bucket}/{FT_DATASET_S3_KEY} "
             "(run 'python -m bootstrap seed-corpus' first)"
         ) from error
-    rows = [json.loads(line) for line in body.decode().splitlines() if line.strip()]
+    rows = []
+    for line_number, line in enumerate(body.decode().splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError as error:
+            raise SdgError(
+                f"malformed JSON in s3://{bucket}/{FT_DATASET_S3_KEY} "
+                f"at line {line_number}: {error.msg}"
+            ) from error
     if not rows:
         raise SdgError(f"FT dataset s3://{bucket}/{FT_DATASET_S3_KEY} is empty")
     logger.info("loaded %d FT dataset rows", len(rows))
     return rows
+
+
+def _degenerate_row_count(flow_rows: list[dict]) -> int:
+    """Rows whose generated columns are missing or blank (see REQUIRED_GENERATED_COLUMNS)."""
+    return sum(
+        1
+        for row in flow_rows
+        if any(not _has_content(row, column) for column in REQUIRED_GENERATED_COLUMNS)
+    )
+
+
+def _has_content(row: dict, column: str) -> bool:
+    value = row.get(column)
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _wait_for_teacher(teacher, timeout_seconds: int | None = None) -> None:
@@ -165,7 +208,7 @@ def _wait_for_teacher(teacher, timeout_seconds: int | None = None) -> None:
                     f"teacher not ready after {timeout_seconds}s "
                     f"({os.environ.get(TEACHER_API_BASE_ENV, DEFAULT_TEACHER_API_BASE)}): {error}"
                 ) from error
-            logger.info("waiting for teacher model ...")
+            logger.info("waiting for teacher model ... (%s)", error)
             time.sleep(POLL_INTERVAL_SECONDS)
 
 

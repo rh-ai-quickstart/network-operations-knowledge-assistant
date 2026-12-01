@@ -265,12 +265,15 @@ deploy: helm-dep
 	@$(MAKE) --no-print-directory deploy-notes
 
 ## deploy-sdg: deploy the GPU+SDG path (gpt-oss-120b teacher + SDG Job).
-## Helm waits synchronously on post-install hooks, and the SDG job's
-## budget is activeDeadlineSeconds=14400 (4h) on top of the teacher's
-## weight download, so the default 30m timeout would report the release
-## FAILED while the job is still running — and the next deploy would kill
-## the still-running job (before-hook-creation) and restart from zero.
-## This target passes a timeout that covers the job's full budget.
+## Helm waits synchronously on post-install hooks. The SDG job's budget
+## is activeDeadlineSeconds=14400 (4h), and the teacher's weight download
+## happens INSIDE that budget (the job polls the teacher for up to
+## sdg.waitSeconds=1800 before generating), so a healthy run can
+## legitimately take hours. The default 30m timeout would report the
+## release FAILED while the job is still running — and the next same-tag
+## redeploy would then kill the still-running job (before-hook-creation)
+## and restart from zero. This target passes a timeout covering the job's
+## full budget plus margin.
 deploy-sdg:
 	$(MAKE) deploy SERVING_DEVICE=gpu HELM_TIMEOUT=$(SDG_HELM_TIMEOUT) \
 		HELM_SET="$(HELM_SET) -f chart/values-sdg.yaml"
