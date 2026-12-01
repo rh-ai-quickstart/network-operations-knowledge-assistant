@@ -29,6 +29,10 @@ spec:
   # One attempt: an eval run is expensive, and a transient failure is
   # better re-triggered deliberately (bump runId) than retried blindly.
   backoffLimit: 0
+  # Wall-clock cap: a wedged leg (hang, not fail) is killed here so the
+  # Job flips to Failed — the condition make evals-in-cluster waits on —
+  # instead of running forever. Keep make's EVAL_JOB_WAIT above this.
+  activeDeadlineSeconds: {{ .Values.evals.job.activeDeadlineSeconds }}
   template:
     metadata:
       labels:

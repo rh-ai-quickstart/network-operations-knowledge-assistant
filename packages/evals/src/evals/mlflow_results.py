@@ -47,9 +47,10 @@ FINISHED_RUN_FILTER = "attributes.status = 'FINISHED'"
 class MlflowResultsError(Exception):
     """MLflow results request failed (missing experiment/run, non-2xx, transport).
 
-    ``error_code`` carries the server's MLflow error code when the failure
-    was a structured MLflow error response (e.g. RESOURCE_DOES_NOT_EXIST),
-    so callers can branch on it instead of string-matching the message.
+    ``error_code`` carries the MLflow error code for "not found" outcomes —
+    parsed from a structured MLflow error response, or synthesized when a
+    200 body lacks the expected experiment — so callers can branch on it
+    instead of string-matching the message.
     """
 
     def __init__(self, message: str, error_code: str | None = None) -> None:
@@ -122,7 +123,15 @@ class MlflowEvalsClient:
         experiment = response.get("experiment") or {}
         experiment_id = experiment.get("experiment_id")
         if not experiment_id:
-            raise MlflowResultsError(f"MLflow experiment not found: {experiment_name!r}")
+            # HTTP 200 with no experiment body is the other not-found
+            # dialect (some MLflow fronts normalize 404s into it). Carry
+            # RESOURCE_DOES_NOT_EXIST so _get_or_create_experiment's
+            # create path is reachable for this dialect too, not just
+            # the structured-404 one.
+            raise MlflowResultsError(
+                f"MLflow experiment not found: {experiment_name!r}",
+                error_code=RESOURCE_DOES_NOT_EXIST,
+            )
         return experiment_id
 
     def log_finished_run(

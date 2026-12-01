@@ -59,6 +59,11 @@ CHAT_SMOKE_TIMEOUT ?= 300
 # -- Guardrails smoke budget (seconds); the checks are pattern-only, so
 # this only bounds a hung port-forward or an unresponsive server.
 GUARDRAILS_SMOKE_TIMEOUT ?= 30
+# -- How long make evals-in-cluster waits for the eval Job to reach a
+# terminal condition (Complete or Failed). Keep above the Job's
+# evals.job.activeDeadlineSeconds so a wedged leg flips the Job to Failed
+# (its deadline fires first) and the wait reports it, not a timeout.
+EVAL_JOB_WAIT ?= 125m
 
 
 PY_PACKAGES := packages/api packages/bootstrap packages/evals packages/osft-trainer
@@ -399,10 +404,26 @@ evals-in-cluster: helm-dep
 		--namespace $(NAMESPACE) --reuse-values \
 		--set evals.job.enabled=true --set evals.job.runId=$$run_id; \
 	echo "Waiting for in-cluster eval job evals-$$run_id (gate verdict = job status)..."; \
-	oc wait --for=condition=complete --timeout=120m job/evals-$$run_id -n $(NAMESPACE) \
-		|| { echo "eval job did not complete (gate failed or legs errored) — see: oc logs -n $(NAMESPACE) job/evals-$$run_id"; exit 1; }; \
-	echo "Gate PASSED. Report:"; \
-	oc logs -n $(NAMESPACE) job/evals-$$run_id | tail -n 25
+	oc wait --for=condition=complete --timeout=$(EVAL_JOB_WAIT) job/evals-$$run_id -n $(NAMESPACE) & \
+		complete_wait=$$!; \
+	oc wait --for=condition=failed --timeout=$(EVAL_JOB_WAIT) job/evals-$$run_id -n $(NAMESPACE) & \
+		failed_wait=$$!; \
+	wait -n || true; \
+	kill $$complete_wait $$failed_wait 2>/dev/null || true; \
+	complete=$$(oc get job/evals-$$run_id -n $(NAMESPACE) \
+		-o jsonpath='{.status.conditions[?(@.type=="Complete")].status}'); \
+	failed=$$(oc get job/evals-$$run_id -n $(NAMESPACE) \
+		-o jsonpath='{.status.conditions[?(@.type=="Failed")].status}'); \
+	if [ "$$complete" = "True" ]; then \
+		echo "Gate PASSED. Report:"; \
+		oc logs -n $(NAMESPACE) job/evals-$$run_id | tail -n 25; \
+	elif [ "$$failed" = "True" ]; then \
+		echo "Gate FAILED (composite below threshold or a leg errored) — see: oc logs -n $(NAMESPACE) job/evals-$$run_id"; \
+		exit 1; \
+	else \
+		echo "eval job neither completed nor failed within $(EVAL_JOB_WAIT) — see: oc logs -n $(NAMESPACE) job/evals-$$run_id"; \
+		exit 1; \
+	fi
 
 ## dev-compose: full local stack via podman-compose (CPU path)
 dev-compose:

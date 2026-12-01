@@ -49,6 +49,19 @@ def test_gate_metrics_from_files_mirrors_file_mode_inputs(result_files):
     assert ragas_scores == load_ragas_scores(str(ragas))
 
 
+def test_gate_metrics_from_files_applies_acc_key_precedence(tmp_path):
+    # lm-eval 0.4.x can emit both "acc,none" and "acc" for one task;
+    # the LM_EVAL_ACC_KEYS order must win regardless of JSON key order.
+    # (The round-trip test can't catch a precedence regression: both
+    # sides of the round trip share that order.)
+    lm_eval = tmp_path / "lm-eval.json"
+    lm_eval.write_text(json.dumps({"results": {"telecom_qa": {"acc": 0.6, "acc,none": 0.8}}}))
+    ragas = tmp_path / "ragas.json"
+    ragas.write_text(json.dumps({name: 0.75 for name in RAGAS_METRICS}))
+    metrics = gate_metrics_from_files(str(lm_eval), str(ragas))
+    assert metrics["telecom_qa/acc"] == pytest.approx(0.8)
+
+
 def test_gate_metrics_from_files_requires_task_accuracy(tmp_path):
     lm_eval = tmp_path / "lm-eval.json"
     lm_eval.write_text(json.dumps({"results": {"telecom_qa": {"f1": 0.5}}}))
@@ -76,7 +89,7 @@ def make_client(handler) -> MlflowEvalsClient:
     )
 
 
-def log_handler(seen, *, experiment_exists=True):
+def log_handler(seen, *, experiment_exists=True, not_found_dialect="http404"):
     """Handler answering the four write-side calls, recording requests."""
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -86,6 +99,9 @@ def log_handler(seen, *, experiment_exists=True):
             assert request.method == "GET"
             if experiment_exists:
                 return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+            if not_found_dialect == "empty200":
+                # Some MLflow fronts normalize 404s into 200 + empty body.
+                return httpx.Response(200, json={})
             return httpx.Response(
                 404, json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "no such"}
             )
@@ -124,11 +140,14 @@ def test_log_finished_run_creates_logs_and_finishes():
         assert request.headers["X-MLFLOW-WORKSPACE"] == "noka"
 
 
-def test_log_finished_run_creates_missing_experiment():
+@pytest.mark.parametrize("not_found_dialect", ["http404", "empty200"])
+def test_log_finished_run_creates_missing_experiment(not_found_dialect):
+    # Both not-found dialects _experiment_id handles — a structured 404 and
+    # a 200 with no experiment body — must reach the create path.
     seen: list[httpx.Request] = []
-    run_id = make_client(log_handler(seen, experiment_exists=False)).log_finished_run(
-        "noka-evals", METRICS
-    )
+    run_id = make_client(
+        log_handler(seen, experiment_exists=False, not_found_dialect=not_found_dialect)
+    ).log_finished_run("noka-evals", METRICS)
     assert run_id == RUN_ID
     create_experiment = [
         request for request in seen if request.url.path.endswith("/experiments/create")

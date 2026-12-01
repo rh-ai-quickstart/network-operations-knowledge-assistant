@@ -366,6 +366,10 @@ evals:
     # -- MLflow experiment the gating run is logged to; the same name
     # `evals-gate --experiment` consumes.
     experimentName: noka-evals
+    # -- Wall-clock budget (seconds) for one eval run; a wedged leg is
+    # killed here so the Job flips to Failed. Keep make's EVAL_JOB_WAIT
+    # above this (it is 125m).
+    activeDeadlineSeconds: 7200
     resources:
       requests:
         cpu: 500m
