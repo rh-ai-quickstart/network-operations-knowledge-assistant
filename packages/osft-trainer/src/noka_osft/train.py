@@ -103,14 +103,10 @@ def run_training(config: TrainConfig) -> Path:
         config.effective_batch_size,
     )
 
+    # No pad-token fallback: the training loop uses a micro-batch of one
+    # (no padding), so tokenizer.pad_token is never read. Revisit when
+    # real batching exists.
     tokenizer = AutoTokenizer.from_pretrained(config.base_model)
-    if tokenizer.pad_token is None:
-        if tokenizer.eos_token is None:
-            raise ValueError(
-                f"tokenizer for {config.base_model} has neither pad nor eos token; "
-                "cannot batch variable-length samples"
-            )
-        tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForCausalLM.from_pretrained(config.base_model, torch_dtype="auto")
 
     attach_adapters(model, config.unfreeze_rank_ratio, config.seed)
@@ -187,7 +183,7 @@ def run_training(config: TrainConfig) -> Path:
 
 
 def tokenize_sample(tokenizer, sample: ChatSample) -> dict:
-    """One sample as padded-ready lists: input_ids and prompt-masked labels.
+    """One sample as id lists: input_ids and prompt-masked labels.
 
     Labels carry IGNORE_LABEL for every prompt token, so the loss trains
     only on the assistant completion. When the tokenizer's chat template
@@ -221,7 +217,7 @@ def tokenize_sample(tokenizer, sample: ChatSample) -> dict:
 
 
 def loss_for_sample(model, example: dict, device=None):
-    """Per-sample cross-entropy (micro-batch of one, padded by the model)."""
+    """Per-sample cross-entropy (micro-batch of one, no padding)."""
     import torch
 
     input_ids = torch.tensor([example["input_ids"]], dtype=torch.long, device=device)

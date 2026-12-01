@@ -1,8 +1,9 @@
 """Training-data source resolution: local path or s3:// URI.
 
 The chart passes an ``s3://`` URI (the SDG output in S4, fetched with the
-S4 credentials the TrainJob mounts); a local path keeps the trainer
-runnable from a Workbench against a downloaded file.
+S4 credentials from the ``S4_*`` env vars the chart sets on the TrainJob);
+a local path keeps the trainer runnable from a Workbench against a
+downloaded file.
 """
 
 import logging

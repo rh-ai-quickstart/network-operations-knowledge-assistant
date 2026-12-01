@@ -116,6 +116,21 @@ def test_tokenization_masks_prompt_tokens(tmp_path):
     assert trainable, "assistant tokens must be trainable"
     assert trainable == example["input_ids"][-len(trainable) :]
 
+    # System-prompt branch: the system turn is part of the prompt, so it
+    # must be masked like the user turn (longer masked prefix, still no
+    # fallback).
+    def masked_prefix_length(tokenized):
+        return next(index for index, label in enumerate(tokenized["labels"]) if label != -100)
+
+    with_system = tokenize_sample(
+        tokenizer,
+        ChatSample(
+            user="alarm site down", assistant="check power ok", system="you are a NOC agent"
+        ),
+    )
+    assert with_system["full_loss_fallback"] is False
+    assert masked_prefix_length(with_system) > masked_prefix_length(example)
+
 
 def test_tokenization_falls_back_to_full_sequence_loss(tmp_path):
     # Template whose full rendering is not an extension of the prompt
@@ -172,6 +187,43 @@ def test_run_training_produces_hf_checkpoint(tmp_path, monkeypatch):
     # checkpoint loads as a plain model and its weights actually moved.
     after = AutoModelForCausalLM.from_pretrained(output_dir)
     assert not torch.equal(after.model.layers[0].self_attn.q_proj.weight, before_weight)
+
+
+def test_run_training_flushes_accumulated_gradient_at_epoch_end(tmp_path, monkeypatch):
+    # Fewer samples than effective_batch_size (the chart default is 32;
+    # an early hand-curated sdg_output.jsonl can be smaller — GAP-11):
+    # the end-of-epoch flush is the ONLY optimizer step of the epoch.
+    # Without the `step == len(order)` clause B never updates, the merged
+    # checkpoint is byte-identical to the base model, and the run still
+    # exits 0 (and would upload the useless checkpoint).
+    for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
+        monkeypatch.delenv(name, raising=False)
+    base_dir = build_tiny_base_model(tmp_path)
+    output_dir = tmp_path / "output" / "model"
+
+    from transformers import AutoModelForCausalLM
+
+    before_weight = (
+        AutoModelForCausalLM.from_pretrained(base_dir)
+        .model.layers[0]
+        .self_attn.q_proj.weight.clone()
+    )
+
+    config = TrainConfig(
+        base_model=str(base_dir),
+        train_data_path=str(train_data_path(tmp_path)),
+        output_dir=str(output_dir),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=32,  # > the 3 samples: no modulo flush ever fires
+        learning_rate=1e-2,
+    )
+    run_training(config)
+
+    after_weight = (
+        AutoModelForCausalLM.from_pretrained(output_dir).model.layers[0].self_attn.q_proj.weight
+    )
+    assert not torch.equal(after_weight, before_weight)
 
 
 def test_run_training_counts_full_sequence_fallback_in_metadata(tmp_path, monkeypatch):

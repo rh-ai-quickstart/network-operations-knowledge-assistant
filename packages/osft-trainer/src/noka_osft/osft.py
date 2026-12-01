@@ -16,21 +16,25 @@ restores the plain ``nn.Linear`` modules, so ``save_pretrained`` emits a
 vanilla HF checkpoint (no adapter classes, safetensors weights).
 """
 
+import logging
+
 import torch
 from torch import nn
 
-# Attention/MLP projection names across llama-family architectures
-# (llama, mistral, and gpt-oss all use these). lm_head and embeddings are
-# deliberately not adapted.
-TARGET_SUFFIXES = (
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "o_proj",
-    "gate_proj",
-    "up_proj",
-    "down_proj",
-)
+logger = logging.getLogger(__name__)
+
+# Attention projections: shared across llama-family architectures (llama,
+# mistral, gpt-oss). MLP projections exist as nn.Linear only in DENSE
+# architectures (llama, mistral) — gpt-oss is MoE, where the experts are
+# fused 3D parameters (mlp.experts.gate_up_proj (E, H, 2I) /
+# mlp.experts.down_proj (E, I, H)), not nn.Linear, so on gpt-oss only the
+# attention projections are adapted (attach_adapters warns when that
+# happens). Adapting the fused expert parameters would need a dedicated
+# OsftLinear variant and is deliberately out of scope here. lm_head and
+# embeddings are deliberately not adapted.
+ATTENTION_SUFFIXES = ("q_proj", "k_proj", "v_proj", "o_proj")
+MLP_SUFFIXES = ("gate_proj", "up_proj", "down_proj")
+TARGET_SUFFIXES = ATTENTION_SUFFIXES + MLP_SUFFIXES
 
 
 class OsftLinear(nn.Module):
@@ -73,11 +77,11 @@ class OsftLinear(nn.Module):
 def orthogonal_rows(in_features: int, rank: int, generator: torch.Generator) -> torch.Tensor:
     """A (rank × in_features) fp32 matrix with orthonormal rows.
 
-    QR of a random Gaussian matrix; the first ``rank`` rows of R's Q are
-    orthonormal by construction. ``rank`` is clamped to the layer width
-    (ratio 1.0 on a narrow layer means full-rank, still orthonormal).
-    Always fp32 for QR numerical stability — the caller casts to the
-    base weight's dtype.
+    QR of a random Gaussian matrix; the first ``rank`` rows of Qᵀ (the
+    first ``rank`` columns of Q) are orthonormal by construction.
+    ``rank`` is clamped to the layer width (ratio 1.0 on a narrow layer
+    means full-rank, still orthonormal). Always fp32 for QR numerical
+    stability — the caller casts to the base weight's dtype.
     """
     rank = min(rank, in_features)
     gaussian = torch.randn(in_features, in_features, dtype=torch.float32, generator=generator)
@@ -96,15 +100,21 @@ def attach_adapters(model: nn.Module, unfreeze_rank_ratio: float, seed: int = 0)
     Only the ``B`` matrices remain trainable. Raises when the architecture
     exposes none of the target projections (unknown naming, or a tied
     lm_head-only model) — silently training nothing would look like a
-    successful run.
+    successful run. Warns loudly (with per-suffix match counts) when the
+    MLP suffixes match nothing: on MoE models such as gpt-oss the experts
+    are fused 3D parameters, not nn.Linear, so only the attention
+    projections are adapted — the reduced trainable surface must be
+    visible in the logs, not silent.
     """
     generator = torch.Generator().manual_seed(seed)
     model.requires_grad_(False)
     replaced = 0
+    matches: dict[str, int] = dict.fromkeys(TARGET_SUFFIXES, 0)
     for _, parent in list(model.named_modules()):
         for child_name, child in list(parent.named_children()):
             if not isinstance(child, nn.Linear) or not child_name.endswith(TARGET_SUFFIXES):
                 continue
+            matches[next(suffix for suffix in TARGET_SUFFIXES if child_name.endswith(suffix))] += 1
             rank = adapter_rank(child.in_features, child.out_features, unfreeze_rank_ratio)
             setattr(parent, child_name, OsftLinear(child, rank, generator))
             replaced += 1
@@ -112,6 +122,15 @@ def attach_adapters(model: nn.Module, unfreeze_rank_ratio: float, seed: int = 0)
         raise ValueError(
             f"no Linear modules matching {TARGET_SUFFIXES} in {type(model).__name__} — "
             "nothing to fine-tune"
+        )
+    if not any(matches[suffix] for suffix in MLP_SUFFIXES):
+        logger.warning(
+            "no Linear modules matched the MLP suffixes %s — adapting attention "
+            "projections only (per-suffix match counts: %s). On MoE models such as "
+            "gpt-oss the experts are fused 3D parameters, not nn.Linear; adapting "
+            "them is out of scope for this trainer",
+            MLP_SUFFIXES,
+            matches,
         )
     return model
 

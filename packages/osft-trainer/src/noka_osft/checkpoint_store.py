@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_CHECKPOINT_S3_PREFIX = "checkpoints"
 CHECKPOINT_S3_PREFIX_ENV = "CHECKPOINT_S3_PREFIX"
 COMPLETE_MARKER = "_complete"
+# boto3's delete_objects accepts at most 1000 keys per call.
+DELETE_OBJECTS_CHUNK = 1000
 
 
 class CheckpointUploadError(Exception):
@@ -44,11 +46,30 @@ def _sanitize(model_id: str) -> str:
 
 
 def _existing_keys(client, bucket: str, prefix: str) -> set[str]:
-    """Object keys under ``prefix`` (used for the marker checks)."""
-    return {
-        entry["Key"]
-        for entry in client.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
-    }
+    """Object keys under ``prefix`` (used for the marker checks).
+
+    Follows ``list_objects_v2`` pagination: a single page holds at most
+    1000 keys, and keys accumulate across runs under a shared base-model
+    prefix — reading one page would make the marker checks (and the
+    reused-name refusal) silently miss objects on later pages.
+    """
+    keys: set[str] = set()
+    token: str | None = None
+    while True:
+        kwargs = {"ContinuationToken": token} if token else {}
+        page = client.list_objects_v2(Bucket=bucket, Prefix=prefix, **kwargs)
+        keys.update(entry["Key"] for entry in page.get("Contents", []))
+        token = page.get("NextContinuationToken")
+        if not page.get("IsTruncated") or not token:
+            return keys
+
+
+def _delete_keys(client, bucket: str, keys: set[str]) -> None:
+    """Delete ``keys`` (chunked: delete_objects caps at 1000 per call)."""
+    ordered = sorted(keys)
+    for start in range(0, len(ordered), DELETE_OBJECTS_CHUNK):
+        chunk = ordered[start : start + DELETE_OBJECTS_CHUNK]
+        client.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": key} for key in chunk]})
 
 
 def uploaded_checkpoint_uri(
@@ -82,8 +103,14 @@ def upload_checkpoint(
     """Upload every checkpoint file to S4, marker last; return the s3:// URI.
 
     Idempotent at prefix granularity like the model-sync hook: when the
-    completion marker is already present the upload is skipped (a partial
-    upload has no marker and is re-uploaded — object writes overwrite).
+    completion marker is already present the upload is skipped. A partial
+    upload has no marker and is re-uploaded; objects left under the
+    prefix by a prior partial upload are DELETED first — object writes
+    only overwrite keys present in both runs, so without the sweep a
+    re-run with a different file set (different base model or sharding
+    layout under the same name) would leave run-1-only objects under a
+    now-``_complete`` prefix, and the prefix content would equal no
+    single checkpoint.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -98,6 +125,14 @@ def upload_checkpoint(
     if marker_key in _existing_keys(client, settings.bucket, prefix):
         logger.info("checkpoint already uploaded: s3://%s/%s", settings.bucket, prefix)
         return f"s3://{settings.bucket}/{prefix}"
+
+    new_keys = {f"{prefix}/{path.relative_to(checkpoint_dir).as_posix()}" for path in files}
+    stale_keys = _existing_keys(client, settings.bucket, prefix) - new_keys
+    if stale_keys:
+        logger.info(
+            "deleting %d stale object(s) under %s before re-upload", len(stale_keys), prefix
+        )
+        _delete_keys(client, settings.bucket, stale_keys)
 
     for path in files:
         key = f"{prefix}/{path.relative_to(checkpoint_dir).as_posix()}"

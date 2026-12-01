@@ -57,10 +57,12 @@ def test_zero_initialized_update_is_a_noop():
 
 
 def test_adapter_matches_base_weight_dtype():
-    # Production path: gpt-oss-20b loads as bf16 (torch_dtype="auto").
-    # fp32 A/B against a bf16 base crashes the first training step with
-    # "expected m1 and m2 to have the same dtype" — the adapters must
-    # be created in the base weight's dtype (QR itself stays fp32).
+    # Production path: gpt-oss-20b ships pre-quantized MXFP4. With
+    # accelerate (in the ``train`` group) and no kernels, transformers
+    # dequantizes it to bf16 at load — so the adapters must be created
+    # in the base weight's dtype: fp32 A/B against a bf16 base crashes
+    # the first training step with "expected m1 and m2 to have the same
+    # dtype". The QR itself stays fp32; only A/B are cast.
     base = nn.Linear(16, 8, dtype=torch.bfloat16)
     adapter = OsftLinear(base, 4, torch.Generator().manual_seed(0))
     assert adapter.a.dtype == torch.bfloat16
@@ -115,6 +117,26 @@ def test_attach_adapters_adapts_projections_not_lm_head():
     assert isinstance(model.q_proj, OsftLinear)
     assert isinstance(model.gate_proj, OsftLinear)
     assert not isinstance(model.lm_head, OsftLinear)
+
+
+def test_attach_adapters_warns_when_mlp_suffixes_match_nothing(caplog):
+    # The gpt-oss path: MoE experts are fused 3D parameters, not
+    # nn.Linear, so only the attention projections match. The reduced
+    # trainable surface must be logged loudly with per-suffix counts —
+    # never silent.
+    attention_only = nn.ModuleDict({"q_proj": nn.Linear(16, 16), "k_proj": nn.Linear(16, 16)})
+    with caplog.at_level("WARNING", logger="noka_osft.osft"):
+        attach_adapters(attention_only, 0.25, seed=0)
+    assert "MLP" in caplog.text
+    assert "'q_proj': 1" in caplog.text  # per-suffix match counts
+
+
+def test_attach_adapters_does_not_warn_for_dense_architectures(caplog):
+    # Dense llama/mistral-style models match MLP projections too — no
+    # warning.
+    with caplog.at_level("WARNING", logger="noka_osft.osft"):
+        attach_adapters(named_projection_model(), 0.25, seed=0)
+    assert "MLP" not in caplog.text
 
 
 def test_merge_restores_plain_linears_with_folded_update():

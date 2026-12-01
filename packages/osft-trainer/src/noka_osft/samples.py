@@ -2,12 +2,12 @@
 
 The trainer accepts the row shapes the fine-tuning chain can realistically
 produce today: OpenAI ``messages`` arrays (what SDG Hub flows that emit
-instruction/response pairs are normalized to), the classic
-``instruction``/``response`` (and ``question``/``answer``) SFT pairs, and
-the knowledge-infusion shape (``document`` + generated ``response``) the
-``sdg_output.jsonl`` rows use before any normalization step exists
-(GAP-11, SDG in-cluster, is still deferred — the notebook writes this
-shape).
+instruction/response pairs are normalized to), the classic SFT pairs
+(``instruction``/``response``, ``question``/``answer``,
+``prompt``/``completion``), and the knowledge-infusion shape
+(``document`` + generated ``response``) the ``sdg_output.jsonl`` rows use
+before any normalization step exists (GAP-11, SDG in-cluster, is still
+deferred — the notebook writes this shape).
 """
 
 import json

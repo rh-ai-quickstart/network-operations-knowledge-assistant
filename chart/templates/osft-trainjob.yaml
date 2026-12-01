@@ -67,7 +67,8 @@ spec:
       - name: CHECKPOINT_S3_PREFIX
         value: {{ .Values.osft.checkpointS3Prefix | quote }}
       # hf-xet's chunk cache would double-count the ~13GB snapshot
-      # against the ephemeral-storage limit (see model-sync.yaml).
+      # against the scratch emptyDir's sizeLimit budget (the TrainingRuntime
+      # mounts it at /scratch; see osft-trainingruntime.yaml).
       - name: HF_HUB_DISABLE_XET
         value: "1"
       {{- include "noka.s4Env" . | nindent 6 }}

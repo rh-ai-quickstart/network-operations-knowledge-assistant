@@ -16,12 +16,15 @@ python -m noka_osft.train \
 ## What it does
 
 1. Pulls the training JSONL (local path or `s3://` URI; S4 credentials
-   come from the `S4_*` env the chart mounts).
+   come from the `S4_*` env the chart sets on the TrainJob).
 2. Downloads the base model from HuggingFace (ungated for gpt-oss-20b)
    and freezes every parameter.
-3. Attaches OSFT adapters to the attention/MLP projections: a frozen
-   random-orthogonal `A` (rank =
-   `round(unfreeze_rank_ratio · min(in, out))`) and a trainable
+3. Attaches OSFT adapters to the attention projections (and, on dense
+   architectures such as llama/mistral, the MLP projections — on MoE
+   models like gpt-oss the experts are fused 3D parameters, not
+   `nn.Linear`, so only the attention projections are adapted; the
+   trainer warns when that happens): a frozen random-orthogonal `A`
+   (rank = `round(unfreeze_rank_ratio · min(in, out))`) and a trainable
    zero-initialized `B`, so the update `ΔW = BᵀA` lives in a fixed
    r-dimensional subspace of each layer's input space.
 4. Fine-tunes only the `B` matrices (AdamW, prompt-masked loss — only

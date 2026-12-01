@@ -13,24 +13,47 @@ from noka_osft.sources import read_train_data
 
 
 class FakeS3Client:
-    """Records puts/uploads; list_objects_v2 fakes the marker check."""
+    """Records puts/uploads/deletes; list_objects_v2 fakes pagination.
 
-    def __init__(self, existing_keys=()):
+    ``page_size`` mimics S3's ≤1000-keys-per-page behavior (token = the
+    index of the next key), so the pagination handling in
+    ``_existing_keys`` is actually exercised.
+    """
+
+    def __init__(self, existing_keys=(), page_size=None):
         self.existing_keys = set(existing_keys)
+        self.page_size = page_size
         self.uploads = []
+        self.deletes = []
+        self.operations = []  # ("upload"|"delete", key) in call order
         self.objects = {}
 
-    def list_objects_v2(self, Bucket, Prefix):
+    def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
         keys = [key for key in sorted(self.existing_keys) if key.startswith(Prefix)]
-        return {"Contents": [{"Key": key} for key in keys]}
+        if self.page_size is None:
+            return {"Contents": [{"Key": key} for key in keys]}
+        start = int(ContinuationToken or 0)
+        page = {"Contents": [{"Key": key} for key in keys[start : start + self.page_size]]}
+        if start + self.page_size < len(keys):
+            page["IsTruncated"] = True
+            page["NextContinuationToken"] = str(start + self.page_size)
+        return page
 
     def upload_file(self, path, bucket, key):
         self.uploads.append((bucket, key))
+        self.operations.append(("upload", key))
         self.existing_keys.add(key)
 
     def put_object(self, Bucket, Key, Body):
         self.uploads.append((Bucket, Key))
+        self.operations.append(("upload", Key))
         self.existing_keys.add(Key)
+
+    def delete_objects(self, Bucket, Delete):
+        for entry in Delete["Objects"]:
+            self.deletes.append((Bucket, entry["Key"]))
+            self.operations.append(("delete", entry["Key"]))
+            self.existing_keys.discard(entry["Key"])
 
     def get_object(self, Bucket, Key):
         class Body:
@@ -146,6 +169,54 @@ def test_upload_checkpoint_resumes_partial_upload(tmp_path):
     assert partial_key in keys
     # ...and the marker is written last.
     assert keys[-1] == "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
+    # Keys that are part of the new upload are overwritten, not deleted.
+    assert client.deletes == []
+
+
+def test_upload_checkpoint_deletes_stale_objects_before_re_upload(tmp_path):
+    # A run preempted mid-upload (no marker — name reuse is legal,
+    # preflight passes) followed by a re-run of the same checkpointName
+    # with a DIFFERENT file set (different base model under the same
+    # name, or a re-pushed image with a changed sharding layout): object
+    # writes only overwrite keys present in both runs, so run-1-only
+    # objects would survive under a now-_complete prefix and the prefix
+    # content would equal no single checkpoint. They must be deleted
+    # before the re-upload.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model-00001-of-00002.safetensors").write_bytes(b"w")
+    (checkpoint / "model-00002-of-00002.safetensors").write_bytes(b"w")
+    stale_keys = [
+        "checkpoints/openai_gpt-oss-20b/run-1/model-old-sharding.safetensors",
+        "checkpoints/openai_gpt-oss-20b/run-1/old-format/model.safetensors",
+    ]
+    client = FakeS3Client(existing_keys=stale_keys)  # partial: no marker
+
+    upload_checkpoint(checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client)
+
+    assert sorted(key for _, key in client.deletes) == sorted(stale_keys)
+    # Deleted before any upload: the prefix is never left holding a mix
+    # of the two runs' objects.
+    kinds = [kind for kind, _ in client.operations]
+    assert kinds == ["delete"] * len(client.deletes) + ["upload"] * len(client.uploads)
+    keys = [key for _, key in client.uploads]
+    assert keys[-1] == "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
+    assert not any(key in keys for key in stale_keys)
+
+
+def test_uploaded_checkpoint_uri_follows_pagination():
+    # Keys accumulate across runs under a shared prefix and S3 returns
+    # at most 1000 per list_objects_v2 page: the marker (and the
+    # reused-name refusal built on it) must survive pagination. The
+    # filler keys sort before the marker, so it lands on page 2.
+    prefix = "checkpoints/openai_gpt-oss-20b/run-1"
+    filler = {f"{prefix}/0-filler-{index:04d}" for index in range(1500)}
+    marker = f"{prefix}/{COMPLETE_MARKER}"
+    client = FakeS3Client(existing_keys=filler | {marker}, page_size=1000)
+
+    uri = uploaded_checkpoint_uri("openai/gpt-oss-20b", "run-1", settings=settings(), client=client)
+
+    assert uri == f"s3://noka-artifacts/{prefix}"
 
 
 def test_uploaded_checkpoint_uri_detects_completed_upload():
