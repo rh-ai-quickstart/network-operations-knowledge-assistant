@@ -131,7 +131,7 @@ class PipelineConfig:
         return f"s3://{self.bucket}/{self.train_data_s3_key}"
 
 
-def _s4_env(task: dsl.ContainerTask, bucket: str) -> None:
+def _s4_env(task: dsl.PipelineTask, bucket: str) -> None:
     """S4 client env: literals + the shared s4-credentials Secret."""
     task.set_env_variable("S4_ENDPOINT", S4_ENDPOINT)
     task.set_env_variable("S4_SECURE", S4_SECURE)
@@ -146,7 +146,7 @@ def _s4_env(task: dsl.ContainerTask, bucket: str) -> None:
     )
 
 
-def _mlflow_env(task: dsl.ContainerTask, config: PipelineConfig) -> None:
+def _mlflow_env(task: dsl.PipelineTask, config: PipelineConfig) -> None:
     """Platform-MLflow env + the service-serving CA ConfigMap volume."""
     task.set_env_variable("MLFLOW_TRACKING_URI", config.mlflow_tracking_uri)
     task.set_env_variable("MLFLOW_WORKSPACE", config.mlflow_workspace)
@@ -158,7 +158,7 @@ def _mlflow_env(task: dsl.ContainerTask, config: PipelineConfig) -> None:
     )
 
 
-def _hf_token(task: dsl.ContainerTask, config: PipelineConfig) -> None:
+def _hf_token(task: dsl.PipelineTask, config: PipelineConfig) -> None:
     """HF token only when the chart mounted one (lm-eval pulls its
     dataset; the token never reaches workloads that don't need it)."""
     if config.hf_token_secret:
