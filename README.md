@@ -177,7 +177,7 @@ make containers-build IMAGE_TAG=0.2.4
 make push-all-images REGISTRY=${IMAGE_REGISTRY} VERSION=0.2.4
 ```
 
-This builds the four application images (`noka-bff`, `noka-ui`, `noka-bootstrap`, `noka-llama-server`) and pushes them to your registry.
+This builds the five application images (`noka-bff`, `noka-ui`, `noka-bootstrap`, `noka-llama-server`, `noka-evals`) and pushes them to your registry.
 
 3. Deploy to your OpenShift cluster:
 

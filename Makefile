@@ -396,34 +396,11 @@ evals-run:
 ## metrics to the platform MLflow and runs the promotion gate itself, so
 ## its completion status is the gate verdict. Requires the noka-evals
 ## image to be built and pushed (make containers-build-evals push-images)
-## and the release deployed (make deploy). Requires an oc login.
+## and the release deployed (make deploy). Requires an oc login. The wait
+## logic lives in a bash script (Makefile recipes run under /bin/sh,
+## which has no `wait -n`).
 evals-in-cluster: helm-dep
-	@set -e; \
-	run_id=$$(date +%Y%m%d%H%M%S); \
-	helm upgrade --install $(HELM_RELEASE) chart/ \
-		--namespace $(NAMESPACE) --reuse-values \
-		--set evals.job.enabled=true --set evals.job.runId=$$run_id; \
-	echo "Waiting for in-cluster eval job evals-$$run_id (gate verdict = job status)..."; \
-	oc wait --for=condition=complete --timeout=$(EVAL_JOB_WAIT) job/evals-$$run_id -n $(NAMESPACE) & \
-		complete_wait=$$!; \
-	oc wait --for=condition=failed --timeout=$(EVAL_JOB_WAIT) job/evals-$$run_id -n $(NAMESPACE) & \
-		failed_wait=$$!; \
-	wait -n || true; \
-	kill $$complete_wait $$failed_wait 2>/dev/null || true; \
-	complete=$$(oc get job/evals-$$run_id -n $(NAMESPACE) \
-		-o jsonpath='{.status.conditions[?(@.type=="Complete")].status}'); \
-	failed=$$(oc get job/evals-$$run_id -n $(NAMESPACE) \
-		-o jsonpath='{.status.conditions[?(@.type=="Failed")].status}'); \
-	if [ "$$complete" = "True" ]; then \
-		echo "Gate PASSED. Report:"; \
-		oc logs -n $(NAMESPACE) job/evals-$$run_id | tail -n 25; \
-	elif [ "$$failed" = "True" ]; then \
-		echo "Gate FAILED (composite below threshold or a leg errored) — see: oc logs -n $(NAMESPACE) job/evals-$$run_id"; \
-		exit 1; \
-	else \
-		echo "eval job neither completed nor failed within $(EVAL_JOB_WAIT) — see: oc logs -n $(NAMESPACE) job/evals-$$run_id"; \
-		exit 1; \
-	fi
+	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) bash scripts/ci/run-evals-in-cluster.sh
 
 ## dev-compose: full local stack via podman-compose (CPU path)
 dev-compose:
