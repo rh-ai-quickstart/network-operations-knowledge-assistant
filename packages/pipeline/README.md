@@ -30,7 +30,10 @@ What model and stack the pipeline targets is baked from chart values at
 base model and its serving shape (vLLM args, resources, tolerations —
 taken from the `llm-service.models` entry whose `id` matches
 `osft.baseModel`, so switching the served model switches the eval
-serving too), the SDG teacher, the MLflow endpoints, and the target
+serving too), the SDG teacher, and the MLflow endpoints. The **target
+namespace is not baked**: the compiled manifest carries a `NAMESPACE`
+placeholder that `chart/templates/pipeline.yaml` substitutes with the
+Helm release namespace at render time, so one manifest deploys into any
 namespace. How hard one run trains is a **per-run pipeline parameter**:
 `epochs`, `effective_batch_size`, `learning_rate`,
 `unfreeze_rank_ratio` (defaults from the chart's `osft` block).
@@ -40,9 +43,9 @@ namespace. How hard one run trains is a **per-run pipeline parameter**:
 ```sh
 # Regenerate chart/files/pipeline-manifest.yaml (Pipeline +
 # PipelineVersion CRs) from the chart values. Re-run when images, the
-# base model, the serving shape, MLflow endpoints, or the namespace
-# change — the manifest is a compiled artifact, never hand-edited.
-make pipelines-compile [NAMESPACE=<ns>] [SERVING_DEVICE=gpu]
+# base model, the serving shape, or MLflow endpoints change — the
+# manifest is a compiled artifact, never hand-edited.
+make pipelines-compile [SERVING_DEVICE=gpu]
 
 # Submit a run against the deployed DSPA (kfp.Client via the
 # operator-created ds-pipeline Route, token from `oc whoami -t`).
@@ -53,9 +56,10 @@ Deploying the pipeline itself is the chart's job: `pipelines.enabled`
 deploys the DSPA, renders the compiled CRs, the run-pod RBAC
 (`pipeline-runner-<dspa>` service account), and the inert
 `noka-llm-tuned` OGX provider the per-run eval BFF routes through. The
-namespace is baked into the CRs' `metadata.namespace` — a release into a
-different namespace needs `make pipelines-compile NAMESPACE=<ns>` first
-(see `chart/templates/pipeline.yaml`).
+CRs land in whatever namespace the release targets (`make deploy
+NAMESPACE=<ns>`, default `noka`) — the manifest is namespace-agnostic
+and needs no per-namespace recompile (see
+`chart/templates/pipeline.yaml`).
 
 ## Development
 

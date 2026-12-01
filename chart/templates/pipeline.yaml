@@ -1,5 +1,6 @@
 {{- if .Values.pipelines.enabled }}
-{{- if not (.Files.Get "files/pipeline-manifest.yaml") }}
+{{- $manifest := .Files.Get "files/pipeline-manifest.yaml" }}
+{{- if not $manifest }}
 {{- fail "pipelines.enabled requires chart/files/pipeline-manifest.yaml — run `make pipelines-compile` and commit the result" }}
 {{- end }}
 # The compiled fine-tuning pipeline (APPENG-7105): Pipeline +
@@ -11,12 +12,12 @@
 # `make pipeline-run` (kfp.Client against the ds-pipeline Route).
 #
 # The manifest is a compiled artifact, not hand-edited: images, the base
-# model, serving shape, MLflow endpoints, AND the target namespace are
-# baked at compile time. Regenerate it when any of those change or when
-# deploying to a different namespace:
-#   make pipelines-compile NAMESPACE=<ns> [SERVING_DEVICE=gpu]
-# A release whose namespace differs from the one baked into
-# metadata.namespace will apply these CRs into the BAKED namespace —
-# regenerate first.
-{{ .Files.Get "files/pipeline-manifest.yaml" }}
+# model, and the serving shape are baked at compile time. The namespace
+# is NOT — the manifest carries NAMESPACE wherever the deploy namespace
+# belongs, and the replace() below substitutes the release namespace
+# (helm -n <ns>), so the same manifest deploys into any namespace. The
+# placeholder literal is shared with NAMESPACE_PLACEHOLDER in
+# packages/pipeline/src/noka_pipeline/compile.py (pinned together by
+# test_compile.py).
+{{ $manifest | replace "NAMESPACE" .Release.Namespace }}
 {{- end }}

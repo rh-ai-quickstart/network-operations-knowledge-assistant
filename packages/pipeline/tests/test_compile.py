@@ -12,7 +12,10 @@ from pathlib import Path
 import pytest
 import yaml
 from noka_pipeline.compile import (
+    DEFAULT_OUTPUT,
     DEFAULT_VALUES,
+    NAMESPACE_PLACEHOLDER,
+    REPO_ROOT,
     _without_download_dir,
     compile_pipeline,
     config_from_values,
@@ -94,7 +97,7 @@ def test_without_download_dir_drops_the_pair():
 
 def test_config_from_real_chart_values(values):
     """The checked-in values file maps cleanly onto the config."""
-    config = config_from_values(values, namespace="noka")
+    config = config_from_values(values)
 
     assert config.images.bootstrap == "quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0"
     assert config.images.trainer == "quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0"
@@ -106,7 +109,10 @@ def test_config_from_real_chart_values(values):
     assert "--download-dir" not in (config.vllm_args or [])
     assert "--tool-call-parser" in config.vllm_args
     assert config.hf_token_secret is None
-    assert config.mlflow_workspace == "noka"
+    # The MLflow workspace follows the deploy namespace — the manifest
+    # carries the placeholder and the chart substitutes the release
+    # namespace at render time.
+    assert config.mlflow_workspace == NAMESPACE_PLACEHOLDER
 
 
 def test_config_follows_a_custom_base_model():
@@ -121,7 +127,7 @@ def test_config_follows_a_custom_base_model():
         }
     }
 
-    config = config_from_values(values, namespace="noka")
+    config = config_from_values(values)
 
     assert config.base_model == "teknium/OpenHermes-2.5-Mistral-7B"
     assert config.vllm_args == ["--max-model-len", "16384"]
@@ -130,13 +136,13 @@ def test_config_follows_a_custom_base_model():
 
 def test_config_mounts_hf_token_when_set():
     values = minimal_values(serving={"hfToken": "not-empty"})
-    assert config_from_values(values, namespace="noka").hf_token_secret == "hf-token"
+    assert config_from_values(values).hf_token_secret == "hf-token"
 
 
 def test_config_fails_on_missing_serving_model():
     values = minimal_values(osft={"baseModel": "unknown/model"})
     with pytest.raises(SystemExit, match="unknown/model"):
-        config_from_values(values, namespace="noka")
+        config_from_values(values)
 
 
 def test_pipeline_parameters_come_from_osft_values():
@@ -150,17 +156,42 @@ def test_pipeline_parameters_come_from_osft_values():
 
 def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
     values = minimal_values()
-    config = config_from_values(values, namespace="test-ns")
+    config = config_from_values(values)
     output = tmp_path / "manifest.yaml"
 
-    compile_pipeline(config, values, namespace="test-ns", output=output)
+    compile_pipeline(config, values, output=output)
 
     pipeline_doc, version_doc = yaml.safe_load_all(output.read_text(encoding="utf-8"))
     assert pipeline_doc["kind"] == "Pipeline"
-    assert pipeline_doc["metadata"] == {"name": PIPELINE_NAME, "namespace": "test-ns"}
+    assert pipeline_doc["metadata"] == {
+        "name": PIPELINE_NAME,
+        "namespace": NAMESPACE_PLACEHOLDER,
+    }
     assert version_doc["kind"] == "PipelineVersion"
     assert version_doc["metadata"]["name"] == f"{PIPELINE_NAME}-test"
+    assert version_doc["metadata"]["namespace"] == NAMESPACE_PLACEHOLDER
     assert version_doc["spec"]["pipelineName"] == PIPELINE_NAME
     # The compiled spec and the platform features both ride the version.
     assert "pipelineSpec" in version_doc["spec"]
     assert "platformSpec" in version_doc["spec"]
+
+
+def test_chart_template_substitutes_the_namespace_placeholder():
+    """compile.py bakes the placeholder, the chart template replaces it
+    with the Helm release namespace — the literal is shared between the
+    two files, so a rename on one side silently breaks the other."""
+    template = (REPO_ROOT / "chart" / "templates" / "pipeline.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert f'replace "{NAMESPACE_PLACEHOLDER}" .Release.Namespace' in template
+
+
+def test_checked_in_manifest_is_namespace_agnostic():
+    """The committed manifest must not target any concrete namespace —
+    regenerating it with a personal namespace would pin every user's
+    deploy to it."""
+    assert DEFAULT_OUTPUT.is_file(), (
+        f"compiled manifest not found at {DEFAULT_OUTPUT} — run `make pipelines-compile`"
+    )
+    for doc in yaml.safe_load_all(DEFAULT_OUTPUT.read_text(encoding="utf-8")):
+        assert doc["metadata"]["namespace"] == NAMESPACE_PLACEHOLDER

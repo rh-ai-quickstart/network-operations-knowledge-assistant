@@ -14,8 +14,12 @@ kubernetes``), and runs are triggered against it by
 Images are baked by reference (registry/tag from values) — the repo's
 same-tag re-push convention (``make build-and-deploy`` re-pushes
 ``global.imageTag``) means a regenerated manifest is only needed when the
-pipeline SHAPE changes, not when images are rebuilt. A custom registry
-deployment regenerates with its values:
+pipeline SHAPE changes, not when images are rebuilt. The namespace is
+NOT baked: the manifest carries ``NAMESPACE_PLACEHOLDER`` wherever the
+deploy namespace belongs (CR ``metadata.namespace``, MLflow workspace),
+and ``chart/templates/pipeline.yaml`` substitutes the Helm release
+namespace at render time — one manifest serves every namespace. A custom
+registry deployment regenerates with its values:
 ``pipelines-compile HELM_SET=--set global.imageRegistry=...`` style flags
 are not needed — pass the same ``-f``/``--set`` inputs as the deploy.
 """
@@ -41,6 +45,12 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_VALUES = REPO_ROOT / "chart" / "values.yaml"
 DEFAULT_OUTPUT = REPO_ROOT / "chart" / "files" / "pipeline-manifest.yaml"
 PIPELINE_DISPLAY_NAME = "NOKA fine-tuning chain"
+
+# Baked into the manifest wherever the deploy namespace belongs; Helm
+# substitutes the release namespace at render time. Keep in sync with the
+# replace() call in chart/templates/pipeline.yaml (test_compile.py pins
+# the two together).
+NAMESPACE_PLACEHOLDER = "NAMESPACE"
 
 
 def deep_merge(base: dict, overlay: dict) -> dict:
@@ -90,7 +100,7 @@ def _without_download_dir(vllm_args: list[str]) -> list[str]:
     return filtered
 
 
-def config_from_values(values: dict, namespace: str) -> PipelineConfig:
+def config_from_values(values: dict) -> PipelineConfig:
     """Build the compile-time config from (merged) chart values."""
     registry = values["global"]["imageRegistry"]
     tag = values["global"]["imageTag"]
@@ -126,7 +136,7 @@ def config_from_values(values: dict, namespace: str) -> PipelineConfig:
         vllm_resources=serving_model.get("resources"),
         gpu_tolerations=serving_model.get("tolerations"),
         mlflow_tracking_uri=values["mlflow"]["trackingUrl"],
-        mlflow_workspace=namespace,
+        mlflow_workspace=NAMESPACE_PLACEHOLDER,
         mlflow_experiment=values["evals"]["job"]["experimentName"],
         vector_store_name=values["bff"]["ogxVectorStoreName"],
         hf_token_secret=hf_token_secret,
@@ -145,8 +155,12 @@ def pipeline_parameters(values: dict) -> dict:
     }
 
 
-def compile_pipeline(config: PipelineConfig, values: dict, namespace: str, output: Path) -> None:
-    """Compile to a Pipeline + PipelineVersion manifest at ``output``."""
+def compile_pipeline(config: PipelineConfig, values: dict, output: Path) -> None:
+    """Compile to a Pipeline + PipelineVersion manifest at ``output``.
+
+    The CRs carry ``NAMESPACE_PLACEHOLDER`` as their namespace: the chart
+    substitutes the Helm release namespace at render time, so the
+    checked-in manifest is namespace-agnostic."""
     version_name = f"{PIPELINE_NAME}-{values['global']['imageTag']}"
     pipeline = build_fine_tuning_pipeline(config)
     Compiler().compile(
@@ -160,7 +174,7 @@ def compile_pipeline(config: PipelineConfig, values: dict, namespace: str, outpu
             pipeline_display_name=PIPELINE_DISPLAY_NAME,
             pipeline_version_name=version_name,
             pipeline_version_display_name=version_name,
-            namespace=namespace,
+            namespace=NAMESPACE_PLACEHOLDER,
             include_pipeline_manifest=True,
         ),
         kubernetes_manifest_format=True,
@@ -182,12 +196,6 @@ def main(argv: list[str] | None = None) -> int:
         " pass chart/values-gpu.yaml after it for the GPU serving shape)",
     )
     parser.add_argument(
-        "--namespace",
-        required=True,
-        help="deploy namespace (MLflow workspace and CR namespace — the same"
-        " namespace `make deploy` targets)",
-    )
-    parser.add_argument(
         "--output",
         type=Path,
         default=DEFAULT_OUTPUT,
@@ -197,9 +205,9 @@ def main(argv: list[str] | None = None) -> int:
 
     values_paths = args.values or [DEFAULT_VALUES]
     values = load_values(values_paths)
-    config = config_from_values(values, args.namespace)
+    config = config_from_values(values)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    compile_pipeline(config, values, args.namespace, args.output)
+    compile_pipeline(config, values, args.output)
     print(f"compiled {PIPELINE_NAME} -> {args.output}")
     return 0
 

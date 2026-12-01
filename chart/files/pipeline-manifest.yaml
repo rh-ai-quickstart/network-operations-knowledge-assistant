@@ -2,7 +2,7 @@ apiVersion: pipelines.kubeflow.org/v2beta1
 kind: Pipeline
 metadata:
   name: noka-fine-tuning
-  namespace: noka-ofridman
+  namespace: NAMESPACE
 spec:
   description: SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + promotion
     gate -> MLflow registry promotion
@@ -12,7 +12,7 @@ apiVersion: pipelines.kubeflow.org/v2beta1
 kind: PipelineVersion
 metadata:
   name: noka-fine-tuning-0.1.0
-  namespace: noka-ofridman
+  namespace: NAMESPACE
 spec:
   description: SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + promotion
     gate -> MLflow registry promotion
@@ -230,7 +230,7 @@ spec:
             - name: MLFLOW_TRACKING_URI
               value: https://mlflow.redhat-ods-applications.svc:8443
             - name: MLFLOW_WORKSPACE
-              value: noka-ofridman
+              value: NAMESPACE
             - name: MLFLOW_EXPERIMENT
               value: noka-evals
             - name: MLFLOW_CA_FILE
@@ -296,7 +296,7 @@ spec:
             - name: MLFLOW_TRACKING_URI
               value: https://mlflow.redhat-ods-applications.svc:8443
             - name: MLFLOW_WORKSPACE
-              value: noka-ofridman
+              value: NAMESPACE
             - name: MLFLOW_EXPERIMENT
               value: noka-evals
             - name: MLFLOW_CA_FILE
