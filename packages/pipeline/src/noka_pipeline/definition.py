@@ -1,0 +1,386 @@
+"""KFP definition of the NOKA fine-tuning chain (APPENG-7105).
+
+One pipeline runs the whole chain that used to be four manual/operator
+steps, with the promotion gate INSIDE the pipeline (closes GAP-14):
+
+    sdg -> osft TrainJob -> eval endpoints up -> evals + gate
+        -> promote (only on a passed gate)     [exit handler: endpoints down]
+
+- ``sdg`` regenerates ``sdg/sdg_output.jsonl`` against the shared
+  in-cluster teacher (run-sdg's overwrite guards are quality gates, not
+  idempotence guards, so repeated runs are safe).
+- ``train`` applies a per-run TrainJob (``osft-train-<runId>``) and waits
+  for it; the static chart TrainJob stays as the manual/no-pipeline path.
+- ``eval endpoints up`` stands up the per-run serving path for the TUNED
+  checkpoint (KServe InferenceService + fixed-name bridge Service +
+  per-run BFF — see bootstrap.eval_endpoints) so the gate scores the
+  checkpoint, not the deployed base model. The exit handler tears it
+  down whether the run succeeds, fails, or is killed.
+- ``evals`` runs both legs (lm-eval MCQ + RAGAS) against those endpoints,
+  logs one MLflow run, and runs ``evals-gate``; a failed gate fails the
+  step, so promotion is skipped — the pipeline's exit status IS the gate
+  verdict.
+- ``promote`` stages the checkpoint from the raw S4 prefix into the
+  gated ``models/`` prefix (S4 server-side copy) and registers it in the
+  platform MLflow model registry.
+
+Configuration split: what model and stack the pipeline targets (images,
+base model, teacher, serving shape, MLflow endpoints) is baked from
+chart values at COMPILE time — changing it regenerates the manifest
+(``make pipelines-compile``); how hard one run trains (epochs, batch
+size, learning rate, unfreeze ratio) is a per-run pipeline parameter.
+
+Mechanics forced by the kfp 2.x launcher: run-id-dependent values flow
+through command/args (the launcher substitutes ``{{$.pipeline_job_uuid}}``
+placeholders in args but NOT in env values), so the evals step reads its
+run-scoped endpoints from positional shell arguments. The run pods use
+the DSPA's own ``pipeline-runner-<dspa>`` service account; the RBAC those
+steps need (TrainJob/InferenceService/Deployment/Service + MLflow edit)
+is granted by chart/templates/pipeline-rbac.yaml.
+"""
+
+import json
+from dataclasses import dataclass
+
+from kfp import dsl
+from kfp.kubernetes import set_timeout, use_config_map_as_volume, use_secret_as_env
+
+PIPELINE_NAME = "noka-fine-tuning"
+
+# The pipeline run's job id, substituted by the launcher at runtime. Only
+# usable in command/args (see module docstring).
+RUN_ID = dsl.PIPELINE_JOB_ID_PLACEHOLDER
+
+# Object names shared with the chart (bootstrap.eval_endpoints owns the
+# full naming scheme; only the URLs the evals step targets live here).
+BRIDGE_SERVICE_URL = "http://noka-tuned-llm"
+EVAL_BFF_URL = f"http://noka-eval-bff-{RUN_ID}:8000"
+
+# Secrets/ConfigMaps the chart renders that the steps mount.
+S4_CREDENTIALS_SECRET = "s4-credentials"
+HF_TOKEN_SECRET = "hf-token"
+MLFLOW_CA_CONFIG_MAP = "openshift-service-ca.crt"
+MLFLOW_CA_MOUNT_PATH = "/etc/mlflow-ca"
+
+# Step wall-clock caps (the launcher kills the pod here, failing the
+# step, instead of letting a wedged leg run forever). Mirrors the chart's
+# Job deadlines: sdg 4h (incl. the teacher wait), training 12h.
+SDG_TIMEOUT_SECONDS = 14400
+TRAIN_TIMEOUT_SECONDS = 43200
+EVALS_TIMEOUT_SECONDS = 14400
+ENDPOINTS_TIMEOUT_SECONDS = 7200
+PROMOTE_TIMEOUT_SECONDS = 1800
+
+# S4 client literals (the chart's noka.s4Env shape).
+S4_ENDPOINT = "http://s4:7480"
+S4_SECURE = "false"
+
+
+@dataclass(frozen=True)
+class PipelineImages:
+    """Container images, resolved from chart values at compile time."""
+
+    bootstrap: str
+    evals: str
+    bff: str
+    trainer: str
+    vllm: str
+
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    """Compile-time configuration baked into the pipeline manifest.
+
+    Single source of truth is chart/values.yaml — compile.py builds this
+    from the rendered values, so a value change is one edit plus
+    ``make pipelines-compile``. ``vllm_args``/``vllm_resources``/
+    ``gpu_tolerations`` describe serving the BASE model's checkpoint and
+    follow the chart's per-model values convention (a non-gpt-oss base
+    model brings its own args — ``--tool-call-parser openai`` is
+    gpt-oss-only). ``hf_token_secret`` names the mounted HF token Secret
+    when the chart created one (values serving.hfToken), else None.
+    """
+
+    images: PipelineImages
+    base_model: str
+    bucket: str
+    train_data_s3_key: str
+    teacher_url: str
+    teacher_model: str
+    sdg_wait_seconds: str
+    mlflow_tracking_uri: str
+    mlflow_workspace: str
+    mlflow_experiment: str
+    vector_store_name: str = "noc-corpus"
+    checkpoint_s3_prefix: str = "checkpoints"
+    trainer_resources: dict | None = None
+    vllm_args: list[str] | None = None
+    vllm_resources: dict | None = None
+    gpu_tolerations: list[dict] | None = None
+    endpoints_wait_seconds: float = 1800.0
+    hf_token_secret: str | None = None
+
+    def checkpoint_s3_uri(self) -> str:
+        """Raw S4 prefix the TrainJob uploads to (bootstrap's sanitized
+        base-model layout), with the run id left as a launcher
+        placeholder — substituted in args at runtime."""
+        sanitized_base = self.base_model.replace("/", "_")
+        return f"s3://{self.bucket}/{self.checkpoint_s3_prefix}/{sanitized_base}/pipeline-{RUN_ID}"
+
+    def training_data_uri(self) -> str:
+        return f"s3://{self.bucket}/{self.train_data_s3_key}"
+
+
+def _s4_env(task: dsl.ContainerTask, bucket: str) -> None:
+    """S4 client env: literals + the shared s4-credentials Secret."""
+    task.set_env_variable("S4_ENDPOINT", S4_ENDPOINT)
+    task.set_env_variable("S4_SECURE", S4_SECURE)
+    task.set_env_variable("S4_BUCKET", bucket)
+    use_secret_as_env(
+        task,
+        secret_name=S4_CREDENTIALS_SECRET,
+        secret_key_to_env={
+            "AWS_ACCESS_KEY_ID": "S4_ACCESS_KEY",
+            "AWS_SECRET_ACCESS_KEY": "S4_SECRET_KEY",
+        },
+    )
+
+
+def _mlflow_env(task: dsl.ContainerTask, config: PipelineConfig) -> None:
+    """Platform-MLflow env + the service-serving CA ConfigMap volume."""
+    task.set_env_variable("MLFLOW_TRACKING_URI", config.mlflow_tracking_uri)
+    task.set_env_variable("MLFLOW_WORKSPACE", config.mlflow_workspace)
+    task.set_env_variable("MLFLOW_EXPERIMENT", config.mlflow_experiment)
+    # Per-connection CA (NOT SSL_CERT_FILE — see bootstrap mlflow_registry.py).
+    task.set_env_variable("MLFLOW_CA_FILE", f"{MLFLOW_CA_MOUNT_PATH}/service-ca.crt")
+    use_config_map_as_volume(
+        task, config_map_name=MLFLOW_CA_CONFIG_MAP, mount_path=MLFLOW_CA_MOUNT_PATH
+    )
+
+
+def _hf_token(task: dsl.ContainerTask, config: PipelineConfig) -> None:
+    """HF token only when the chart mounted one (lm-eval pulls its
+    dataset; the token never reaches workloads that don't need it)."""
+    if config.hf_token_secret:
+        use_secret_as_env(
+            task, secret_name=config.hf_token_secret, secret_key_to_env={"HF_TOKEN": "HF_TOKEN"}
+        )
+
+
+# The evals step's script: both legs + MLflow logging + the gate, against
+# the per-run endpoints. Mirrors chart/templates/eval-job.yaml with the
+# run-scoped values ($1 BFF URL, $2 run id, $3 gate-report output path)
+# passed as positional args because env values are not placeholder-
+# substituted by the launcher. evals-gate's exit code IS the gate
+# verdict: a failed gate fails this step, so promotion is skipped.
+EVALS_SCRIPT = """\
+set -e
+cd /app
+echo "== lm-eval (telecom MCQ, tuned checkpoint) =="
+BASE_URL="$MODEL_URL" MODEL_NAME="$MODEL_NAME" \
+  OUTPUT_DIR=eval-results/lm-eval-tuned ./run_lm_eval.sh
+echo "== RAGAS (RAG quality, tuned checkpoint) =="
+evals-ragas \
+  --bff-url "$1" \
+  --questions /app/ragas/noc_questions.jsonl \
+  --output eval-results/ragas.json
+echo "== Log gating metrics to MLflow =="
+evals-mlflow-log \
+  --lm-eval eval-results/lm-eval-tuned/results.json \
+  --ragas eval-results/ragas.json \
+  --experiment "$MLFLOW_EXPERIMENT" \
+  --run-name "evals-$2"
+echo "== Promotion gate (tuned checkpoint) =="
+evals-gate \
+  --experiment "$MLFLOW_EXPERIMENT" \
+  --run-name "evals-$2" \
+  --output "$3"
+"""
+
+
+def build_fine_tuning_pipeline(config: PipelineConfig):
+    """Factory: the @dsl.pipeline for one compiled configuration.
+
+    ContainerSpec images must be definition-time literals, so the
+    component functions close over this call's config; the returned
+    pipeline is compiled (compile.py) into the chart's checked-in
+    Pipeline/PipelineVersion manifest.
+    """
+    images = config.images
+    checkpoint_uri = config.checkpoint_s3_uri()
+
+    @dsl.container_component
+    def sdg():
+        return dsl.ContainerSpec(
+            image=images.bootstrap,
+            command=["python", "-m", "bootstrap", "run-sdg"],
+        )
+
+    @dsl.container_component
+    def osft_train(
+        epochs: int = 3,
+        effective_batch_size: int = 32,
+        learning_rate: str = "1.0e-4",
+        unfreeze_rank_ratio: str = "0.25",
+    ):
+        return dsl.ContainerSpec(
+            image=images.bootstrap,
+            command=["python", "-m", "bootstrap", "launch-trainjob"],
+            args=[
+                "--run-id",
+                RUN_ID,
+                "--trainer-image",
+                images.trainer,
+                "--base-model",
+                config.base_model,
+                "--bucket",
+                config.bucket,
+                "--train-data-s3-key",
+                config.train_data_s3_key,
+                "--checkpoint-s3-prefix",
+                config.checkpoint_s3_prefix,
+                "--unfreeze-rank-ratio",
+                unfreeze_rank_ratio,
+                "--epochs",
+                epochs,
+                "--effective-batch-size",
+                effective_batch_size,
+                "--learning-rate",
+                learning_rate,
+                "--resources-json",
+                json.dumps(config.trainer_resources or {}),
+            ],
+        )
+
+    @dsl.container_component
+    def eval_endpoints_up():
+        return dsl.ContainerSpec(
+            image=images.bootstrap,
+            command=["python", "-m", "bootstrap", "eval-endpoints", "up"],
+            args=[
+                "--run-id",
+                RUN_ID,
+                "--base-model",
+                config.base_model,
+                "--checkpoint-s3-uri",
+                checkpoint_uri,
+                "--bucket",
+                config.bucket,
+                "--bootstrap-image",
+                images.bootstrap,
+                "--vllm-image",
+                images.vllm,
+                "--bff-image",
+                images.bff,
+                "--vector-store-name",
+                config.vector_store_name,
+                "--vllm-args-json",
+                json.dumps(config.vllm_args),
+                "--resources-json",
+                json.dumps(config.vllm_resources or {}),
+                "--tolerations-json",
+                json.dumps(config.gpu_tolerations or []),
+                "--wait-seconds",
+                str(config.endpoints_wait_seconds),
+            ],
+        )
+
+    @dsl.container_component
+    def evals(gate_report: dsl.Output[dsl.Artifact]):
+        return dsl.ContainerSpec(
+            image=images.evals,
+            command=["/bin/sh", "-c", EVALS_SCRIPT, "--", EVAL_BFF_URL, RUN_ID, gate_report.path],
+        )
+
+    @dsl.container_component
+    def promote(gate_report: dsl.Input[dsl.Artifact]):
+        return dsl.ContainerSpec(
+            image=images.bootstrap,
+            command=["python", "-m", "bootstrap", "promote-checkpoint"],
+            args=[
+                "--checkpoint-s3-uri",
+                checkpoint_uri,
+                "--gate-report",
+                gate_report.path,
+                "--base-model",
+                config.base_model,
+                "--checkpoint-name",
+                f"pipeline-{RUN_ID}",
+                "--training-data",
+                config.training_data_uri(),
+            ],
+        )
+
+    @dsl.container_component
+    def eval_endpoints_down():
+        return dsl.ContainerSpec(
+            image=images.bootstrap,
+            command=["python", "-m", "bootstrap", "eval-endpoints", "down"],
+            args=["--run-id", RUN_ID],
+        )
+
+    @dsl.pipeline(
+        name=PIPELINE_NAME,
+        display_name="NOKA fine-tuning chain",
+        description=(
+            "SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + "
+            "promotion gate -> MLflow registry promotion"
+        ),
+    )
+    def fine_tuning(
+        epochs: int = 3,
+        effective_batch_size: int = 32,
+        learning_rate: str = "1.0e-4",
+        unfreeze_rank_ratio: str = "0.25",
+    ):
+        # Teardown runs whether the chain succeeds, fails the gate, or is
+        # killed — the GPU serving the eval endpoint must not outlive the
+        # run (dev02 has no spare capacity to leak). Caching off like every
+        # other step: a cache-hit teardown would skip the delete entirely.
+        teardown = eval_endpoints_down()
+        teardown.set_caching_options(False)
+        with dsl.ExitHandler(exit_task=teardown):
+            sdg_task = sdg()
+            sdg_task.set_env_variable("VLLM_API_BASE", config.teacher_url)
+            sdg_task.set_env_variable("TEACHER_MODEL", config.teacher_model)
+            sdg_task.set_env_variable("SDG_WAIT_SECONDS", config.sdg_wait_seconds)
+            _s4_env(sdg_task, config.bucket)
+            sdg_task.set_caching_options(False)
+            set_timeout(sdg_task, SDG_TIMEOUT_SECONDS)
+
+            train_task = osft_train(
+                epochs=epochs,
+                effective_batch_size=effective_batch_size,
+                learning_rate=learning_rate,
+                unfreeze_rank_ratio=unfreeze_rank_ratio,
+            )
+            train_task.set_caching_options(False)
+            set_timeout(train_task, TRAIN_TIMEOUT_SECONDS)
+            train_task.after(sdg_task)
+
+            up_task = eval_endpoints_up()
+            up_task.set_caching_options(False)
+            set_timeout(up_task, ENDPOINTS_TIMEOUT_SECONDS)
+            up_task.after(train_task)
+
+            evals_task = evals()
+            evals_task.set_env_variable("MODEL_URL", BRIDGE_SERVICE_URL)
+            evals_task.set_env_variable("MODEL_NAME", config.base_model)
+            # The RAGAS judge targets the same tuned endpoint (/v1).
+            evals_task.set_env_variable("EVAL_MODEL_API_URL", f"{BRIDGE_SERVICE_URL}/v1")
+            evals_task.set_env_variable("EVAL_MODEL_NAME", config.base_model)
+            evals_task.set_env_variable("LM_EVAL_CMD", "lm_eval")
+            evals_task.set_env_variable("HF_HOME", "/app/hf-cache")
+            _mlflow_env(evals_task, config)
+            _hf_token(evals_task, config)
+            evals_task.set_caching_options(False)
+            set_timeout(evals_task, EVALS_TIMEOUT_SECONDS)
+            evals_task.after(up_task)
+
+            promote_task = promote(gate_report=evals_task.outputs["gate_report"])
+            _s4_env(promote_task, config.bucket)
+            _mlflow_env(promote_task, config)
+            promote_task.set_caching_options(False)
+            set_timeout(promote_task, PROMOTE_TIMEOUT_SECONDS)
+
+    return fine_tuning

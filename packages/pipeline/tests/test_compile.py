@@ -1,0 +1,166 @@
+"""Compile tests: values -> PipelineConfig mapping and manifest output.
+
+``config_from_values`` is the seam between chart/values.yaml (single
+source of truth) and the compiled pipeline, so these tests pin it
+against the REAL checked-in values file where possible, and use
+synthetic values for the edge shapes (custom base model, HF token,
+missing llm-service entry).
+"""
+
+from pathlib import Path
+
+import pytest
+import yaml
+from noka_pipeline.compile import (
+    DEFAULT_VALUES,
+    _without_download_dir,
+    compile_pipeline,
+    config_from_values,
+    deep_merge,
+    load_values,
+    pipeline_parameters,
+)
+from noka_pipeline.definition import PIPELINE_NAME
+
+
+@pytest.fixture
+def values() -> dict:
+    assert DEFAULT_VALUES.is_file(), f"chart values not found at {DEFAULT_VALUES}"
+    return load_values([DEFAULT_VALUES])
+
+
+def minimal_values(**overrides) -> dict:
+    """The values shape config_from_values reads, standalone."""
+    base = {
+        "global": {"imageRegistry": "registry.example", "imageTag": "test"},
+        "bootstrap": {"image": "noka-bootstrap", "bucket": "noka-artifacts"},
+        "bff": {"image": "noka-bff", "ogxVectorStoreName": "noc-corpus"},
+        "evals": {"job": {"image": "noka-evals", "experimentName": "noka-evals"}},
+        "osft": {
+            "image": "noka-osft-trainer",
+            "baseModel": "openai/gpt-oss-20b",
+            "trainDataS3Key": "sdg/sdg_output.jsonl",
+            "checkpointS3Prefix": "checkpoints",
+            "epochs": 3,
+            "effectiveBatchSize": 32,
+            "learningRate": "1.0e-4",
+            "unfreezeRankRatio": "0.25",
+            "resources": {"limits": {"nvidia.com/gpu": "1"}},
+        },
+        "sdg": {
+            "teacherUrl": "http://sdg-teacher:80/v1",
+            "teacherModel": "openai/gpt-oss-120b",
+            "waitSeconds": "3600",
+            "teacher": {"image": "vllm/vllm-openai:v0.11.1"},
+        },
+        "llm-service": {
+            "models": {
+                "gpt-oss-20b": {
+                    "id": "openai/gpt-oss-20b",
+                    "args": [
+                        "--tool-call-parser",
+                        "openai",
+                        "--max-model-len",
+                        "8192",
+                        "--download-dir",
+                        "/model-cache",
+                    ],
+                    "resources": {"limits": {"memory": "24Gi"}},
+                }
+            }
+        },
+        "serving": {"hfToken": ""},
+        "mlflow": {"trackingUrl": "https://mlflow.example.svc:8443"},
+    }
+    return deep_merge(base, overrides)
+
+
+def test_deep_merge_merges_dicts_replaces_lists():
+    merged = deep_merge(
+        {"a": {"b": 1, "c": [1, 2]}, "keep": "x"},
+        {"a": {"b": 2, "c": [3]}},
+    )
+    assert merged == {"a": {"b": 2, "c": [3]}, "keep": "x"}
+
+
+def test_without_download_dir_drops_the_pair():
+    args = ["--max-model-len", "8192", "--download-dir", "/model-cache"]
+    assert _without_download_dir(args) == ["--max-model-len", "8192"]
+    assert _without_download_dir(["--max-model-len", "8192"]) == [
+        "--max-model-len",
+        "8192",
+    ]
+
+
+def test_config_from_real_chart_values(values):
+    """The checked-in values file maps cleanly onto the config."""
+    config = config_from_values(values, namespace="noka")
+
+    assert config.images.bootstrap == "quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0"
+    assert config.images.trainer == "quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0"
+    assert config.images.vllm == "vllm/vllm-openai:v0.11.1"
+    assert config.base_model == "openai/gpt-oss-20b"
+    assert config.bucket == "noka-artifacts"
+    # The model-cache PVC download-dir does not apply to the per-run
+    # InferenceService (emptyDir, no PVC).
+    assert "--download-dir" not in (config.vllm_args or [])
+    assert "--tool-call-parser" in config.vllm_args
+    assert config.hf_token_secret is None
+    assert config.mlflow_workspace == "noka"
+
+
+def test_config_follows_a_custom_base_model():
+    """A different served model brings its own args/tolerations — nothing
+    gpt-oss-specific is injected (values drive it)."""
+    values = minimal_values(osft={"baseModel": "teknium/OpenHermes-2.5-Mistral-7B"})
+    values["llm-service"]["models"] = {
+        "openhermes": {
+            "id": "teknium/OpenHermes-2.5-Mistral-7B",
+            "args": ["--max-model-len", "16384"],
+            "tolerations": [{"key": "g5-gpu", "effect": "NoSchedule"}],
+        }
+    }
+
+    config = config_from_values(values, namespace="noka")
+
+    assert config.base_model == "teknium/OpenHermes-2.5-Mistral-7B"
+    assert config.vllm_args == ["--max-model-len", "16384"]
+    assert config.gpu_tolerations == [{"key": "g5-gpu", "effect": "NoSchedule"}]
+
+
+def test_config_mounts_hf_token_when_set():
+    values = minimal_values(serving={"hfToken": "not-empty"})
+    assert config_from_values(values, namespace="noka").hf_token_secret == "hf-token"
+
+
+def test_config_fails_on_missing_serving_model():
+    values = minimal_values(osft={"baseModel": "unknown/model"})
+    with pytest.raises(SystemExit, match="unknown/model"):
+        config_from_values(values, namespace="noka")
+
+
+def test_pipeline_parameters_come_from_osft_values():
+    assert pipeline_parameters(minimal_values()) == {
+        "epochs": 3,
+        "effective_batch_size": 32,
+        "learning_rate": "1.0e-4",
+        "unfreeze_rank_ratio": "0.25",
+    }
+
+
+def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
+    values = minimal_values()
+    config = config_from_values(values, namespace="test-ns")
+    output = tmp_path / "manifest.yaml"
+
+    compile_pipeline(config, values, namespace="test-ns", output=output)
+
+    pipeline_doc, version_doc = yaml.safe_load_all(output.read_text(encoding="utf-8"))
+    assert pipeline_doc["kind"] == "Pipeline"
+    assert pipeline_doc["metadata"] == {"name": PIPELINE_NAME, "namespace": "test-ns"}
+    assert version_doc["kind"] == "PipelineVersion"
+    assert version_doc["metadata"]["name"] == f"{PIPELINE_NAME}-test"
+    assert version_doc["spec"]["pipelineName"] == PIPELINE_NAME
+    # The compiled spec and the platform features both ride the version.
+    assert "pipelineSpec" in version_doc["spec"]
+    assert "platformSpec" in version_doc["spec"]

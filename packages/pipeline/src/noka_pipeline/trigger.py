@@ -1,0 +1,101 @@
+"""Trigger a run of the compiled fine-tuning pipeline (APPENG-7105).
+
+``make pipeline-run`` resolves the DSPA api-server Route and an oc token
+and calls this module: it connects to the Data Science Pipelines API
+(the DSPO-created ``ds-pipeline-<pipelines.name>`` Route), finds the
+compiled ``noka-fine-tuning`` pipeline, and submits a run. The run
+itself executes in the cluster under the DSPA's own service account
+(``pipeline-runner-<pipelines.name>``); this module only submits and
+reports — progress is the OpenShift AI pipeline-run UI and the run's
+pods.
+
+The token needs pipeline RBAC in the target namespace (the DSPA runs
+with apiServer.enableOauth, so every request is authorized against the
+Kubernetes token).
+"""
+
+import argparse
+import sys
+from datetime import UTC, datetime
+
+from kfp.client import Client
+
+from noka_pipeline.definition import PIPELINE_NAME
+
+
+def trigger(host: str, token: str, namespace: str, params: dict, run_name: str) -> dict:
+    """Submit one run; returns the run's id and resource references."""
+    client = Client(host=host, existing_token=token, verify_ssl=False)
+    pipeline_id = client.get_pipeline_id(PIPELINE_NAME)
+    if not pipeline_id:
+        raise SystemExit(
+            f"pipeline {PIPELINE_NAME!r} not found on {host} — is the chart"
+            " deployed with pipelines.enabled (chart/templates/pipeline.yaml"
+            " applies the compiled PipelineVersion)?"
+        )
+    run = client.run_pipeline(
+        pipeline_id=pipeline_id,
+        job_name=run_name,
+        params=params or None,
+        namespace=namespace,
+    )
+    return {"run_id": run.id, "run_name": run.name}
+
+
+def parse_params(param_args: list[str]) -> dict:
+    """--param epochs=5 --param learning-rate=1e-4 -> pipeline params.
+
+    Integers stay integers (the pipeline declares epochs and
+    effective_batch_size as int); everything else passes as a string.
+    """
+    params: dict = {}
+    for pair in param_args:
+        key, separator, value = pair.partition("=")
+        if not (key and separator):
+            raise SystemExit(f"--param expects key=value, got {pair!r}")
+        params[key.replace("-", "_")] = int(value) if value.isdigit() else value
+    return params
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="noka-pipeline-trigger",
+        description="Submit a run of the compiled fine-tuning pipeline",
+    )
+    parser.add_argument(
+        "--host",
+        required=True,
+        help="DSPA api-server Route URL (https://ds-pipeline-<pipelines.name>-"
+        "<namespace>.<cluster-domain>)",
+    )
+    parser.add_argument("--token", required=True, help="oc token with pipeline RBAC")
+    parser.add_argument(
+        "--namespace",
+        required=True,
+        help="namespace of the DSPA (runs land in its default experiment)",
+    )
+    parser.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="pipeline parameter override (repeatable): epochs=5,"
+        " effective-batch-size=16, learning-rate=5e-5, unfreeze-rank-ratio=0.3",
+    )
+    args = parser.parse_args(argv)
+
+    run_name = f"{PIPELINE_NAME}-{datetime.now(UTC):%Y%m%d-%H%M%S}"
+    result = trigger(
+        host=args.host,
+        token=args.token,
+        namespace=args.namespace,
+        params=parse_params(args.param),
+        run_name=run_name,
+    )
+    print(f"submitted run {result['run_name']} (id {result['run_id']})")
+    print(f"pipeline UI: {args.host.rstrip('/')}/#/runs/details/{result['run_id']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
