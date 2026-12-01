@@ -28,8 +28,10 @@ replaces the served model.
 
 **Continuous refresh** (re-runs on new corpus documents) is incremental: the
 OSFT notebook resolves the previous promoted checkpoint
-(`bootstrap.checkpoint_sync.resolve_training_base`), resumes training from it
-(`--resume-from-checkpoint`), and records the chain in the registry
+(`bootstrap.checkpoint_sync.resolve_training_base`) and passes it to the
+trainer as `--resume-from-checkpoint` (not yet honored by any trainer image —
+APPENG-7098 tracks the real trainer; staging the checkpoint is manual until
+then), and records the chain in the registry
 (`CheckpointLineage.parent_checkpoint`). A promoted new version reaches the
 GPU serving layer through the canary ramp in `bootstrap.canary`
 (`canaryTrafficPercent` 10 → 25 → 50 → 100) instead of a hard cutover — see
