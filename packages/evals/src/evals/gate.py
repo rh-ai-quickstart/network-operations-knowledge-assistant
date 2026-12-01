@@ -3,12 +3,14 @@
 Two input modes:
 
     evals-gate --lm-eval eval-results/lm-eval/results.json --ragas eval-results/ragas.json
-    evals-gate --experiment noka-evals
+    evals-gate --experiment noka-evals [--run-name evals-<runId>]
 
 The file mode reads the local JSON artifacts the custom harness wrote; the
-experiment mode reads the latest finished run of a platform-MLflow
-experiment (where RHOAI Evaluation Hub logs its scores) via
-MLFLOW_TRACKING_URI / MLFLOW_WORKSPACE — see ``evals.mlflow_results``.
+experiment mode reads a finished run of a platform-MLflow experiment
+(where RHOAI Evaluation Hub logs its scores) via MLFLOW_TRACKING_URI /
+MLFLOW_WORKSPACE — the latest one, or the one tagged ``--run-name`` (the
+in-cluster eval job passes the runId it just logged, so a concurrent run
+in the experiment is never scored) — see ``evals.mlflow_results``.
 """
 
 import argparse
@@ -31,6 +33,12 @@ def main(argv: list[str] | None = None) -> int:
         help="platform-MLflow experiment name (MLflow mode; latest finished run)",
     )
     parser.add_argument(
+        "--run-name",
+        default=None,
+        help="MLflow mode only: gate on the finished run tagged with this "
+        "run name (e.g. evals-<runId>) instead of the experiment's latest",
+    )
+    parser.add_argument(
         "--ragas", help="RAGAS scores JSON path (file mode; required with --lm-eval)"
     )
     parser.add_argument("--output", default=None, help="Optional report JSON path")
@@ -39,15 +47,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.experiment:
         if args.ragas:
             parser.error("--ragas applies to file mode only; not valid with --experiment")
-        accuracy, ragas_scores = _mlflow_inputs(args.experiment)
+        accuracy, ragas_scores = _mlflow_inputs(args.experiment, args.run_name)
     else:
+        if args.run_name:
+            parser.error("--run-name applies to MLflow mode only; not valid with --lm-eval")
         if not args.ragas:
             parser.error("--lm-eval requires --ragas (or use --experiment)")
         accuracy = load_lm_eval_accuracy(args.lm_eval)
         ragas_scores = load_ragas_scores(args.ragas)
 
     report = composite_score(lm_eval_accuracy=accuracy, ragas_scores=ragas_scores)
-    report.setdefault("source", args.experiment or "files")
+    if args.experiment:
+        source = f"{args.experiment}/{args.run_name}" if args.run_name else args.experiment
+    else:
+        source = "files"
+    report.setdefault("source", source)
     print(json.dumps(report, indent=2))
     if args.output:
         with open(args.output, "w", encoding="utf-8") as handle:
@@ -55,9 +69,9 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if report["passed"] else 1
 
 
-def _mlflow_inputs(experiment: str) -> tuple[float, dict[str, float]]:
+def _mlflow_inputs(experiment: str, run_name: str | None) -> tuple[float, dict[str, float]]:
     with MlflowEvalsClient.from_env() as client:
-        metrics = client.latest_run_metrics(experiment)
+        metrics = client.latest_run_metrics(experiment, run_name=run_name)
     return gate_inputs_from_metrics(metrics)
 
 

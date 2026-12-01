@@ -90,13 +90,24 @@ class MlflowEvalsClient:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    def latest_run_metrics(self, experiment_name: str) -> dict[str, float]:
+    def latest_run_metrics(
+        self, experiment_name: str, run_name: str | None = None
+    ) -> dict[str, float]:
         """Metrics of the most recent FINISHED run in ``experiment_name``.
 
         EvalHub creates a fresh run per evaluation; the search asks the
         server for FINISHED runs only, ordered by start time (descending),
         so a crashed latest attempt does not shadow the last good result
         and the result window cannot be filled with non-finished runs.
+
+        ``run_name`` pins the read to the run tagged with that name (the
+        in-cluster eval job tags its run ``evals-<runId>`` and gates on
+        exactly that run) so a concurrent FINISHED run in the same
+        experiment — another operator's job, an EvalHub run — is never
+        scored instead. The name filter is applied client-side: the
+        server-side ``tags.\`mlflow.runName\`` filter string is not
+        portable across MLflow fronts, but run tags come back in every
+        search response.
         """
         experiment_id = self._experiment_id(experiment_name)
         response = self._request(
@@ -110,8 +121,15 @@ class MlflowEvalsClient:
             },
         )
         for run in response.get("runs", []):
-            if run.get("info", {}).get("status") == "FINISHED":
-                return _metrics_by_name(run)
+            if run.get("info", {}).get("status") != "FINISHED":
+                continue
+            if run_name is not None and _run_name_of(run) != run_name:
+                continue
+            return _metrics_by_name(run)
+        if run_name is not None:
+            raise MlflowResultsError(
+                f"no finished run named {run_name!r} in experiment {experiment_name!r}"
+            )
         raise MlflowResultsError(f"no finished run in experiment {experiment_name!r}")
 
     def _experiment_id(self, experiment_name: str) -> str:
@@ -233,6 +251,19 @@ class MlflowEvalsClient:
             ca_file=os.environ.get("MLFLOW_CA_FILE") or None,
             transport=transport,
         )
+
+
+def _run_name_of(run: dict) -> str | None:
+    """A run's ``mlflow.runName`` tag value, if set.
+
+    ``runs/search`` returns tags as a list of ``{key, value}`` entries
+    under ``data.tags`` (the write side sends the same shape).
+    """
+    for tag in run.get("data", {}).get("tags", []):
+        if tag.get("key") == RUN_NAME_TAG:
+            value = tag.get("value")
+            return value if isinstance(value, str) else None
+    return None
 
 
 def _metrics_by_name(run: dict) -> dict[str, float]:

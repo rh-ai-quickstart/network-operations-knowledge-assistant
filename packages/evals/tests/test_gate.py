@@ -45,8 +45,9 @@ def test_experiment_mode_reads_latest_mlflow_run(result_files, monkeypatch):
         def __exit__(self, *exc_info):
             return None
 
-        def latest_run_metrics(self, experiment_name):
+        def latest_run_metrics(self, experiment_name, run_name=None):
             assert experiment_name == "noka-evals"
+            assert run_name is None
             return {"acc": 0.6, **{name: 0.8 for name in RAGAS_METRICS}}
 
     monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
@@ -56,6 +57,40 @@ def test_experiment_mode_reads_latest_mlflow_run(result_files, monkeypatch):
     assert body["passed"] is True
     assert body["composite"] == pytest.approx(0.7)
     assert body["source"] == "noka-evals"
+
+
+def test_experiment_mode_pins_run_name(result_files, monkeypatch):
+    # The in-cluster eval job gates on the run it just logged (--run-name
+    # evals-<runId>), never the experiment's latest FINISHED run.
+    _, _, report = result_files
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def latest_run_metrics(self, experiment_name, run_name=None):
+            assert experiment_name == "noka-evals"
+            assert run_name == "evals-20261201095900"
+            return {"acc": 0.6, **{name: 0.8 for name in RAGAS_METRICS}}
+
+    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
+    code = gate.main(
+        [
+            "--experiment",
+            "noka-evals",
+            "--run-name",
+            "evals-20261201095900",
+            "--output",
+            str(report),
+        ]
+    )
+    body = json.loads(report.read_text())
+    assert code == 0
+    assert body["passed"] is True
+    assert body["source"] == "noka-evals/evals-20261201095900"
 
 
 def test_experiment_mode_fails_below_threshold(result_files, monkeypatch):
@@ -68,7 +103,7 @@ def test_experiment_mode_fails_below_threshold(result_files, monkeypatch):
         def __exit__(self, *exc_info):
             return None
 
-        def latest_run_metrics(self, experiment_name):
+        def latest_run_metrics(self, experiment_name, run_name=None):
             return {"acc": 0.0, **{name: 0.0 for name in RAGAS_METRICS}}
 
     monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
@@ -87,3 +122,9 @@ def test_experiment_mode_rejects_ragas_flag(result_files):
     _, ragas, _ = result_files
     with pytest.raises(SystemExit):
         gate.main(["--experiment", "noka-evals", "--ragas", str(ragas)])
+
+
+def test_file_mode_rejects_run_name_flag(result_files):
+    lm_eval, ragas, _ = result_files
+    with pytest.raises(SystemExit):
+        gate.main(["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--run-name", "evals-x"])

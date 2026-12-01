@@ -12,8 +12,10 @@
 # so its exit status IS the gate verdict. The Job name carries runId:
 # bumping it creates a fresh Job (Job specs are immutable), and past runs
 # are kept (helm.sh/resource-policy) so their logs — the evidence the
-# Makefile failure message points at — survive the runId bump and later
-# redeploys. Cleanup is the operator's call: oc delete job/evals-<runId>.
+# wait script's failure message points at (scripts/ci/
+# run-evals-in-cluster.sh prints the oc logs command) — survive the
+# runId bump and later redeploys. Cleanup is the operator's call:
+# oc delete job/evals-<runId>.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -53,6 +55,40 @@ spec:
             - |
               set -e
               cd /app
+              echo "== Wait for model server =="
+              # Cold-stack guard: `make deploy` returns before the model
+              # server finishes loading (helm upgrade without --wait), and
+              # lm-eval against unready endpoints fails the leg — a false
+              # gate FAILED on a healthy configuration. Same /health poll
+              # the CI runner does (run-nightly-evals.sh), budgeted for a
+              # cold model load instead of a warm port-forward. httpx (not
+              # curl) because it is a baked runtime dependency of this
+              # image.
+              python -c '
+              import os, sys, time
+              import httpx
+
+              wait_seconds = 900
+              url = os.environ["MODEL_URL"].rstrip("/") + "/health"
+              deadline = time.monotonic() + wait_seconds
+              last_error = "no response yet"
+              while time.monotonic() < deadline:
+                  try:
+                      response = httpx.get(url, timeout=2)
+                      if response.status_code == 200:
+                          print(f"model server healthy at {url}")
+                          sys.exit(0)
+                      last_error = f"HTTP {response.status_code}"
+                  except httpx.HTTPError as exc:
+                      last_error = str(exc)
+                  time.sleep(5)
+              print(
+                  f"ERROR: model server not healthy at {url} "
+                  f"after {wait_seconds}s (last: {last_error})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+              '
               echo "== lm-eval (telecom MCQ) =="
               BASE_URL="$MODEL_URL" MODEL_NAME="$MODEL_NAME" \
                 OUTPUT_DIR=eval-results/lm-eval-tuned ./run_lm_eval.sh
@@ -69,8 +105,12 @@ spec:
                 --run-name "evals-{{ .Values.evals.job.runId }}"
               echo "== Promotion gate (deployed configuration) =="
               # Exit code = gate verdict: this pod failing IS the gate
-              # failing, no CI leg needs to re-derive it.
+              # failing, no CI leg needs to re-derive it. --run-name pins
+              # the gate to the run logged above (same runId tag), so a
+              # concurrent FINISHED run in the experiment (another
+              # operator, an EvalHub run) cannot be scored instead.
               evals-gate --experiment "$MLFLOW_EXPERIMENT" \
+                --run-name "evals-{{ .Values.evals.job.runId }}" \
                 --output eval-results/gate.json
           env:
             {{- if eq .Values.serving.device "cpu-dev" }}
@@ -88,9 +128,13 @@ spec:
               value: gpt-oss-20b
             {{- else }}
             # vLLM validates the requested model name on every call (404
-            # on mismatch), so this must match --served-model-name. The
-            # RAGAS judge targets the same in-cluster model server (/v1
-            # appended).
+            # on mismatch), so this must match --served-model-name —
+            # which the llm-service subchart derives from
+            # llm-service.models.<name>.id, an independent key from
+            # serving.modelId (both are openai/gpt-oss-20b today, but
+            # nothing wires them together: change one without the other
+            # and this Job 404s). The RAGAS judge targets the same
+            # in-cluster model server (/v1 appended).
             - name: MODEL_URL
               value: http://gpt-oss-20b-vllm:80
             - name: MODEL_NAME

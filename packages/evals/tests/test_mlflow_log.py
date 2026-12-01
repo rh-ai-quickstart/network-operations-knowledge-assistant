@@ -170,12 +170,42 @@ def test_log_finished_run_omits_run_name_tag_when_unnamed():
 
 
 def test_log_finished_run_surfaces_http_error_code():
+    # Mid-flow RBAC failure: the experiment lookup succeeds, then run
+    # creation is denied (the lookup-error test below fails on the first
+    # call instead — the two cover different call sites).
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
         return httpx.Response(403, json={"error_code": "PERMISSION_DENIED", "message": "no"})
 
     with pytest.raises(MlflowResultsError) as excinfo:
         make_client(handler).log_finished_run("noka-evals", METRICS)
     assert excinfo.value.error_code == "PERMISSION_DENIED"
+
+
+def test_log_finished_run_log_batch_failure_leaves_run_unfinished():
+    # Crash-mid-log contract: a failed log-batch must surface as an error
+    # and never fall through to runs/update — a run marked FINISHED with
+    # partial metrics would silently feed the promotion gate. The read
+    # side's FINISHED filter is the gate's only protection here.
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        if path.endswith("/runs/create"):
+            return httpx.Response(200, json={"run": {"info": {"run_id": RUN_ID}}})
+        if path.endswith("/runs/log-batch"):
+            return httpx.Response(500, json={"error_code": "INTERNAL_ERROR", "message": "boom"})
+        raise AssertionError(f"unexpected request: {request.url.path}")
+
+    with pytest.raises(MlflowResultsError, match="log-batch") as excinfo:
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+    assert excinfo.value.error_code == "INTERNAL_ERROR"
+    # The run was never marked FINISHED: no runs/update request was sent.
+    assert not any(request.url.path.endswith("/runs/update") for request in seen)
 
 
 def test_log_finished_run_surfaces_missing_run_id():
