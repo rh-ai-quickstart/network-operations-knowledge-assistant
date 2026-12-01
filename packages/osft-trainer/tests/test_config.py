@@ -68,3 +68,13 @@ def test_unfreeze_ratio_one_is_valid_full_rank():
 def test_upload_required_flag_defaults_off_and_parses():
     assert TrainConfig.from_cli(TRAIN_ARGS).upload_required is False
     assert TrainConfig.from_cli(TRAIN_ARGS + ["--upload-required"]).upload_required is True
+
+
+def test_resume_from_checkpoint_defaults_empty_and_parses():
+    # Empty = fresh run from the base model; the chart renders the flag
+    # unconditionally (osft.resumeFromCheckpoint), so the default must
+    # round-trip through the CLI as "".
+    assert TrainConfig.from_cli(TRAIN_ARGS).resume_from_checkpoint == ""
+    resume_uri = "s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/osft-20261201"
+    config = TrainConfig.from_cli(TRAIN_ARGS + [f"--resume-from-checkpoint={resume_uri}"])
+    assert config.resume_from_checkpoint == resume_uri

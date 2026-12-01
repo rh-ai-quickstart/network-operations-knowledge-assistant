@@ -1,6 +1,8 @@
 """OSFT training entry point (GAP-12): ``python -m noka_osft.train``.
 
-Loads the base model, attaches OSFT adapters, fine-tunes them on the SDG
+Loads the base model — or, when ``--resume-from-checkpoint`` is given,
+a previously uploaded checkpoint (the GAP-05 incremental-refresh seam)
+— attaches OSFT adapters, fine-tunes them on the SDG
 training data, merges the updates back, and saves a vanilla HF-format
 (safetensors) checkpoint. When the S4 env is set (the chart always sets
 it for the in-cluster TrainJob) the checkpoint is uploaded to the raw
@@ -20,11 +22,13 @@ import logging
 import math
 import os
 import random
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from noka_osft.checkpoint_store import (
     CheckpointUploadError,
+    download_checkpoint,
     upload_checkpoint,
     uploaded_checkpoint_uri,
 )
@@ -103,6 +107,33 @@ def run_training(config: TrainConfig) -> Path:
     return output_dir
 
 
+def _resolve_model_source(config: TrainConfig) -> str | Path:
+    """Where ``from_pretrained`` loads the starting weights from.
+
+    Empty ``resume_from_checkpoint``: the base-model id (fresh run). An
+    s3:// URI: a previously uploaded checkpoint — this is the GAP-05
+    incremental-refresh seam. The trainer stages it to a scratch
+    directory itself (``download_checkpoint``; a marker-gated download,
+    so a partial upload is refused, not trained on), which is why the
+    chart path needs no PVC staging step. A local path: an
+    already-staged checkpoint (Workbench runs). ``base_model`` keeps
+    naming the served model id either way, so the caller must not point
+    the flag at a checkpoint of a DIFFERENT model.
+    """
+    resume = config.resume_from_checkpoint
+    if not resume:
+        return config.base_model
+    if resume.startswith("s3://"):
+        # The temp dir outlives this function (the model holds it open);
+        # in-cluster the pod's emptyDir reclaims it on exit, and locally
+        # a stale dir is a few GB, not lost state.
+        staged = Path(tempfile.mkdtemp(prefix="noka-osft-resume-"))
+        logger.info("staging resume checkpoint %s to %s", resume, staged)
+        download_checkpoint(resume, staged)
+        return staged
+    return Path(resume)
+
+
 def _build_setup(config: TrainConfig) -> _TrainingSetup:
     """Seed, resolve the device, load data/model, attach adapters, tokenize."""
     import torch
@@ -130,8 +161,9 @@ def _build_setup(config: TrainConfig) -> _TrainingSetup:
     # No pad-token fallback: the training loop uses a micro-batch of one
     # (no padding), so tokenizer.pad_token is never read. Revisit when
     # real batching exists.
-    tokenizer = AutoTokenizer.from_pretrained(config.base_model)
-    model = AutoModelForCausalLM.from_pretrained(config.base_model, torch_dtype="auto")
+    model_source = _resolve_model_source(config)
+    tokenizer = AutoTokenizer.from_pretrained(model_source)
+    model = AutoModelForCausalLM.from_pretrained(model_source, torch_dtype="auto")
     attach_adapters(model, config.unfreeze_rank_ratio, config.seed)
     model.to(device)
     trainable = trainable_parameter_count(model)

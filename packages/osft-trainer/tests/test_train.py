@@ -5,6 +5,7 @@ Installs the heavy runtime with: uv sync --group train
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -14,7 +15,12 @@ transformers = pytest.importorskip("transformers")
 from noka_osft.checkpoint_store import CheckpointUploadError, UploadResult  # noqa: E402
 from noka_osft.config import TrainConfig  # noqa: E402
 from noka_osft.samples import ChatSample  # noqa: E402
-from noka_osft.train import METADATA_FILENAME, run_training, tokenize_sample  # noqa: E402
+from noka_osft.train import (  # noqa: E402
+    METADATA_FILENAME,
+    _resolve_model_source,
+    run_training,
+    tokenize_sample,
+)
 
 CHAT_TEMPLATE = (
     "{% for message in messages %}"
@@ -187,6 +193,94 @@ def test_run_training_produces_hf_checkpoint(tmp_path, monkeypatch):
     # checkpoint loads as a plain model and its weights actually moved.
     after = AutoModelForCausalLM.from_pretrained(output_dir)
     assert not torch.equal(after.model.layers[0].self_attn.q_proj.weight, before_weight)
+
+
+# ─── incremental refresh (GAP-05): --resume-from-checkpoint ────────
+
+
+def resolve_config(resume_from_checkpoint=""):
+    """A config for _resolve_model_source — no training happens, so the
+    data/output paths never need to exist."""
+    return TrainConfig(
+        base_model="openai/gpt-oss-20b",
+        train_data_path="unused.jsonl",
+        output_dir="unused",
+        unfreeze_rank_ratio=0.25,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-4,
+        resume_from_checkpoint=resume_from_checkpoint,
+    )
+
+
+def test_resolve_model_source_defaults_to_the_base_model():
+    # Empty flag: fresh run, weights come from the hub id.
+    config = resolve_config()
+    assert _resolve_model_source(config) == "openai/gpt-oss-20b"
+
+
+def test_resolve_model_source_passes_local_paths_through(tmp_path):
+    staged = tmp_path / "staged-checkpoint"
+    config = resolve_config(resume_from_checkpoint=str(staged))
+    assert _resolve_model_source(config) == staged
+
+
+def test_resolve_model_source_stages_s3_checkpoints(monkeypatch):
+    # An s3:// URI is staged via download_checkpoint (marker-gated) to a
+    # fresh scratch dir; from_pretrained then reads the staged copy.
+    staged = {}
+
+    def fake_download(uri, destination):
+        staged["uri"] = uri
+        staged["dir"] = Path(destination)
+        Path(destination).mkdir(parents=True, exist_ok=True)
+        return Path(destination)
+
+    monkeypatch.setattr("noka_osft.train.download_checkpoint", fake_download)
+    source = _resolve_model_source(resolve_config("s3://noka-artifacts/checkpoints/m/run-1"))
+    assert staged["uri"] == "s3://noka-artifacts/checkpoints/m/run-1"
+    assert source == staged["dir"]
+
+
+def test_run_training_resumes_from_a_previous_checkpoint(tmp_path, monkeypatch):
+    # The incremental-refresh path: a second run starts from the first
+    # run's checkpoint (a local path here — the s3:// staging is covered
+    # by the _resolve_model_source tests) and records the lineage in
+    # train_metadata.json. Weights must move relative to BOTH the base
+    # model and the resumed checkpoint.
+    for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
+        monkeypatch.delenv(name, raising=False)
+    base_dir = build_tiny_base_model(tmp_path)
+    from transformers import AutoModelForCausalLM
+
+    def config_for(output_dir, resume_from_checkpoint=""):
+        return TrainConfig(
+            base_model=str(base_dir),
+            train_data_path=str(train_data_path(tmp_path)),
+            output_dir=str(output_dir),
+            unfreeze_rank_ratio=0.5,
+            epochs=1,
+            effective_batch_size=2,
+            learning_rate=1e-2,
+            resume_from_checkpoint=resume_from_checkpoint,
+        )
+
+    first_output = tmp_path / "output" / "run-1"
+    run_training(config_for(first_output))
+    second_output = tmp_path / "output" / "run-2"
+    run_training(config_for(second_output, resume_from_checkpoint=str(first_output)))
+
+    metadata = json.loads((second_output / METADATA_FILENAME).read_text(encoding="utf-8"))
+    assert metadata["resume_from_checkpoint"] == str(first_output)
+
+    def q_proj_weight(model_dir):
+        return (
+            AutoModelForCausalLM.from_pretrained(model_dir).model.layers[0].self_attn.q_proj.weight
+        )
+
+    second_weight = q_proj_weight(second_output)
+    assert not torch.equal(second_weight, q_proj_weight(base_dir))
+    assert not torch.equal(second_weight, q_proj_weight(first_output))
 
 
 def test_run_training_flushes_accumulated_gradient_at_epoch_end(tmp_path, monkeypatch):

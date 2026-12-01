@@ -28,6 +28,15 @@ class TrainConfig:
     effective_batch_size: int
     learning_rate: float
     seed: int = 0
+    # Incremental refresh (GAP-05): s3:// URI (or local path) of a
+    # previously uploaded checkpoint to CONTINUE training from —
+    # typically the previous promoted checkpoint, resolved with
+    # bootstrap's checkpoint_sync.resolve_training_base. Empty = fresh
+    # run from base_model. base_model still names the served model id
+    # either way (it keys the raw upload prefix and the metadata), so
+    # it must match the resumed checkpoint's base. The value lands in
+    # train_metadata.json via asdict(config) — the run's lineage.
+    resume_from_checkpoint: str = ""
     # In-cluster (the chart's TrainJob passes --upload-required): a run
     # whose checkpoint cannot reach S4 must fail loudly — the trainer
     # pod's emptyDir is destroyed on exit, so a green run without an
@@ -68,6 +77,13 @@ class TrainConfig:
         parser.add_argument("--effective-batch-size", type=int, default=32)
         parser.add_argument("--learning-rate", type=float, default=1e-4)
         parser.add_argument("--seed", type=int, default=0)
+        parser.add_argument(
+            "--resume-from-checkpoint",
+            default="",
+            help="s3:// URI (or local path) of a previously uploaded "
+            "checkpoint to continue training from — empty trains fresh "
+            "from the base model",
+        )
         parser.add_argument(
             "--upload-required",
             action="store_true",

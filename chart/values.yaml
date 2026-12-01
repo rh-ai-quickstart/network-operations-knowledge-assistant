@@ -291,6 +291,16 @@ osft:
   # training run: the trainer refuses an already-uploaded name (S4
   # _complete marker) before any GPU time is spent.
   checkpointName: model-1
+  # -- Incremental refresh (GAP-05): s3:// URI of a previously
+  # uploaded checkpoint to continue training from — typically the
+  # previous PROMOTED checkpoint, resolved with bootstrap's
+  # checkpoint_sync.resolve_training_base (the notebook's section 0
+  # does this). The trainer downloads it from S4 itself, so no PVC
+  # staging. Empty = fresh run from baseModel. baseModel must still
+  # name the same underlying model (it keys the raw upload prefix and
+  # the metadata), and checkpointName must still be bumped: the resumed
+  # run uploads under a NEW name, never over its parent.
+  resumeFromCheckpoint: ""
   # -- OSFT knobs (see notebooks/osft/osft_finetune.ipynb):
   # unfreeze_rank_ratio 0.2-0.3 is the recommended band.
   unfreezeRankRatio: "0.25"

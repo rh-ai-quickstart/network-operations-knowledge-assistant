@@ -51,6 +51,11 @@ spec:
       - --epochs={{ .Values.osft.epochs }}
       - --effective-batch-size={{ .Values.osft.effectiveBatchSize }}
       - --learning-rate={{ .Values.osft.learningRate }}
+      # Incremental refresh (GAP-05): empty = fresh run from the base
+      # model; an s3:// URI continues from a previously uploaded
+      # checkpoint, which the trainer stages from S4 itself — no PVC
+      # copy (osft.resumeFromCheckpoint).
+      - --resume-from-checkpoint={{ .Values.osft.resumeFromCheckpoint }}
       # In-cluster the checkpoint MUST reach S4: without this flag an
       # unset S4 env would exit 0 with the checkpoint lost to the
       # emptyDir pod.

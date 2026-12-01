@@ -34,12 +34,14 @@ The promotion gate lives in `packages/evals` — the fine-tuned model must score
 replaces the served model.
 
 **Continuous refresh** (re-runs on new corpus documents) is incremental: the
-OSFT notebook resolves the previous promoted checkpoint
+OSFT notebook (section 0) resolves the previous promoted checkpoint
 (`bootstrap.checkpoint_sync.resolve_training_base`) and passes it to the
-trainer as `--resume-from-checkpoint` (not yet honored by any trainer image —
-APPENG-7098 tracks the real trainer; staging the checkpoint is manual until
-then), and records the chain in the registry
-(`CheckpointLineage.parent_checkpoint`). A promoted new version reaches the
+trainer as `--resume-from-checkpoint` — the trainer downloads it from S4
+itself (marker-gated), so there is no manual staging step, and the chart
+exposes the same knob as `osft.resumeFromCheckpoint`. The chain is recorded
+in the registry at promotion time
+(`promote-checkpoint --parent-checkpoint`, landing in
+`CheckpointLineage.parent_checkpoint`). A promoted new version reaches the
 GPU serving layer through the canary ramp in `bootstrap.canary`
 (`canaryTrafficPercent` 10 → 25 → 50 → 100) instead of a hard cutover — see
 that module's docstring for the KServe deployment-mode prerequisite.

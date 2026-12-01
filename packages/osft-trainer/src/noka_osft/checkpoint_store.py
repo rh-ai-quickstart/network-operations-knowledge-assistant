@@ -1,4 +1,4 @@
-"""Raw (ungated) checkpoint upload to S4.
+"""Raw (ungated) checkpoint upload to and download from S4.
 
 The trainer uploads its output under ``checkpoints/`` — deliberately a
 DIFFERENT prefix from the promotion seam (``packages/bootstrap``
@@ -7,7 +7,10 @@ DIFFERENT prefix from the promotion seam (``packages/bootstrap``
 directly. The promotion flow that will consume it (download from here,
 run the eval gate, re-stage to the serving prefix) is not implemented
 yet — GAP-14; today ``sync_checkpoint`` takes a local checkpoint
-directory plus a pre-computed gate report. When it exists it must keep
+directory plus a pre-computed gate report. What DOES read this prefix
+(and the gated one) is ``download_checkpoint`` — the incremental-refresh
+seam (GAP-05): the next training run resumes from a previously
+uploaded/promoted checkpoint instead of the bare base model. When it exists it must keep
 the prefixes separate: not because the raw ``_complete`` marker could
 bypass the gate (``sync_checkpoint`` parses the gate report and refuses
 a failed one before its own staging marker is even considered — the
@@ -20,7 +23,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from noka_osft.s4 import S4Settings, s4_client
+from noka_osft.s4 import S4Settings, parse_s3_uri, s4_client
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,10 @@ DELETE_OBJECTS_CHUNK = 1000
 
 class CheckpointUploadError(Exception):
     """Checkpoint upload failed (missing/empty dir, refused delete, raced name)."""
+
+
+class CheckpointDownloadError(Exception):
+    """Checkpoint download failed (no completion marker / no files)."""
 
 
 @dataclass(frozen=True)
@@ -180,3 +187,47 @@ def upload_checkpoint(
         client.upload_file(str(path), settings.bucket, key)
     client.put_object(Bucket=settings.bucket, Key=marker_key, Body=b"")
     return UploadResult(uri=f"s3://{settings.bucket}/{prefix}", uploaded=True)
+
+
+def download_checkpoint(
+    checkpoint_uri: str,
+    destination_dir: str | Path,
+    settings: S4Settings | None = None,
+    client=None,
+) -> Path:
+    """Materialize a previously-uploaded checkpoint into ``destination_dir``.
+
+    The inverse of ``upload_checkpoint``, and the trainer's
+    incremental-refresh seam (GAP-05): the next run starts from the
+    previous checkpoint instead of the bare base model. Every object
+    under the URI's prefix is downloaded to its relative path (nested
+    dirs are created); the ``_complete`` marker is upload bookkeeping
+    and is deliberately not written. Returns ``destination_dir``.
+
+    A prefix without the marker holds a PARTIAL upload (or matches
+    nothing — a typo'd URI): training on half a checkpoint would
+    silently produce garbage weights with a green exit code, so it is
+    refused. ``_existing_keys`` filters at slash boundaries, so a
+    sibling checkpoint under a longer name never leaks in.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    bucket, prefix = parse_s3_uri(checkpoint_uri)
+    prefix = prefix.rstrip("/")
+    marker_key = f"{prefix}/{COMPLETE_MARKER}"
+    keys = _existing_keys(client, bucket, prefix)
+    if marker_key not in keys:
+        raise CheckpointDownloadError(
+            f"no completed checkpoint at {checkpoint_uri} "
+            f"({COMPLETE_MARKER} marker missing: partial upload or wrong URI)"
+        )
+    files = sorted(key for key in keys if key != marker_key)
+    if not files:
+        raise CheckpointDownloadError(f"checkpoint at {checkpoint_uri} has no files")
+    destination = Path(destination_dir)
+    for key in files:
+        target = destination / key.removeprefix(prefix + "/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        logger.info("downloading %s", key)
+        client.download_file(bucket, key, str(target))
+    return destination

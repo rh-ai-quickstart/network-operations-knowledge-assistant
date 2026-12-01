@@ -1,10 +1,14 @@
-"""S4 wiring: source resolution, checkpoint upload, settings."""
+"""S4 wiring: source resolution, checkpoint upload/download, settings."""
+
+from pathlib import Path
 
 import pytest
 from noka_osft.checkpoint_store import (
     COMPLETE_MARKER,
+    CheckpointDownloadError,
     CheckpointUploadError,
     checkpoint_s3_prefix,
+    download_checkpoint,
     upload_checkpoint,
     uploaded_checkpoint_uri,
 )
@@ -26,6 +30,7 @@ class FakeS3Client:
         self.page_size = page_size
         self.delete_failures = set(delete_failures)
         self.uploads = []
+        self.downloads = []
         self.deletes = []
         self.operations = []  # ("upload"|"delete", key) in call order
         self.objects = {}
@@ -62,6 +67,10 @@ class FakeS3Client:
             self.operations.append(("delete", key))
             self.existing_keys.discard(key)
         return {"Errors": errors} if errors else {}
+
+    def download_file(self, bucket, key, path):
+        self.downloads.append((bucket, key))
+        Path(path).write_text(self.objects[(bucket, key)], encoding="utf-8")
 
     def get_object(self, Bucket, Key):
         class Body:
@@ -314,6 +323,105 @@ def test_uploaded_checkpoint_uri_none_when_prefix_absent():
 def test_upload_checkpoint_empty_dir_is_an_error(tmp_path):
     with pytest.raises(CheckpointUploadError, match="missing or empty"):
         upload_checkpoint(tmp_path, "m", settings=settings(), client=FakeS3Client())
+
+
+# ─── checkpoint download (incremental refresh, GAP-05) ──────────────
+
+
+def seed_uploaded_checkpoint(client, prefix="checkpoints/m/run-1"):
+    """A completed upload: files + marker, contents in ``objects``."""
+    keys = [f"{prefix}/model.safetensors", f"{prefix}/nested/tokenizer.json"]
+    for key in keys:
+        client.existing_keys.add(key)
+        client.objects[("noka-artifacts", key)] = key.rsplit("/", 1)[-1] + "-content"
+    marker = f"{prefix}/{COMPLETE_MARKER}"
+    client.existing_keys.add(marker)
+    client.objects[("noka-artifacts", marker)] = ""
+    return prefix
+
+
+def test_download_checkpoint_materializes_files_not_marker(tmp_path):
+    client = FakeS3Client()
+    seed_uploaded_checkpoint(client)
+    staged = download_checkpoint(
+        "s3://noka-artifacts/checkpoints/m/run-1",
+        tmp_path / "staged",
+        settings=settings(),
+        client=client,
+    )
+    assert staged == tmp_path / "staged"
+    assert (tmp_path / "staged/model.safetensors").read_text(encoding="utf-8") == (
+        "model.safetensors-content"
+    )
+    # Nested relative paths are preserved (the fake writes through
+    # download_file, which mkdirs the parent).
+    assert (tmp_path / "staged/nested/tokenizer.json").read_text(encoding="utf-8") == (
+        "tokenizer.json-content"
+    )
+    # The marker is upload bookkeeping, not checkpoint content.
+    assert not (tmp_path / "staged/_complete").exists()
+
+
+def test_download_checkpoint_refuses_partial_upload(tmp_path):
+    # Files without the marker are a partial upload (the inverse of the
+    # upload's marker-last ordering): training on half a checkpoint
+    # would produce garbage weights with a green exit code.
+    client = FakeS3Client(existing_keys=["checkpoints/m/run-1/model.safetensors"])
+    with pytest.raises(CheckpointDownloadError, match="_complete"):
+        download_checkpoint(
+            "s3://noka-artifacts/checkpoints/m/run-1",
+            tmp_path,
+            settings=settings(),
+            client=client,
+        )
+    assert client.downloads == []
+
+
+def test_download_checkpoint_refuses_absent_prefix(tmp_path):
+    # A typo'd URI must fail loudly, not "succeed" with an empty
+    # destination that from_pretrained would then reject confusingly.
+    client = FakeS3Client()
+    with pytest.raises(CheckpointDownloadError, match="wrong URI"):
+        download_checkpoint(
+            "s3://noka-artifacts/checkpoints/m/nope",
+            tmp_path,
+            settings=settings(),
+            client=client,
+        )
+
+
+def test_download_checkpoint_refuses_marker_only_prefix(tmp_path):
+    # Marker but no files: not a checkpoint anyone can train from.
+    client = FakeS3Client(existing_keys=["checkpoints/m/run-1/_complete"])
+    with pytest.raises(CheckpointDownloadError, match="no files"):
+        download_checkpoint(
+            "s3://noka-artifacts/checkpoints/m/run-1",
+            tmp_path,
+            settings=settings(),
+            client=client,
+        )
+
+
+def test_download_checkpoint_ignores_sibling_checkpoints(tmp_path):
+    # _existing_keys filters at slash boundaries: run-1-v2's files must
+    # not leak into run-1's staging dir (nor trip its marker check).
+    client = FakeS3Client()
+    seed_uploaded_checkpoint(client, prefix="checkpoints/m/run-1")
+    seed_uploaded_checkpoint(client, prefix="checkpoints/m/run-1-v2")
+    download_checkpoint(
+        "s3://noka-artifacts/checkpoints/m/run-1",
+        tmp_path / "staged",
+        settings=settings(),
+        client=client,
+    )
+    assert (tmp_path / "staged/model.safetensors").exists()
+    # The sibling's files share the same relative names, so the exact
+    # download list is the discriminator: nothing from run-1-v2.
+    downloaded_keys = [key for _, key in client.downloads]
+    assert downloaded_keys == [
+        "checkpoints/m/run-1/model.safetensors",
+        "checkpoints/m/run-1/nested/tokenizer.json",
+    ]
 
 
 def test_settings_from_env(monkeypatch):
