@@ -5,8 +5,9 @@ reads the FT dataset the seed job wrote (``sdg/ft_dataset.jsonl``), runs the
 four SDG Hub ``knowledge_infusion`` flows against the teacher model's
 OpenAI-compatible endpoint, and uploads the concatenated output to S4 as
 ``sdg/sdg_output.jsonl`` — the same object the notebook produced by hand, so
-the OSFT fine-tuning step and the artifacts fetch (``bootstrap
-fetch-artifacts``) need no manual notebook run.
+the OSFT fine-tuning step needs no manual notebook run (nothing else
+in-cluster reads it; the artifacts fetch deliberately does not download it,
+see ``artifacts.py``).
 
 The teacher endpoint is probed for health first (a freshly deployed vLLM
 predictor downloads its weights before serving), so this is safe to run as a
@@ -50,7 +51,8 @@ FLOW_NAMES = (
     "knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",
 )
 # Output object: the notebook's manual upload target, consumed by the OSFT
-# TrainJob and the artifacts fetch (also in artifacts.py DEFAULT_ARTIFACTS).
+# TrainJob only (deliberately absent from artifacts.py DEFAULT_ARTIFACTS —
+# nothing in-cluster other than the TrainJob reads it).
 SDG_OUTPUT_S3_KEY = "sdg/sdg_output.jsonl"
 # Teacher endpoint: the Service the llm-service subchart renders for the
 # teacher model (chart values sdg.teacherUrl / llm-service.models key).
@@ -192,6 +194,20 @@ def _has_content(row: dict, column: str) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _is_permanent_probe_error(error: Exception) -> bool:
+    """A probe failure that retrying cannot fix: an HTTP 4xx answer from the
+    endpoint (wrong URL/path, auth failure, malformed request) means the
+    teacher is misconfigured — retrying only burns the Job's whole
+    30-minute budget. Connection failures and 5xx/429 are the not-ready-yet
+    signals a vLLM predictor still loading its weights emits, and those are
+    retried. Works duck-typed on ``status_code`` so test doubles need no
+    openai dependency."""
+    status_code = getattr(error, "status_code", None)
+    if not isinstance(status_code, int):
+        return False
+    return 400 <= status_code < 500 and status_code != 429
+
+
 def _wait_for_teacher(teacher, timeout_seconds: int | None = None) -> None:
     """Block until the teacher's /models responds (vLLM ready to serve)."""
     timeout_seconds = timeout_seconds or int(
@@ -203,6 +219,11 @@ def _wait_for_teacher(teacher, timeout_seconds: int | None = None) -> None:
             teacher.models.list()
             return
         except Exception as error:  # noqa: BLE001 - any probe error means not ready
+            if _is_permanent_probe_error(error):
+                raise SdgError(
+                    f"teacher endpoint rejected the probe (permanent, not retried; "
+                    f"check {TEACHER_API_BASE_ENV}/{TEACHER_MODEL_ENV}): {error}"
+                ) from error
             if time.monotonic() > deadline:
                 raise SdgError(
                     f"teacher not ready after {timeout_seconds}s "
@@ -229,15 +250,20 @@ def _flow_yaml_path(flow_name: str) -> str:
     return str(Path(sdg_hub.__file__).parent / "flows" / flow_name / "flow.yaml")
 
 
+def _litellm_model_string() -> str:
+    """Model string for the flows' LLM blocks: LiteLLM routes
+    ``hosted_vllm/<name>`` to an OpenAI-compatible api_base, and ``<name>``
+    must equal the teacher vLLM's --served-model-name (the chart passes it
+    as TEACHER_MODEL from the sdg.teacherModel value)."""
+    return LITELLM_HOSTED_VLLM_PREFIX + os.environ.get(TEACHER_MODEL_ENV, DEFAULT_TEACHER_MODEL)
+
+
 def _run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
     """Run every knowledge-infusion flow over the seed rows via SDG Hub."""
     from datasets import Dataset
     from sdg_hub import Flow
 
-    # LiteLLM (which the flow LLM blocks call) routes hosted_vllm/<name>
-    # to an OpenAI-compatible api_base; <name> must match the teacher
-    # vLLM's --served-model-name.
-    model = LITELLM_HOSTED_VLLM_PREFIX + os.environ.get(TEACHER_MODEL_ENV, DEFAULT_TEACHER_MODEL)
+    model = _litellm_model_string()
     api_base = str(teacher.base_url)
     seed_dataset = Dataset.from_list([{**row, **ICL_EXAMPLE} for row in seed_rows])
     generated: dict[str, list[dict]] = {}

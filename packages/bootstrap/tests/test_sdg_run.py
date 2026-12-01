@@ -301,3 +301,95 @@ def test_icl_example_is_required_by_at_least_one_flow():
         Flow.from_yaml(_flow_yaml_path(flow_name)).validate_dataset(ft_dataset_only)
         for flow_name in FLOW_NAMES
     )
+
+
+# ─── Env → client/model wiring (the path the Job actually takes) ────────
+
+
+def test_litellm_model_string_reads_teacher_model_env(monkeypatch):
+    """The flows' LLM blocks get their model from TEACHER_MODEL: a teacher
+    swap must be a one-env-var change, not an edit inside sdg_run."""
+    from bootstrap.sdg_run import _litellm_model_string
+
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
+    assert _litellm_model_string() == "hosted_vllm/openai/gpt-oss-120b"
+
+    monkeypatch.setenv("TEACHER_MODEL", "openai/gpt-oss-120b-v2")
+    assert _litellm_model_string() == "hosted_vllm/openai/gpt-oss-120b-v2"
+
+
+def test_teacher_client_reads_api_base_env(monkeypatch):
+    """_teacher_client builds the OpenAI client from VLLM_API_BASE (the
+    chart's sdg.teacherUrl); a wrong URL would otherwise be hardcoded."""
+    import sys
+    import types
+
+    constructed = {}
+
+    class FakeOpenAI:
+        def __init__(self, base_url, api_key):
+            constructed["base_url"] = base_url
+            constructed["api_key"] = api_key
+
+    fake_module = types.ModuleType("openai")
+    fake_module.OpenAI = FakeOpenAI
+    monkeypatch.setitem(sys.modules, "openai", fake_module)
+    monkeypatch.setenv("VLLM_API_BASE", "http://teacher-chart:80/v1")
+
+    from bootstrap.sdg_run import _teacher_client
+
+    teacher = _teacher_client()
+    assert isinstance(teacher, FakeOpenAI)
+    assert constructed["base_url"] == "http://teacher-chart:80/v1"
+    assert constructed["api_key"] == "EMPTY"
+
+
+def test_run_sdg_fails_fast_when_the_probe_gets_a_permanent_4xx(monkeypatch):
+    """An HTTP 4xx from the probe (wrong URL, auth failure) is a
+    misconfiguration: retrying it for the full 30-minute budget only
+    delays the inevitable failure. The runner must raise immediately."""
+    import types
+
+    import bootstrap.sdg_run as sdg_run
+
+    class _StatusModels:
+        """Probe double raising an openai-APIStatusError-shaped error
+        (``status_code`` attribute) on every call."""
+
+        def __init__(self, status_code: int, message: str) -> None:
+            self.status_code = status_code
+            self.message = message
+            self.probes = 0
+
+        def list(self) -> list:
+            self.probes += 1
+            error = RuntimeError(self.message)
+            error.status_code = self.status_code
+            raise error
+
+    monkeypatch.setattr(sdg_run, "POLL_INTERVAL_SECONDS", 0)
+    client = make_client(SEED_ROWS)
+
+    # 404: permanent — one probe, immediate failure, no sleep loop.
+    permanent = _StatusModels(404, "404 page not found")
+    with pytest.raises(SdgError, match="permanent"):
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=types.SimpleNamespace(models=permanent),
+            run_flows=fake_run_flows,
+        )
+    assert permanent.probes == 1
+    assert client.put_calls == []
+
+    # 503: transient — still retried until the deadline, not failed fast.
+    transient = _StatusModels(503, "service unavailable")
+    monkeypatch.setenv("SDG_WAIT_SECONDS", "0")
+    with pytest.raises(SdgError, match="teacher not ready"):
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=types.SimpleNamespace(models=transient),
+            run_flows=fake_run_flows,
+        )
+    assert transient.probes >= 1

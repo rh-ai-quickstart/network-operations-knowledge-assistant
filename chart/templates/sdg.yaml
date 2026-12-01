@@ -3,8 +3,9 @@
 # notebooks/sdg/knowledge_tuning.ipynb Workbench run. Runs the four SDG
 # Hub knowledge-infusion flows over the seed job's FT dataset
 # (sdg/ft_dataset.jsonl) against the in-cluster vLLM teacher and writes
-# sdg/sdg_output.jsonl to S4 — the OSFT fine-tuning step and the artifacts
-# fetch read the same object the notebook used to upload by hand.
+# sdg/sdg_output.jsonl to S4 — the object the notebook used to upload by
+# hand, read by the OSFT fine-tuning step (the artifacts fetch deliberately
+# does not download it; see bootstrap artifacts.py).
 # Runs after the seed job (hook weight 7 > 5); the runner probes the
 # teacher (sdg.waitSeconds) so it also waits out the predictor's initial
 # weight download.
@@ -34,6 +35,8 @@ spec:
           env:
             - name: VLLM_API_BASE
               value: {{ .Values.sdg.teacherUrl | quote }}
+            - name: TEACHER_MODEL
+              value: {{ .Values.sdg.teacherModel | quote }}
             - name: SDG_WAIT_SECONDS
               value: {{ .Values.sdg.waitSeconds | quote }}
             {{- include "noka.s4Env" . | nindent 12 }}

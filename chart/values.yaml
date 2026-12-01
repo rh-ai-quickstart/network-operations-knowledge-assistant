@@ -146,6 +146,11 @@ sdg:
   # -- OpenAI-compatible base URL of the teacher (the Service the
   # llm-service subchart renders for the gpt-oss-120b model key).
   teacherUrl: http://gpt-oss-120b-vllm:80/v1
+  # -- Teacher model name; must equal the teacher vLLM's
+  # --served-model-name (the llm-service.models.<key>.id value). A
+  # mismatch passes the health probe (any served model answers /models)
+  # but fails deep inside LiteLLM at generation time.
+  teacherModel: openai/gpt-oss-120b
   # -- How long the job waits for the teacher to pass /models before
   # failing (the predictor downloads weights before serving).
   waitSeconds: "1800"
