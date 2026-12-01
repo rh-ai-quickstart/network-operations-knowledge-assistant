@@ -20,7 +20,7 @@ from bootstrap.sdg_run import (
     run_sdg,
 )
 
-from tests.fake_s3 import FakeS3Client
+from tests.fake_s3 import ClientError, FakeS3Client
 
 BUCKET = "test-bucket"
 FT_DATASET_KEY = "sdg/ft_dataset.jsonl"
@@ -128,6 +128,27 @@ def test_run_sdg_raises_when_the_seed_dataset_is_missing():
             run_flows=fake_run_flows,
         )
     assert (BUCKET, SDG_OUTPUT_S3_KEY) not in client.objects
+
+
+def test_run_sdg_omits_seed_hint_when_the_fetch_fails_for_other_reasons():
+    # AccessDenied means the dataset exists but this fetch failed — the
+    # seed-corpus hint would send the user in the wrong direction.
+    client = make_client(SEED_ROWS)
+
+    def access_denied(Bucket, Key):  # noqa: N803
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
+
+    client.get_object = access_denied
+
+    with pytest.raises(SdgError) as excinfo:
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=FakeTeacher(),
+            run_flows=fake_run_flows,
+        )
+    assert "cannot read the FT dataset" in str(excinfo.value)
+    assert "seed-corpus" not in str(excinfo.value)
 
 
 def test_run_sdg_raises_when_the_seed_dataset_is_empty():

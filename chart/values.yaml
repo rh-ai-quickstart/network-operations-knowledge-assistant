@@ -154,8 +154,10 @@ sdg:
   # served-model check right after the health probe.
   teacherModel: openai/gpt-oss-120b
   # -- How long the job waits for the teacher to pass /models before
-  # failing (the teacher downloads weights before serving).
-  waitSeconds: "1800"
+  # failing (the teacher downloads weights before serving). Matches the
+  # teacher's 60-min first-start budget (startupProbe in
+  # templates/sdg-teacher.yaml); the PVC cache makes later starts fast.
+  waitSeconds: "3600"
   # In-cluster teacher server (templates/sdg-teacher.yaml): a plain vLLM
   # Deployment + Service with a dedicated RWO PVC — deliberately not an
   # llm-service model, because the subchart renders servingRuntime

@@ -92,16 +92,18 @@ REQUIRED_GENERATED_COLUMNS = ("question", "response")
 # Conservative per-flow floor on generated rows, as a fraction of the seed
 # row count. The flows' output can legitimately be smaller than the seed
 # set — sdg_hub 0.9.3's TagParserBlock drops unparseable teacher
-# completions and every knowledge-infusion flow ends with a
-# ColumnValueFilterBlock faithfulness filter — so a strict >= would be
+# completions and three of the four knowledge-infusion flows (all but
+# key_facts, which ends at TagParser) end with a ColumnValueFilterBlock
+# faithfulness filter — so a strict >= would be
 # wrong. But a flow that kept almost nothing means the teacher's
 # completions were mostly garbage, and the zero-row/blank-column guards
 # do not catch a shrunken-but-valid remainder (it would quietly train
 # the OSFT step on a sliver of the corpus). Below this fraction of the
 # seed rows the run fails instead.
 MIN_FLOW_OUTPUT_RATIO = 0.25
-# How long to wait for the teacher to pass /models before giving up.
-DEFAULT_WAIT_TIMEOUT_SECONDS = 1800
+# How long to wait for the teacher to pass /models before giving up
+# (the chart plumbs the same budget via SDG_WAIT_SECONDS).
+DEFAULT_WAIT_TIMEOUT_SECONDS = 3600
 POLL_INTERVAL_SECONDS = 10
 
 
@@ -202,9 +204,15 @@ def _read_seed_rows(client, bucket: str) -> list[dict]:
     try:
         body = client.get_object(Bucket=bucket, Key=FT_DATASET_S3_KEY)["Body"].read()
     except client.exceptions.ClientError as error:
+        # The seed-corpus hint only fits a dataset that is genuinely
+        # missing; AccessDenied/5xx mean the object exists but this
+        # fetch failed, and the hint would send the user in the wrong
+        # direction. Duck-typed on .response (test doubles may not
+        # carry it) the same way _is_permanent_probe_error is.
+        error_code = getattr(error, "response", {}).get("Error", {}).get("Code")
+        hint = " (run 'python -m bootstrap seed-corpus' first)" if error_code == "NoSuchKey" else ""
         raise SdgError(
-            f"cannot read the FT dataset s3://{bucket}/{FT_DATASET_S3_KEY} "
-            "(run 'python -m bootstrap seed-corpus' first)"
+            f"cannot read the FT dataset s3://{bucket}/{FT_DATASET_S3_KEY}{hint}"
         ) from error
     rows = []
     for line_number, line in enumerate(body.decode().splitlines(), start=1):
@@ -241,7 +249,7 @@ def _is_permanent_probe_error(error: Exception) -> bool:
     """A probe failure that retrying cannot fix: an HTTP 4xx answer from the
     endpoint (wrong URL/path, auth failure, malformed request) means the
     teacher is misconfigured — retrying only burns the whole teacher-wait
-    budget (SDG_WAIT_SECONDS, 30 minutes by default) inside the Job's 4-hour
+    budget (SDG_WAIT_SECONDS, 60 minutes by default) inside the Job's 4-hour
     deadline. Connection failures and 5xx/429 are the not-ready-yet signals
     a vLLM server still loading its weights emits, and those are retried.
     Works duck-typed on ``status_code`` so test doubles need no openai

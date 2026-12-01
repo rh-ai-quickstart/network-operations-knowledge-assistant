@@ -4,7 +4,12 @@ from pathlib import Path
 
 
 class ClientError(Exception):
-    pass
+    """Matches botocore's ClientError shape: the first argument lands on
+    ``.response`` so code can branch on response["Error"]["Code"]."""
+
+    def __init__(self, error_response: dict, operation_name: str) -> None:
+        super().__init__(error_response, operation_name)
+        self.response = error_response
 
 
 class Exceptions:
@@ -59,7 +64,9 @@ class FakeS3Client:
     def get_object(self, Bucket: str, Key: str) -> dict:  # noqa: N803
         content = self.objects.get((Bucket, Key))
         if content is None:
-            raise ClientError({"Code": "404"}, "GetObject")
+            # Real S3 answers a GetObject miss with NoSuchKey (head
+            # requests synthesize "404"); callers branch on that code.
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         return {"Body": _BytesBody(content)}
 
     def _put(self, bucket: str, key: str, content: bytes) -> None:

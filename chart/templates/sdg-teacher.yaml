@@ -72,6 +72,12 @@ spec:
             - {{ .Values.sdg.teacherModel | quote }}
             - --served-model-name
             - {{ .Values.sdg.teacherModel | quote }}
+            # --port is rendered here, not taken from sdg.teacher.args:
+            # vllm-openai's api_server defaults to 8000 while the
+            # containerPort/probes/Service below all say 8080 — the flag
+            # must survive any args override.
+            - --port
+            - "8080"
             {{- range .Values.sdg.teacher.args }}
             - {{ . | quote }}
             {{- end }}
@@ -83,20 +89,30 @@ spec:
                   name: hf-token
                   key: HF_TOKEN
             {{- end }}
+          # startupProbe owns the first-start budget: vLLM binds its HTTP
+          # listener only after engine init, so /health fails for the
+          # whole ~60GB weight download. Readiness and liveness start only
+          # after startup succeeds — without this gate the liveness budget
+          # (~10 min) is far shorter than the download budget and the
+          # kubelet would restart-loop the pod mid-download.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 15
+            failureThreshold: 240 # 60 min: first start downloads ~60GB of weights
           readinessProbe:
             httpGet:
               path: /health
               port: 8080
-            initialDelaySeconds: 30
             periodSeconds: 15
-            failureThreshold: 240 # first start downloads ~60GB of weights
+            failureThreshold: 4
           livenessProbe:
             httpGet:
               path: /health
               port: 8080
-            initialDelaySeconds: 60
             periodSeconds: 30
-            failureThreshold: 20
+            failureThreshold: 20 # ~10 min of failures once serving
           volumeMounts:
             - name: model-cache
               mountPath: /model-cache

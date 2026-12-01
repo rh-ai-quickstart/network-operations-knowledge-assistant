@@ -269,7 +269,7 @@ deploy: helm-dep
 ## Helm waits synchronously on post-install hooks. The SDG job's budget
 ## is activeDeadlineSeconds=14400 (4h), and the teacher's weight download
 ## happens INSIDE that budget (the job polls the teacher for up to
-## sdg.waitSeconds=1800 before generating), so a healthy run can
+## sdg.waitSeconds=3600 before generating), so a healthy run can
 ## legitimately take hours. The default 30m timeout would report the
 ## release FAILED while the job is still running — and the next same-tag
 ## redeploy would then kill the still-running job (before-hook-creation)
