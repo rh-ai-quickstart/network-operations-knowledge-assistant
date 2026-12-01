@@ -343,6 +343,17 @@ mlflow:
   # -- ServiceAccount that SDG/OSFT/eval jobs use to authenticate to the
   # platform MLflow; bound to the mlflow-operator-mlflow-edit ClusterRole.
   serviceAccount: mlflow-client
+  # -- Create the mlflow-client ServiceAccount and its Role/RoleBindings
+  # (templates/mlflow-rbac.yaml). Set false when they are pre-provisioned
+  # out-of-band: the nightly CI namespace is managed by a namespace-only
+  # admin token that cannot create the RoleBinding referencing the
+  # platform ClusterRole (RBAC escalation check), so
+  # scripts/ci/setup-nightly-namespace.sh creates them with cluster-admin
+  # and the CI release deploys with mlflow.rbac.create=false. The
+  # ServiceAccount must exist either way — the eval/model-sync/bootstrap
+  # Jobs run as it.
+  rbac:
+    create: true
   # -- Registered-model name for the served LLM snapshot staged by the
   # model-sync hook; the version's source is s3://<bucket>/models/<id>.
   modelName: gpt-oss-20b

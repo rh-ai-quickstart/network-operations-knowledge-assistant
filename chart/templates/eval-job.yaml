@@ -59,11 +59,9 @@ spec:
               # Cold-stack guard: `make deploy` returns before the model
               # server finishes loading (helm upgrade without --wait), and
               # lm-eval against unready endpoints fails the leg — a false
-              # gate FAILED on a healthy configuration. Same /health poll
-              # the CI runner does (run-nightly-evals.sh), budgeted for a
-              # cold model load instead of a warm port-forward. httpx (not
-              # curl) because it is a baked runtime dependency of this
-              # image.
+              # gate FAILED on a healthy configuration. Bounded /health
+              # poll, budgeted for a cold model load. httpx (not curl)
+              # because it is a baked runtime dependency of this image.
               python -c '
               import os, sys, time
               import httpx
@@ -114,10 +112,10 @@ spec:
                 --output eval-results/gate.json
           env:
             {{- if eq .Values.serving.device "cpu-dev" }}
-            # Same device-keyed Service/model-name resolution as the CI
-            # runner (scripts/ci/run-nightly-evals.sh): llama.cpp ignores
-            # the model field, so it keeps the bare name. The RAGAS judge
-            # targets the same in-cluster model server (/v1 appended).
+            # Device-keyed Service/model-name resolution: llama.cpp
+            # ignores the model field, so it keeps the bare name. The
+            # RAGAS judge targets the same in-cluster model server
+            # (/v1 appended).
             - name: MODEL_URL
               value: http://llama-server:8080
             - name: MODEL_NAME

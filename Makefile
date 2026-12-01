@@ -72,7 +72,7 @@ UI_PACKAGE := noka-ui
 # the eval image backs the optional in-cluster eval Job).
 APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-evals
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-run evals-in-cluster
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -251,6 +251,7 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set osft.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set mlflow.rbac.create=false --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	# Negative paths: the eval-job template's `fail` guards must reject
 	# an enabled job without a runId, and one without the MLflow it logs
 	# to — a render that silently succeeded would deploy a broken Job.
@@ -391,12 +392,6 @@ test-short-e2e:
 	kubectl wait --for=condition=Available deployment --all -n $(NAMESPACE) --timeout=600s
 	kubectl wait --for=condition=complete job --all -n $(NAMESPACE) --timeout=900s
 	helm test $(HELM_RELEASE) -n $(NAMESPACE)
-
-## evals-run: nightly LLM evals (lm-eval base/tuned + RAGAS + promotion gate
-## + base-vs-tuned-vs-tuned+RAG comparison) against the deployed stack.
-## Requires an oc login to the target cluster.
-evals-run:
-	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) bash scripts/ci/run-nightly-evals.sh
 
 ## evals-in-cluster: run the eval legs as an in-cluster Job (APPENG-7099)
 ## against in-cluster endpoints — no port-forward. The Job logs its gating

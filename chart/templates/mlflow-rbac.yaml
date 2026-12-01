@@ -1,10 +1,15 @@
-{{- if .Values.mlflow.enabled }}
+{{- if and .Values.mlflow.enabled .Values.mlflow.rbac.create }}
 # Access to the RHOAI platform MLflow (kubernetes-auth): the server
 # authorizes each request via SelfSubjectAccessReview against
 # mlflow.kubeflow.org resources (experiments, registeredmodels, datasets),
 # so the consuming ServiceAccount needs matching RBAC in this namespace.
 # Jobs also need the service CA to trust the TLS endpoint — mount the
 # openshift-service-ca.crt ConfigMap and set REQUESTS_CA_BUNDLE to it.
+# Skipped entirely when mlflow.rbac.create=false: the objects are then
+# expected pre-provisioned out-of-band (scripts/ci/
+# setup-nightly-namespace.sh mirrors them for the nightly CI namespace,
+# whose namespace-admin token cannot create the ClusterRole-referencing
+# RoleBinding itself — RBAC escalation).
 apiVersion: v1
 kind: ServiceAccount
 metadata:

@@ -11,7 +11,7 @@
 #
 # lm-eval writes its raw output as a timestamped, model-named file
 # (<OUTPUT_DIR>/<model>/results_<date_id>.json); a normalized copy is placed
-# at $OUTPUT_DIR/results.json, the stable path evals-gate / evals-compare
+# at $OUTPUT_DIR/results.json, the stable path evals-gate
 # read.
 set -euo pipefail
 

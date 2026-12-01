@@ -1,7 +1,7 @@
 # noka-evals
 
-Evaluation harness for the Network Operations Knowledge Assistant. Two eval
-legs feed one composite promotion gate (≥ 0.70) for MLflow model-registry promotion:
+Evaluation for the Network Operations Knowledge Assistant. Two eval legs
+feed one composite promotion gate (≥ 0.70):
 
 1. **Telecom MCQ accuracy** — lm-eval custom tasks over the
    [GSMA/ot-lite](https://huggingface.co/datasets/GSMA/ot-lite) dataset
@@ -14,22 +14,34 @@ legs feed one composite promotion gate (≥ 0.70) for MLflow model-registry prom
 
 Composite = 0.5 × MCQ accuracy + 0.5 × RAGAS mean.
 
-The MCQ leg runs against **both** model endpoints (base and OSFT-tuned);
-combined with the RAGAS leg over the BFF this yields the POC step-4 4.2
-three-configuration comparison (base / tuned / tuned+RAG) — see
-`evals-compare` below.
+The legs run **in-cluster** as a Job against in-cluster endpoints (the
+model-server Service and the BFF Service — no CI port-forward), log the
+gating metrics as one finished MLflow run in the platform MLflow, and run
+the promotion gate on that run, so the Job's exit status is the gate
+verdict. The nightly workflow triggers it via `make evals-in-cluster`; the
+scores are read from MLflow (or the EvalHub UI backed by it), not from CI
+artifacts.
 
-## Layout
+## What remains here, and why (APPENG-7103)
 
-- `tasks/` — lm-eval custom task YAMLs
-- `ragas/noc_questions.jsonl` — RAGAS fixture questions
-- `run_lm_eval.sh` — MCQ leg runner (needs a running OpenAI-compatible endpoint)
-- `src/evals/pairs.py` — builds (question, answer, contexts, ground_truth)
-  pairs from a running BFF
-- `src/evals/ragas_runner.py` — RAGAS leg runner
-- `src/evals/composite.py` + `gate.py` — composite score + promotion gate CLI
-- `src/evals/comparison.py` + `compare.py` — base / tuned / tuned+RAG
-  comparison report + CLI
+The CI-runner eval harness is retired. What was deleted and what stayed:
+
+| Kept | Why |
+| --- | --- |
+| `run_lm_eval.sh`, `tasks/` | the MCQ leg — lm-eval custom task YAMLs are first-class, no platform job type covers them |
+| `ragas_runner.py`, `pairs.py`, `fixtures.py`, `ragas/` | the RAGAS leg — pair generation from the BFF is a thin, question-fixture-driven step; running it inside the Job keeps the leg self-contained |
+| `composite.py`, `gate.py` | the gate math and verdict — one definition shared by the Job's self-gate and any external gate read |
+| `mlflow_log.py`, `mlflow_results.py` | the MLflow write/read seam — the run the Job logs is the same one `evals-gate --experiment` (and anything else) consumes |
+| `Containerfile` | bakes the above plus the heavy runners into the `noka-evals` image the Job runs |
+
+Deleted with the runner harness (`scripts/ci/run-nightly-evals.sh`,
+`make evals-run`): the `oc port-forward` endpoint plumbing, the base-model
+MCQ leg, the base/tuned/tuned+RAG comparison report (`evals-compare`), and
+the runner-side `PROMOTE_CHECKPOINT_DIR` wiring. The base-vs-tuned delta
+needs a separate base endpoint to be meaningful and moves into the
+fine-tuning pipeline (APPENG-7105), where both endpoints are pipeline
+steps; checkpoint promotion after a gate pass is the same pipeline's
+promotion step (GAP-14).
 
 ## Running
 
@@ -47,8 +59,7 @@ MCQ leg (against e.g. the llama-server container):
 
 The base URL is the bare host (a trailing `/` or `/v1` is stripped). lm-eval's
 raw output is timestamped and model-named; the script also places a normalized
-copy at `<OUTPUT_DIR>/results.json`, the path `evals-gate` / `evals-compare`
-read.
+copy at `<OUTPUT_DIR>/results.json`, the path `evals-gate` reads.
 
 RAGAS leg (against a running BFF + a judge LLM endpoint):
 
@@ -63,7 +74,7 @@ evals-ragas \
 `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` (see root `.env.example`) are used
 when the flags are omitted.
 
-Promotion gate:
+Promotion gate (file mode — local JSON artifacts):
 
 ```bash
 evals-gate \
@@ -74,61 +85,35 @@ evals-gate \
 
 Exits 0 when the composite passes, 1 otherwise.
 
-Comparison report (base vs tuned vs tuned+RAG; `run_lm_eval.sh` twice with
-different `BASE_URL`/`OUTPUT_DIR` to produce the two lm-eval results):
+### In-cluster mode (the nightly path)
 
 ```bash
-evals-compare \
-  --lm-eval-base eval-results/lm-eval-base/results.json \
-  --lm-eval-tuned eval-results/lm-eval-tuned/results.json \
-  --ragas eval-results/ragas.json \
-  --output eval-results/comparison.json
+make evals-in-cluster            # triggers the Job and waits for it
 ```
 
-Always exits 0 when the report is produced — pass/fail stays with
-`evals-gate`. The nightly runner (`scripts/ci/run-nightly-evals.sh`, via
-`make evals-run`) produces the whole set: it points the two MCQ legs at
-`BASE_MODEL_URL` / `TUNED_MODEL_URL` (both default to the port-forwarded
-llama-server until a separate tuned endpoint is deployed) and writes
-`comparison.json` next to `gate.json`.
+The Job is rendered by `chart/templates/eval-job.yaml` (values
+`evals.job.*`, disabled by default) and runs the `noka-evals` image. It
+first waits for the model server's `/health` (bounded, so a cold
+`make deploy` → `make evals-in-cluster` flow does not fail the legs
+against a still-loading server), then runs the MCQ leg + the RAGAS leg,
+logs the gating metrics as one finished MLflow run via `evals-mlflow-log`
+(the write side of the seam below — lm-eval's `,none` aggregation suffix
+is stripped from the logged metric names, since MLflow rejects commas),
+and then runs `evals-gate --experiment --run-name evals-<runId>` itself —
+gating on exactly the run it just logged — so the Job's exit status is
+the gate verdict. Past Jobs are kept (`helm.sh/resource-policy: keep`)
+so their logs survive; cleanup is the operator's call
+(`oc delete job/evals-<runId>`).
 
-### Checkpoint promotion (gate-consuming workflow)
+The Job requires the RHOAI platform MLflow — which this quickstart
+assumes installed and never installs itself (same for the EvalHub UI).
+`make evals-in-cluster` checks for it first and prints install/config
+guidance when it is missing.
 
-The gate report is consumed, not just reported: the nightly runner ends in
-an opt-in promotion step that stages the tuned OSFT checkpoint to S4 and
-registers it in the platform MLflow registry (with lineage tags: base
-model, training algorithm, training data, training samples, evaluation
-score) — **only when the gate passed**. A failed, missing, or malformed
-gate report is a refused promotion (exit 1, nothing staged or registered),
-so whatever serving currently uses stays in place — wiring this checkpoint
-registry into serving resolution is deferred GAP work (only the cpu-dev
-GGUF path resolves its served model through MLflow today).
-
-```bash
-PROMOTE_CHECKPOINT_DIR=<osft-checkpoint-dir> make evals-run
-```
-
-The checkpoint directory may be absolute or relative to the repo root
-(the runner canonicalizes it before switching into `packages/evals`).
-Lineage and registration knobs (`PROMOTE_BASE_MODEL`,
-`PROMOTE_TRAINING_DATA`, `PROMOTE_TRAINING_SAMPLES`,
-`MLFLOW_TRACKING_URI` + `MLFLOW_WORKSPACE` — both required for
-registration, with `MLFLOW_TRACKING_TOKEN` / `MLFLOW_CA_FILE` outside the
-cluster — and `MLFLOW_CHECKPOINT_MODEL_NAME`) and the S4 env are
-documented in the
-script header. The underlying CLI is also directly usable:
-
-```bash
-python -m bootstrap promote-checkpoint <checkpoint-dir> \
-  --gate-report eval-results/gate.json --base-model openai/gpt-oss-20b
-```
-
-### MLflow mode (EvalHub results)
+### MLflow mode (gate from platform results)
 
 `evals-gate` can also build the composite from the platform MLflow instead
-of local JSON artifacts — the input mode the RHOAI Evaluation Hub migration
-(APPENG-7103) converges on, where the eval legs run in-cluster and log
-their scores as MLflow runs:
+of local JSON artifacts:
 
 ```bash
 MLFLOW_TRACKING_URI=https://mlflow.redhat-ods-applications.svc:8443 \
@@ -140,40 +125,37 @@ evals-gate --experiment noka-evals --output eval-results/gate-report.json
 latest attempt does not shadow the last good result); `--run-name` pins
 the read to the run tagged with that name instead — the in-cluster eval
 Job passes the runId it just logged, so a concurrent run in the
-experiment is never scored. Metric names may
-carry a task/provider prefix (`telecom_qa/acc`, `ragas/faithfulness`); the
-bare name after the last `/` is matched against the lm-eval accuracy keys
-(`acc,none`, `acc` — averaged across tasks) and the RAGAS metric names.
-Auth is the platform-MLflow kubernetes-auth protocol (SA JWT bearer +
+experiment is never scored. Metric names may carry a task/provider
+prefix (`telecom_qa/acc`, `ragas/faithfulness`); the bare name after the
+last `/` is matched against the lm-eval accuracy keys (`acc,none`, `acc`
+— averaged across tasks) and the RAGAS metric names. Auth is the
+platform-MLflow kubernetes-auth protocol (SA JWT bearer +
 `X-MLFLOW-WORKSPACE`, optional `MLFLOW_CA_FILE`), mirroring the bootstrap
 registry client. See `src/evals/mlflow_results.py`.
 
-### In-cluster mode (APPENG-7099)
+### Checkpoint promotion (gate-consuming workflow)
 
-The eval legs can also run **inside the cluster** as a Job against
-in-cluster endpoints (the model-server Service and the BFF Service — no
-CI port-forward). The Job first waits for the model server's `/health`
-(bounded, so a cold `make deploy` → `make evals-in-cluster` flow does not
-fail the legs against a still-loading server), then runs the tuned MCQ
-leg + the RAGAS leg, logs
-the gating metrics as one finished MLflow run via `evals-mlflow-log`
-(the write side of the seam above; same file inputs as the gate's file
-mode — lm-eval's `,none` aggregation suffix is stripped from the logged
-metric names, since MLflow rejects commas in metric names), and then runs
-`evals-gate --experiment --run-name evals-<runId>` itself — gating on
-exactly the run it just logged — so the Job's exit
-status is the gate verdict:
+The gate verdict is consumed, not just reported:
+`python -m bootstrap promote-checkpoint` stages the tuned OSFT
+checkpoint to S4 and registers it in the platform MLflow registry (with
+lineage tags: base model, training algorithm, training data, training
+samples, evaluation score) — **only when the gate passed**. A failed,
+missing, or malformed gate report is a refused promotion (exit 1,
+nothing staged or registered), so whatever serving currently uses stays
+in place.
 
 ```bash
-make evals-in-cluster            # triggers the Job and waits for it
+python -m bootstrap promote-checkpoint <checkpoint-dir> \
+  --gate-report eval-results/gate.json --base-model openai/gpt-oss-20b
 ```
 
-The Job is rendered by `chart/templates/eval-job.yaml` (values
-`evals.job.*`, disabled by default) and runs the `noka-evals` image
-(`packages/evals/Containerfile`, heavy runners baked in). What stays on
-the CI runner: the base-vs-tuned comparison report and the base MCQ leg —
-both need a separate base endpoint to be meaningful (see APPENG-7098),
-and `make evals-run` continues to cover them.
+The gate report is any `evals-gate --output` file — produce one from the
+Job's MLflow run with `evals-gate --experiment noka-evals --run-name
+evals-<runId>` run where MLflow is reachable (in-cluster, or with
+`MLFLOW_TRACKING_TOKEN` / `MLFLOW_CA_FILE` outside it). Wiring this
+promotion into the fine-tuning pipeline — gate-gated registry promotion
+as a pipeline step — is APPENG-7105 (GAP-14). S4 env and registration
+knobs are documented in the bootstrap package.
 
 ## Tests
 
@@ -181,6 +163,6 @@ and `make evals-run` continues to cover them.
 uv run pytest
 ```
 
-Covers the composite math, the comparison report, lm-eval/RAGAS result
-loading, fixture validation, and BFF SSE pair-building — all without the
-heavy runner dependencies.
+Covers the composite math, lm-eval/RAGAS result loading, fixture
+validation, BFF SSE pair-building, the MLflow read client, and the
+metric-logging contract — all without the heavy runner dependencies.

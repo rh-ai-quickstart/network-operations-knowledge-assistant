@@ -17,6 +17,25 @@ oc adm policy add-role-to-user admin \
     "system:serviceaccount:${NAMESPACE}:${SA_NAME}" \
     -n "$NAMESPACE"
 
+# Platform-MLflow RBAC for the in-cluster eval Job (mirrors
+# chart/templates/mlflow-rbac.yaml, which the CI release renders with
+# mlflow.rbac.create=false): the namespace-admin token used from CI
+# cannot create the RoleBinding referencing the platform ClusterRole —
+# the RBAC escalation check — so it is provisioned here, by hand, with
+# cluster-admin. The registry-read Role matters too: without it the
+# platform MLflow permission-filters its search endpoints and they
+# silently return empty lists.
+oc create sa mlflow-client -n "$NAMESPACE"
+oc create rolebinding mlflow-client-edit -n "$NAMESPACE" \
+    --clusterrole=mlflow-operator-mlflow-edit \
+    --serviceaccount="$NAMESPACE:mlflow-client"
+oc create role mlflow-client-registry-read -n "$NAMESPACE" \
+    --verb=get,list \
+    --resource=registeredmodels.mlflow.kubeflow.org
+oc create rolebinding mlflow-client-registry-read -n "$NAMESPACE" \
+    --role=mlflow-client-registry-read \
+    --serviceaccount="$NAMESPACE:mlflow-client"
+
 echo
 echo "PROD_SERVER: $(oc whoami --show-server)"
 echo "PROD_TOKEN:"

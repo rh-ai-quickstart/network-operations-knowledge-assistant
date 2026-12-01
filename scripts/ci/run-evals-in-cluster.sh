@@ -4,8 +4,7 @@
 # completion status into the promotion-gate verdict.
 #
 # Run via `make evals-in-cluster` from the repo root (Makefile recipes
-# run under /bin/sh — hence this script, same convention as evals-run →
-# run-nightly-evals.sh). Prerequisites:
+# run under /bin/sh — hence this script). Prerequisites:
 #   - oc logged in to the cluster holding the release
 #   - the noka-evals image built and pushed (make containers-build-evals
 #     push-images) and the release deployed (make deploy)
@@ -27,6 +26,23 @@ NAMESPACE=${NAMESPACE:?NAMESPACE is required}
 HELM_RELEASE=${HELM_RELEASE:-noka}
 EVAL_JOB_WAIT=${EVAL_JOB_WAIT:-125m}
 POLL_INTERVAL_SECS=15
+
+# The eval Job logs its gating metrics to the RHOAI platform MLflow.
+# Installing that MLflow (and configuring EvalHub) is platform-operator
+# scope, not quickstart scope — the chart only wires to it. Check for
+# it before deploying the Job so the failure mode is this message, not
+# a Job that fails mid-run when it cannot log its metrics.
+if ! oc get svc mlflow -n redhat-ods-applications >/dev/null 2>&1; then
+	cat >&2 <<'EOF'
+ERROR: RHOAI platform MLflow not found (no service mlflow in
+redhat-ods-applications). The in-cluster eval Job requires it.
+Install OpenShift AI with MLflow enabled (and configure EvalHub) on the
+cluster — this quickstart assumes those platform services exist and
+does not install them — or point mlflow.trackingUrl at your MLflow and
+deploy with mlflow.enabled=true. See packages/evals/README.md.
+EOF
+	exit 2
+fi
 
 wait_seconds() { # "125m" | "90s" | "2h" | "7500" -> seconds
 	case "$1" in
@@ -71,12 +87,20 @@ job_condition() { # $1 = condition type (Complete | Failed); exits 1 on oc error
 
 run_id=$(date +%Y%m%d%H%M%S)
 job="evals-$run_id"
+# The eval Job pulls the GSMA/ot-lite dataset with the same scoped HF
+# token the serving/ingestion workloads read (chart secret hf-token);
+# pass it through when present so this upgrade (re)creates the secret.
+hf_token_flags=()
+if [ -n "${HF_TOKEN:-}" ]; then
+	hf_token_flags=(--set "serving.hfToken=$HF_TOKEN")
+fi
 # --timeout 30m: the upgrade runs the same post-upgrade hooks `make
 # deploy` budgets 30m for (seed's OGX wait, model-sync); helm's default
 # 5m would cut them off mid-run.
 helm upgrade --install "$HELM_RELEASE" chart/ \
 	--namespace "$NAMESPACE" --reuse-values \
 	--set evals.job.enabled=true --set evals.job.runId="$run_id" \
+	"${hf_token_flags[@]}" \
 	--timeout 30m
 
 deadline=$(( $(date +%s) + budget_secs ))

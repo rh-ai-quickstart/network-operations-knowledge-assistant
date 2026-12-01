@@ -1,9 +1,12 @@
 # Reusable nightly test: deploys the quickstart (CPU demo path) into a
-# real OpenShift namespace, runs the smoke verification plus the LLM
-# evals, and tears the release down again. Called by nightly-main.yml
-# (and manually dispatchable). Requires repository secrets PROD_TOKEN /
-# PROD_SERVER (see scripts/ci/setup-nightly-namespace.sh) and HF_TOKEN
-# (read scope, GSMA/ot-lite dataset pull for lm-eval).
+# real OpenShift namespace, runs the smoke verification plus the
+# in-cluster LLM evals (APPENG-7103: eval legs and the promotion gate
+# live in the platform MLflow, not CI artifacts), and tears the release
+# down again. Called by nightly-main.yml (and manually dispatchable).
+# Requires repository secrets PROD_TOKEN / PROD_SERVER (see
+# scripts/ci/setup-nightly-namespace.sh — it also pre-provisions the
+# platform-MLflow RBAC the eval Job needs) and HF_TOKEN (read scope,
+# GSMA/ot-lite dataset pull for lm-eval).
 name: Test - Network Operations Knowledge Assistant (reusable)
 
 on:
@@ -33,9 +36,14 @@ jobs:
       # helm and oc ship on the ubuntu-latest runner image; the deploy
       # uses prebuilt org-registry images published by build-and-push.
       # CREATE_NAMESPACE is cleared because the pre-provisioned CI
-      # ServiceAccount cannot query/create Namespace objects, and
-      # mlflow RBAC is disabled: binding the platform MLflow ClusterRole
-      # would fail the RBAC escalation check for a namespace-only admin.
+      # ServiceAccount cannot query/create Namespace objects. MLflow is
+      # enabled for the eval Job, but its RBAC is not created by the
+      # chart (mlflow.rbac.create=false): binding the platform MLflow
+      # ClusterRole would fail the RBAC escalation check for a
+      # namespace-only admin, so setup-nightly-namespace.sh pre-creates
+      # it. serving.cpu.modelRegistry stays off because the CI
+      # workspace's MLflow registry starts empty — the cpu-dev GGUF
+      # comes from the mirror, not registry resolution.
       - name: Setup and deploy
         uses: ./.github/actions/setup-and-deploy
         timeout-minutes: 45
@@ -43,18 +51,21 @@ jobs:
           repo_url: https://github.com/${{ github.repository }}
           ref: ${{ inputs.branch }}
           namespace: network-operations-knowledge-assistant-ci-project-1
-          deploy_command: 'make deploy CREATE_NAMESPACE= HELM_SET="--set mlflow.enabled=false"'
+          deploy_command: 'make deploy CREATE_NAMESPACE= HELM_SET="--set mlflow.enabled=true --set mlflow.rbac.create=false --set serving.cpu.modelRegistry.enabled=false"'
         env:
           PROD_TOKEN: ${{ secrets.PROD_TOKEN }}
           PROD_SERVER: ${{ secrets.PROD_SERVER }}
 
+      # The eval verdict is the in-cluster Job's completion status; the
+      # scores live as an MLflow run in the platform MLflow, so there is
+      # no eval-results artifact to upload anymore. The timeout covers
+      # the eval upgrade's post-upgrade hooks (30m budget) plus the
+      # Job wait (EVAL_JOB_WAIT, default 125m).
       - name: Run tests
         uses: ./.github/actions/run-quickstart-tests
-        timeout-minutes: 60
+        timeout-minutes: 180
         with:
-          test_command: "make verify-deploy && make evals-run"
-          upload_results: "packages/evals/eval-results"
-          upload_retention_days: 30
+          test_command: "make verify-deploy && make evals-in-cluster"
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
