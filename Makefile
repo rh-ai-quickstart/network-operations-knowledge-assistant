@@ -169,8 +169,7 @@ DEVICE_VALUES := $(GPU_VALUES) $(DEV_VALUES)
 # Value flags shared by deploy and the ogx-run-config checksum render
 # (APPENG-7108): one definition so the checksum always hashes exactly the
 # values being deployed, on every serving-device path. Recursive (=) so
-# reassignments of the inputs (e.g. target-specific DEVICE_VALUES) are
-# honored at expansion time.
+# the expansion always reflects the inputs' final values.
 HELM_VALUE_FLAGS = \
 	--set global.imageRegistry=$(IMAGE_REGISTRY) \
 	--set global.imageTag=$(IMAGE_TAG) \
