@@ -6,6 +6,7 @@ place parameters are changed.
 """
 
 import argparse
+import math
 from dataclasses import dataclass
 
 # Recommended band for runbook knowledge infusion (see
@@ -45,8 +46,11 @@ class TrainConfig:
             raise ValueError(f"epochs must be >= 1, got {self.epochs}")
         if self.effective_batch_size < 1:
             raise ValueError(f"effective_batch_size must be >= 1, got {self.effective_batch_size}")
-        if self.learning_rate <= 0:
-            raise ValueError(f"learning_rate must be > 0, got {self.learning_rate}")
+        # isfinite first: NaN slips through every ordered comparison
+        # (nan <= 0 is False), and a NaN learning rate folds NaN into the
+        # merged weights with a green exit.
+        if not math.isfinite(self.learning_rate) or self.learning_rate <= 0:
+            raise ValueError(f"learning_rate must be a finite number > 0, got {self.learning_rate}")
 
     @property
     def gradient_accumulation_steps(self) -> int:

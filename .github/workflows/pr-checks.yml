@@ -56,3 +56,25 @@ jobs:
           cache: pnpm
       - run: make setup
       - run: make test
+
+  # The torch-marked tests in packages/osft-trainer (all the OSFT adapter
+  # math, the training loop, prompt masking, the preflight refusals)
+  # skip under plain `uv sync` — the train group is never installed by
+  # `make test` — so without this job they run in no automated
+  # environment. The tiny-model tests are CPU-only.
+  osft-trainer-torch-tests:
+    name: OSFT trainer tests (train group)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/osft-trainer
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      # --frozen: the committed uv.lock is the source of truth (same
+      # resolution the Containerfile bakes into the trainer image).
+      - run: uv sync --frozen --group train
+      - run: uv run pytest

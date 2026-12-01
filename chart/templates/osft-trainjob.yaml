@@ -15,7 +15,8 @@
        (packages/bootstrap checkpoint_sync): this job never serves.
 
        The trainer spec is FLAT (trainer.kubeflow.org/v1alpha1 CRD:
-       image/command/args/env/resourcesPerNode — anything else is
+       image/command/args/env/resourcesPerNode, plus numNodes and
+       numProcPerNode for distributed setups — anything else is
        silently pruned by the API server); pod-level concerns (volumes,
        imagePullPolicy) live in the chart-owned TrainingRuntime this
        TrainJob references.

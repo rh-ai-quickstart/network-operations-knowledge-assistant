@@ -29,11 +29,22 @@ class SampleError(Exception):
 
 @dataclass(frozen=True)
 class ChatSample:
-    """One supervised chat turn (system prompt optional)."""
+    """One supervised chat turn (system prompt optional).
+
+    Empty user/assistant content is rejected here (an invariant covering
+    every construction site): an empty turn trains nothing and a parse
+    that produced one is a data bug, not a sample.
+    """
 
     user: str
     assistant: str
     system: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.user:
+            raise ValueError("user content must not be empty")
+        if not self.assistant:
+            raise ValueError("assistant content must not be empty")
 
 
 def sample_from_row(row: dict) -> ChatSample:
@@ -60,12 +71,15 @@ def _from_messages(messages: list) -> ChatSample:
     roles = {message.get("role") for message in messages if isinstance(message, dict)}
     if not {"user", "assistant"} <= roles:
         raise SampleError(f"messages need at least user and assistant roles: {messages!r}")
+    # Truthy content only: an empty user/assistant turn must be rejected
+    # (ChatSample enforces the same invariant at construction).
     texts = {
         message.get("role"): message.get("content")
         for message in messages
         if isinstance(message, dict)
         and message.get("role") in ("system", "user", "assistant")
         and isinstance(message.get("content"), str)
+        and message.get("content")
     }
     if "user" not in texts or "assistant" not in texts:
         raise SampleError(f"messages have empty user or assistant content: {messages!r}")

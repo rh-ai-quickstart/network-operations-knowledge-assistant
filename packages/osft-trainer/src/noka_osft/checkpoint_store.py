@@ -17,6 +17,7 @@ flows would otherwise overwrite each other's artifacts.
 
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 from noka_osft.s4 import S4Settings, s4_client
@@ -31,7 +32,23 @@ DELETE_OBJECTS_CHUNK = 1000
 
 
 class CheckpointUploadError(Exception):
-    """Checkpoint upload failed (missing dir, empty dir, or S4 error)."""
+    """Checkpoint upload failed (missing/empty dir, refused delete, raced name)."""
+
+
+@dataclass(frozen=True)
+class UploadResult:
+    """Outcome of ``upload_checkpoint``.
+
+    ``uploaded`` is False when the completion marker was already present
+    and the upload was skipped: callers that just produced a FRESH
+    checkpoint must treat that as an error — the fresh artifact would be
+    discarded with the old one kept. The trainer's preflight refuses
+    reused names before training starts, so a skip at upload time means
+    a concurrent run landed the same name in between.
+    """
+
+    uri: str
+    uploaded: bool
 
 
 def checkpoint_s3_prefix(base_model: str, checkpoint_name: str) -> str:
@@ -46,30 +63,52 @@ def _sanitize(model_id: str) -> str:
 
 
 def _existing_keys(client, bucket: str, prefix: str) -> set[str]:
-    """Object keys under ``prefix`` (used for the marker checks).
+    """Object keys under ``prefix``/ (used for the marker checks).
 
     Follows ``list_objects_v2`` pagination: a single page holds at most
     1000 keys, and keys accumulate across runs under a shared base-model
     prefix — reading one page would make the marker checks (and the
-    reused-name refusal) silently miss objects on later pages.
+    reused-name refusal) silently miss objects on later pages. S3
+    prefixes are raw string matches, so the listing also returns SIBLING
+    checkpoints (``model-1`` matches ``model-1-v2``, ``model-10``...):
+    the slash-boundary filter keeps the stale sweep from deleting them
+    and the marker checks from mistaking a sibling's marker for this
+    prefix's.
     """
+    boundary = prefix.rstrip("/") + "/"
     keys: set[str] = set()
     token: str | None = None
     while True:
         kwargs = {"ContinuationToken": token} if token else {}
         page = client.list_objects_v2(Bucket=bucket, Prefix=prefix, **kwargs)
-        keys.update(entry["Key"] for entry in page.get("Contents", []))
+        keys.update(
+            entry["Key"] for entry in page.get("Contents", []) if entry["Key"].startswith(boundary)
+        )
         token = page.get("NextContinuationToken")
         if not page.get("IsTruncated") or not token:
             return keys
 
 
 def _delete_keys(client, bucket: str, keys: set[str]) -> None:
-    """Delete ``keys`` (chunked: delete_objects caps at 1000 per call)."""
+    """Delete ``keys`` (chunked: delete_objects caps at 1000 per call).
+
+    boto3 returns HTTP 200 with a per-object ``Errors`` list when some
+    deletes are refused (e.g. ``AccessDenied``): a silently-ignored
+    denial would let ``_complete`` be written over mixed prefix content
+    — exactly the corruption the sweep exists to prevent.
+    """
     ordered = sorted(keys)
     for start in range(0, len(ordered), DELETE_OBJECTS_CHUNK):
         chunk = ordered[start : start + DELETE_OBJECTS_CHUNK]
-        client.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": key} for key in chunk]})
+        response = client.delete_objects(
+            Bucket=bucket, Delete={"Objects": [{"Key": key} for key in chunk]}
+        )
+        errors = (response or {}).get("Errors") or []
+        if errors:
+            failed = ", ".join(
+                f"{entry.get('Key', '?')} ({entry.get('Code', 'unknown')})" for entry in errors
+            )
+            raise CheckpointUploadError(f"S4 refused to delete stale object(s): {failed}")
 
 
 def uploaded_checkpoint_uri(
@@ -99,18 +138,19 @@ def upload_checkpoint(
     checkpoint_name: str | None = None,
     settings: S4Settings | None = None,
     client=None,
-) -> str:
-    """Upload every checkpoint file to S4, marker last; return the s3:// URI.
+) -> UploadResult:
+    """Upload every checkpoint file to S4, marker last; report the outcome.
 
     Idempotent at prefix granularity like the model-sync hook: when the
-    completion marker is already present the upload is skipped. A partial
-    upload has no marker and is re-uploaded; objects left under the
-    prefix by a prior partial upload are DELETED first — object writes
-    only overwrite keys present in both runs, so without the sweep a
-    re-run with a different file set (different base model or sharding
-    layout under the same name) would leave run-1-only objects under a
-    now-``_complete`` prefix, and the prefix content would equal no
-    single checkpoint.
+    completion marker is already present the upload is SKIPPED and
+    ``uploaded`` is False (see ``UploadResult`` — for a fresh checkpoint
+    that is an error, not success). A partial upload has no marker and
+    is re-uploaded; objects left under the prefix by a prior partial
+    upload are DELETED first — object writes only overwrite keys present
+    in both runs, so without the sweep a re-run with a different file
+    set (different base model or sharding layout under the same name)
+    would leave run-1-only objects under a now-``_complete`` prefix, and
+    the prefix content would equal no single checkpoint.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -124,7 +164,7 @@ def upload_checkpoint(
     marker_key = f"{prefix}/{COMPLETE_MARKER}"
     if marker_key in _existing_keys(client, settings.bucket, prefix):
         logger.info("checkpoint already uploaded: s3://%s/%s", settings.bucket, prefix)
-        return f"s3://{settings.bucket}/{prefix}"
+        return UploadResult(uri=f"s3://{settings.bucket}/{prefix}", uploaded=False)
 
     new_keys = {f"{prefix}/{path.relative_to(checkpoint_dir).as_posix()}" for path in files}
     stale_keys = _existing_keys(client, settings.bucket, prefix) - new_keys
@@ -139,4 +179,4 @@ def upload_checkpoint(
         logger.info("uploading %s (%d bytes)", key, path.stat().st_size)
         client.upload_file(str(path), settings.bucket, key)
     client.put_object(Bucket=settings.bucket, Key=marker_key, Body=b"")
-    return f"s3://{settings.bucket}/{prefix}"
+    return UploadResult(uri=f"s3://{settings.bucket}/{prefix}", uploaded=True)

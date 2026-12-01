@@ -17,12 +17,14 @@ class FakeS3Client:
 
     ``page_size`` mimics S3's ≤1000-keys-per-page behavior (token = the
     index of the next key), so the pagination handling in
-    ``_existing_keys`` is actually exercised.
+    ``_existing_keys`` is actually exercised. ``delete_failures`` mimics
+    boto3's per-object delete errors (HTTP 200 with an Errors list).
     """
 
-    def __init__(self, existing_keys=(), page_size=None):
+    def __init__(self, existing_keys=(), page_size=None, delete_failures=()):
         self.existing_keys = set(existing_keys)
         self.page_size = page_size
+        self.delete_failures = set(delete_failures)
         self.uploads = []
         self.deletes = []
         self.operations = []  # ("upload"|"delete", key) in call order
@@ -50,10 +52,16 @@ class FakeS3Client:
         self.existing_keys.add(Key)
 
     def delete_objects(self, Bucket, Delete):
+        errors = []
         for entry in Delete["Objects"]:
-            self.deletes.append((Bucket, entry["Key"]))
-            self.operations.append(("delete", entry["Key"]))
-            self.existing_keys.discard(entry["Key"])
+            key = entry["Key"]
+            if key in self.delete_failures:
+                errors.append({"Key": key, "Code": "AccessDenied", "Message": "denied"})
+                continue
+            self.deletes.append((Bucket, key))
+            self.operations.append(("delete", key))
+            self.existing_keys.discard(key)
+        return {"Errors": errors} if errors else {}
 
     def get_object(self, Bucket, Key):
         class Body:
@@ -125,11 +133,12 @@ def test_upload_checkpoint_writes_all_files_then_marker(tmp_path):
     (checkpoint / "sub" / "tokenizer.json").write_bytes(b"t")
 
     client = FakeS3Client()
-    uri = upload_checkpoint(
+    result = upload_checkpoint(
         checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
     )
 
-    assert uri == "s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/run-1"
+    assert result.uri == "s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/run-1"
+    assert result.uploaded is True
     keys = [key for _, key in client.uploads]
     assert keys[-1] == "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
     assert "checkpoints/openai_gpt-oss-20b/run-1/model.safetensors" in keys
@@ -143,10 +152,11 @@ def test_upload_checkpoint_skips_when_marker_present(tmp_path):
     marker = "checkpoints/openai_gpt-oss-20b/model/" + COMPLETE_MARKER
     client = FakeS3Client(existing_keys=[marker])
 
-    uri = upload_checkpoint(checkpoint, "openai/gpt-oss-20b", settings=settings(), client=client)
+    result = upload_checkpoint(checkpoint, "openai/gpt-oss-20b", settings=settings(), client=client)
 
     assert client.uploads == []
-    assert uri.endswith("/checkpoints/openai_gpt-oss-20b/model")
+    assert result.uploaded is False
+    assert result.uri.endswith("/checkpoints/openai_gpt-oss-20b/model")
 
 
 def test_upload_checkpoint_resumes_partial_upload(tmp_path):
@@ -159,11 +169,12 @@ def test_upload_checkpoint_resumes_partial_upload(tmp_path):
     partial_key = "checkpoints/openai_gpt-oss-20b/run-1/model.safetensors"
     client = FakeS3Client(existing_keys=[partial_key])  # partial: no marker
 
-    uri = upload_checkpoint(
+    result = upload_checkpoint(
         checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
     )
 
-    assert uri == "s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/run-1"
+    assert result.uri == "s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/run-1"
+    assert result.uploaded is True
     keys = [key for _, key in client.uploads]
     # The stale object is overwritten, not trusted...
     assert partial_key in keys
@@ -202,6 +213,63 @@ def test_upload_checkpoint_deletes_stale_objects_before_re_upload(tmp_path):
     keys = [key for _, key in client.uploads]
     assert keys[-1] == "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
     assert not any(key in keys for key in stale_keys)
+
+
+def test_upload_checkpoint_never_touches_sibling_checkpoints(tmp_path):
+    # S3 prefixes are raw string matches: listing run-1 also returns
+    # run-1-v2 and run-10 objects. The stale sweep and the marker skip
+    # must both stay inside run-1/ or a re-run of run-1 deletes (or is
+    # skipped by) a sibling's completed checkpoint.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    sibling_marker = "checkpoints/openai_gpt-oss-20b/run-1-v2/" + COMPLETE_MARKER
+    sibling_keys = [
+        sibling_marker,
+        "checkpoints/openai_gpt-oss-20b/run-1-v2/model.safetensors",
+        "checkpoints/openai_gpt-oss-20b/run-10/model.safetensors",
+        "checkpoints/openai_gpt-oss-20b/run-1-v2-deep/extra.safetensors",
+    ]
+    client = FakeS3Client(existing_keys=sibling_keys)
+
+    result = upload_checkpoint(
+        checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
+    )
+
+    assert result.uploaded is True
+    assert client.deletes == []  # nothing under a sibling prefix was swept
+    for key in sibling_keys:
+        assert key in client.existing_keys  # siblings untouched
+
+
+def test_uploaded_checkpoint_uri_ignores_sibling_markers():
+    # A completed run-1-v2 must not make run-1 look already-uploaded:
+    # the preflight would then refuse a legitimate fresh run.
+    sibling_marker = "checkpoints/openai_gpt-oss-20b/run-1-v2/" + COMPLETE_MARKER
+    client = FakeS3Client(existing_keys=[sibling_marker])
+    assert (
+        uploaded_checkpoint_uri("openai/gpt-oss-20b", "run-1", settings=settings(), client=client)
+        is None
+    )
+
+
+def test_upload_checkpoint_raises_when_stale_delete_is_refused(tmp_path):
+    # boto3 delete_objects returns HTTP 200 with per-object Errors when a
+    # delete is refused (AccessDenied): swallowing that would write
+    # _complete over mixed prefix content — the exact corruption the
+    # sweep exists to prevent.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    stale_key = "checkpoints/openai_gpt-oss-20b/run-1/model-old-sharding.safetensors"
+    client = FakeS3Client(existing_keys=[stale_key], delete_failures={stale_key})
+
+    with pytest.raises(CheckpointUploadError, match="refused to delete stale object"):
+        upload_checkpoint(
+            checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
+        )
+
+    assert client.uploads == []  # marker never written over refused content
 
 
 def test_uploaded_checkpoint_uri_follows_pagination():

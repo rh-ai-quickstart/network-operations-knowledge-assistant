@@ -46,6 +46,11 @@ def test_gradient_accumulation_matches_effective_batch():
         ("--effective-batch-size=0", "effective_batch_size"),
         ("--learning-rate=0", "learning_rate"),
         ("--learning-rate=-1", "learning_rate"),
+        # NaN slips through every ordered comparison (nan <= 0 is False):
+        # without isfinite it folds NaN into the merged weights with a
+        # green exit. inf is rejected for the same reason.
+        ("--learning-rate=nan", "learning_rate"),
+        ("--learning-rate=inf", "learning_rate"),
     ],
 )
 def test_out_of_range_values_are_rejected(overrides, message):

@@ -76,3 +76,36 @@ def test_parse_samples_invalid_json_reports_line_number():
 def test_parse_samples_bad_row_reports_line_number():
     with pytest.raises(Exception, match="line 1"):
         parse_samples(["{}"])
+
+
+def test_messages_with_empty_user_content_is_rejected():
+    # An empty turn trains nothing and would silently shrink the dataset:
+    # the row must be rejected, not parsed with a "" side.
+    row = {
+        "messages": [
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": "A."},
+        ]
+    }
+    with pytest.raises(Exception, match="empty user or assistant"):
+        sample_from_row(row)
+
+
+def test_messages_with_empty_assistant_content_is_rejected():
+    row = {
+        "messages": [
+            {"role": "user", "content": "Q?"},
+            {"role": "assistant", "content": ""},
+        ]
+    }
+    with pytest.raises(Exception, match="empty user or assistant"):
+        sample_from_row(row)
+
+
+def test_chat_sample_rejects_empty_content():
+    # The invariant lives on the dataclass so every construction site is
+    # covered, not just the JSONL parser.
+    with pytest.raises(ValueError, match="user content"):
+        ChatSample(user="", assistant="A.")
+    with pytest.raises(ValueError, match="assistant content"):
+        ChatSample(user="Q?", assistant="")

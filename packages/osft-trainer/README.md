@@ -27,8 +27,12 @@ python -m noka_osft.train \
    (rank = `round(unfreeze_rank_ratio · min(in, out))`) and a trainable
    zero-initialized `B`, so the update `ΔW = BᵀA` lives in a fixed
    r-dimensional subspace of each layer's input space.
-4. Fine-tunes only the `B` matrices (AdamW, prompt-masked loss — only
-   assistant tokens count), then folds `ΔW` back into the weights.
+4. Fine-tunes only the `B` matrices (AdamW; prompt-masked loss — only
+   assistant tokens count when the tokenizer's chat template extends
+   the prompt into the full conversation. Templates that do not trigger
+   a per-sample fallback to full-sequence loss — still a valid SFT
+   signal, counted once per run in `train_metadata.json`), then folds
+   `ΔW` back into the weights.
 5. Saves a vanilla HF checkpoint (safetensors + tokenizer +
    `train_metadata.json` with lineage) and — when the S4 env is
    configured — uploads it under the **raw** prefix

@@ -11,7 +11,7 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from noka_osft.checkpoint_store import CheckpointUploadError  # noqa: E402
+from noka_osft.checkpoint_store import CheckpointUploadError, UploadResult  # noqa: E402
 from noka_osft.config import TrainConfig  # noqa: E402
 from noka_osft.samples import ChatSample  # noqa: E402
 from noka_osft.train import METADATA_FILENAME, run_training, tokenize_sample  # noqa: E402
@@ -264,7 +264,7 @@ def test_run_training_uploads_checkpoint_when_s4_configured(tmp_path, monkeypatc
 
     def fake_upload_checkpoint(output_dir, base_model, checkpoint_name, settings):
         uploads.append((str(output_dir), base_model, checkpoint_name))
-        return "s3://noka-artifacts/checkpoints/x/run-42"
+        return UploadResult(uri="s3://noka-artifacts/checkpoints/x/run-42", uploaded=True)
 
     # No S3 traffic from the test: the preflight marker probe is stubbed
     # out (it has its own tests in test_s4_and_store.py).
@@ -337,3 +337,70 @@ def test_upload_required_without_s4_env_fails_fast(tmp_path, monkeypatch):
     with pytest.raises(CheckpointUploadError, match="--upload-required"):
         run_training(config)
     assert not (tmp_path / "output" / "model").exists()
+
+
+def test_run_training_fails_when_a_concurrent_run_took_the_name(tmp_path, monkeypatch):
+    # The preflight passed (name was free), then a concurrent run
+    # completed the same name while this one trained: the upload becomes
+    # a marker-skip no-op. Silently returning would discard this run's
+    # checkpoint with a green exit — the run must fail instead, after
+    # having saved its checkpoint locally (nothing is lost, the operator
+    # bumps the name and re-runs).
+    for name, value in [
+        ("S4_ENDPOINT", "http://s4:7480"),
+        ("S4_ACCESS_KEY", "k"),
+        ("S4_SECRET_KEY", "s"),
+        ("S4_BUCKET", "noka-artifacts"),
+        ("CHECKPOINT_NAME", "run-42"),
+    ]:
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("noka_osft.train.uploaded_checkpoint_uri", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "noka_osft.train.upload_checkpoint",
+        lambda *a, **k: UploadResult(
+            uri="s3://noka-artifacts/checkpoints/x/run-42", uploaded=False
+        ),
+    )
+
+    base_dir = build_tiny_base_model(tmp_path)
+    output_dir = tmp_path / "output" / "model"
+    config = TrainConfig(
+        base_model=str(base_dir),
+        train_data_path=str(train_data_path(tmp_path)),
+        output_dir=str(output_dir),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-2,
+    )
+    with pytest.raises(CheckpointUploadError, match="concurrent run"):
+        run_training(config)
+    # Training completed and the checkpoint is safe on disk — only the
+    # upload was refused.
+    assert (output_dir / METADATA_FILENAME).exists()
+
+
+def test_run_training_refuses_non_finite_loss(tmp_path, monkeypatch):
+    # A NaN loss means the run diverged: without the guard the NaN folds
+    # into the merged weights, the checkpoint uploads, the _complete
+    # marker lands, and the run exits 0 — poisoning the name for future
+    # runs. The guard fires before backward() and before any save.
+    for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        "noka_osft.train.loss_for_sample",
+        lambda model, example, device=None: torch.tensor(float("nan"), requires_grad=True),
+    )
+
+    config = TrainConfig(
+        base_model=str(build_tiny_base_model(tmp_path)),
+        train_data_path=str(train_data_path(tmp_path)),
+        output_dir=str(tmp_path / "output" / "model"),
+        unfreeze_rank_ratio=0.5,
+        epochs=1,
+        effective_batch_size=2,
+        learning_rate=1e-2,
+    )
+    with pytest.raises(RuntimeError, match="non-finite loss"):
+        run_training(config)
+    assert not (tmp_path / "output" / "model").exists()  # refused before any save

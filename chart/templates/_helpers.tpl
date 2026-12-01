@@ -19,7 +19,8 @@ true
 {{- end -}}
 
 {{/* S4 (S3-compatible) client env shared by the bootstrap, seed, and
-      model-sync jobs: endpoint, transport, bucket, and credentials. */}}
+      model-sync jobs and the OSFT TrainJob: endpoint, transport,
+      bucket, and credentials. */}}
 {{- define "noka.s4Env" -}}
 - name: S4_ENDPOINT
   value: http://s4:7480
