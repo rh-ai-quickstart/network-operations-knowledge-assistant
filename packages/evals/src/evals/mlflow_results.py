@@ -303,7 +303,8 @@ def _metrics_by_name(run: dict) -> dict[str, float]:
 
 def gate_inputs_from_metrics(
     metrics: dict[str, float],
-) -> tuple[float, dict[str, float], dict[str, float]]:
+    require_judge: bool = True,
+) -> tuple[float, dict[str, float], dict[str, float] | None]:
     """Split a flat MLflow metric dict into composite-gate inputs.
 
     Metric names may carry a task/provider prefix (EvalHub jobs log
@@ -316,14 +317,18 @@ def gate_inputs_from_metrics(
     are averaged, so a run mixing both key families counts every task.
     RAGAS metrics with the same bare name from several sources must agree.
 
-    Judge metrics (``judge/correctness``, ``judge/refusal``) are required:
-    a run without them predates the judge leg and must not silently gate
-    as if it had passed it. ``judge/contrast`` is carried through when
-    present (report-only) — its absence is not an error.
+    Judge metrics (``judge/correctness``, ``judge/refusal``) are required
+    by default: a run without them predates the judge leg and must not
+    silently gate as if it had passed it. With ``require_judge=False``
+    (the chart's judge toggle off — the eval Job ran without the judge
+    step) a run carrying no judge metrics gates composite-only
+    (``judge_scores`` is None); partially present gating metrics still
+    error. ``judge/contrast`` is carried through when present
+    (report-only) — its absence is not an error.
     """
     accuracy = _mcq_accuracy(metrics)
     ragas_scores = _ragas_scores(metrics)
-    judge_scores = _judge_scores(metrics)
+    judge_scores = _judge_scores(metrics, required=require_judge)
     return accuracy, ragas_scores, judge_scores
 
 
@@ -365,13 +370,17 @@ def _ragas_scores(metrics: dict[str, float]) -> dict[str, float]:
     return scores
 
 
-def _judge_scores(metrics: dict[str, float]) -> dict[str, float]:
+def _judge_scores(metrics: dict[str, float], required: bool = True) -> dict[str, float] | None:
     """Gating judge scores by bare metric name; missing gating metrics are an error.
 
     Same bare-name matching and conflicting-duplicate rules as the RAGAS
     reader, but fail-closed on missing gating metrics: a run lacking
     ``judge/correctness`` or ``judge/refusal`` was logged by a pre-judge
-    (or broken) eval job and must not gate as a pass.
+    (or broken) eval job and must not gate as a pass. The one sanctioned
+    exception is ``required=False`` — the eval Job's judge toggle was off,
+    so a run with no judge metrics at all gates composite-only. Partial
+    gating metrics still error even then: half a judge leg is a broken
+    run, not a disabled one.
     """
     scores: dict[str, float] = {}
     for name, value in metrics.items():
@@ -385,13 +394,15 @@ def _judge_scores(metrics: dict[str, float]) -> dict[str, float]:
             )
         scores[bare_name] = value
     missing = [name for name in JUDGE_GATING_METRICS if name not in scores]
-    if missing:
+    if not missing:
+        return scores
+    if required or missing != list(JUDGE_GATING_METRICS):
         raise MlflowResultsError(
             f"metrics contain no judge scores for {missing} — the run predates the "
             "judge leg or the judge step failed (looked for judge/<metric>): "
             f"{sorted(metrics)}"
         )
-    return scores
+    return None
 
 
 def _error_code(response: httpx.Response) -> str | None:

@@ -64,6 +64,10 @@ GUARDRAILS_SMOKE_TIMEOUT ?= 30
 # evals.job.activeDeadlineSeconds so a wedged leg flips the Job to Failed
 # (its deadline fires first) and the wait reports it, not a timeout.
 EVAL_JOB_WAIT ?= 185m
+# -- Run the judge leg (third eval leg) in the in-cluster eval Job.
+# false skips it: the run gates composite-only (MCQ + RAGAS) and takes
+# roughly half the time. Chart value: evals.job.judge.enabled.
+EVAL_JUDGE_ENABLED ?= true
 # DSPA name (chart values pipelines.name) — the run-pod service account
 # and the ds-pipeline Route are named after it.
 PIPELINES_NAME ?= noka-pipelines
@@ -446,7 +450,7 @@ test-short-e2e:
 ## logic lives in a bash script (Makefile recipes run under /bin/sh; the
 ## poll loop's transient-error handling needs bash).
 evals-in-cluster: helm-dep
-	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) bash scripts/ci/run-evals-in-cluster.sh
+	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) EVAL_JUDGE_ENABLED=$(EVAL_JUDGE_ENABLED) bash scripts/ci/run-evals-in-cluster.sh
 
 # Fine-tuning pipeline (APPENG-7105). The chart renders the compiled
 # Pipeline/PipelineVersion CRs from chart/files/pipeline-manifest.yaml —

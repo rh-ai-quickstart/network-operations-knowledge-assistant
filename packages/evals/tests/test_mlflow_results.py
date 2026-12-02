@@ -447,3 +447,38 @@ def test_gate_inputs_from_metrics_accepts_agreeing_judge_duplicates():
         }
     )
     assert judge["correctness"] == 0.9
+
+
+def test_gate_inputs_from_metrics_without_required_judge_returns_none():
+    # The eval Job's judge toggle off: a run with no judge metrics at
+    # all gates composite-only instead of fail-closing.
+    accuracy, ragas, judge = gate_inputs_from_metrics(
+        {"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}},
+        require_judge=False,
+    )
+    assert judge is None
+    assert accuracy == pytest.approx(0.7)
+    assert ragas == {name: 1.0 for name in RAGAS_METRICS}
+
+
+def test_gate_inputs_from_metrics_without_required_judge_still_rejects_partial():
+    # Half a judge leg is a broken run, not a disabled one.
+    with pytest.raises(MlflowResultsError, match="judge"):
+        gate_inputs_from_metrics(
+            {
+                "acc": 0.7,
+                **{name: 1.0 for name in RAGAS_METRICS},
+                "judge/correctness": 0.9,
+            },
+            require_judge=False,
+        )
+
+
+def test_gate_inputs_from_metrics_without_required_judge_still_reads_present_scores():
+    # Judge metrics present (e.g. an EvalHub run) gate normally even
+    # when this invocation would have tolerated their absence.
+    _, _, judge = gate_inputs_from_metrics(
+        {"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}, **JUDGE_METRICS},
+        require_judge=False,
+    )
+    assert judge == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}

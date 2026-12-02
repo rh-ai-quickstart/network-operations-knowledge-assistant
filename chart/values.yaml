@@ -452,6 +452,12 @@ evals:
     # back to the deployed model server's endpoint); set them to point
     # the judge at any other OpenAI-compatible chat-completions endpoint.
     judge:
+      # -- Run the judge leg in the eval Job. false skips the judge step
+      # entirely: the run logs no judge metrics and the gate falls back
+      # to the composite-only verdict (make evals-in-cluster
+      # EVAL_JUDGE_ENABLED=false). Leave true for gating runs — refusal
+      # and correctness thresholds only exist with the leg on.
+      enabled: true
       url: ""
       model: ""
       # -- Gate thresholds for the judge metrics. Initial guesses

@@ -13,6 +13,8 @@
 #   - NAMESPACE (required), HELM_RELEASE (default: noka)
 #   - EVAL_JOB_WAIT (default: 125m; accepted suffixes s/m/h, bare = seconds)
 #     — max wall-clock wait for the Job
+#   - EVAL_JUDGE_ENABLED (default: true) — false skips the judge leg;
+#     the run gates composite-only and takes roughly half the time
 #
 # The wait is a poll loop, not `oc wait` + `wait -n`: oc wait exits
 # immediately on a transient API/connection error instead of retrying
@@ -94,12 +96,22 @@ hf_token_flags=()
 if [ -n "${HF_TOKEN:-}" ]; then
 	hf_token_flags=(--set "serving.hfToken=$HF_TOKEN")
 fi
+# Judge toggle: always pin it explicitly — the upgrade uses
+# --reuse-values, so a disable from a previous run would otherwise
+# stick. Anything but an explicit "false" runs the judge leg (the
+# chart's own default).
+judge_enabled=true
+if [ "${EVAL_JUDGE_ENABLED:-true}" = "false" ]; then
+	judge_enabled=false
+fi
+judge_flags=(--set "evals.job.judge.enabled=$judge_enabled")
 # --timeout 30m: the upgrade runs the same post-upgrade hooks `make
 # deploy` budgets 30m for (seed's OGX wait, model-sync); helm's default
 # 5m would cut them off mid-run.
 helm upgrade --install "$HELM_RELEASE" chart/ \
 	--namespace "$NAMESPACE" --reuse-values \
 	--set evals.job.enabled=true --set evals.job.runId="$run_id" \
+	"${judge_flags[@]}" \
 	"${hf_token_flags[@]}" \
 	--timeout 30m
 

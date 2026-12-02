@@ -95,6 +95,7 @@ spec:
                 --bff-url "$BFF_URL" \
                 --questions /app/fixtures/noc_questions.jsonl \
                 --output eval-results/ragas.json
+              {{- if .Values.evals.job.judge.enabled }}
               echo "== Judge (correctness + refusal + contrast) =="
               # Third eval leg (APPENG-7122): grades BFF answers against
               # ground truths (correctness), checks off-topic refusals,
@@ -107,11 +108,14 @@ spec:
                 --off-topic /app/fixtures/off_topic_questions.jsonl \
                 --contrast /app/fixtures/contrast_questions.jsonl \
                 --output eval-results/judge.json
+              {{- end }}
               echo "== Log gating metrics to MLflow =="
               evals-mlflow-log \
                 --lm-eval eval-results/lm-eval-tuned/results.json \
                 --ragas eval-results/ragas.json \
+                {{- if .Values.evals.job.judge.enabled }}
                 --judge eval-results/judge.json \
+                {{- end }}
                 --experiment "$MLFLOW_EXPERIMENT" \
                 --run-name "evals-{{ .Values.evals.job.runId }}"
               echo "== Promotion gate (deployed configuration) =="
@@ -158,6 +162,7 @@ spec:
             # runner goes through the UI route's proxy instead).
             - name: BFF_URL
               value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "bff")) | quote }}
+            {{- if .Values.evals.job.judge.enabled }}
             # Judge leg (APPENG-7122): an empty url/model means
             # self-judging — the judge falls back to the model server
             # resolved above (EVAL_MODEL_API_URL / EVAL_MODEL_NAME). Set
@@ -176,6 +181,15 @@ spec:
             {{- with .Values.evals.job.judge.refusalThreshold }}
             - name: EVAL_JUDGE_REFUSAL_THRESHOLD
               value: {{ . | quote }}
+            {{- end }}
+            {{- else }}
+            # Judge leg disabled (evals.job.judge.enabled=false): this
+            # run logs no judge metrics, so tell the gate that their
+            # absence is expected — without this env it fail-closes on
+            # any run lacking judge/<metric> (pre-judge runs must not
+            # gate as a pass).
+            - name: EVAL_JUDGE_REQUIRED
+              value: "false"
             {{- end }}
             # Per-read-gap timeout for the BFF stream in pairs.py; see
             # evals.job.requestTimeoutSeconds in values.yaml.

@@ -17,9 +17,12 @@ The judge leg (APPENG-7122) adds two hard thresholds beside the 0.70
 composite: judge correctness >= 0.75 and refusal >= 0.90. In file mode
 ``--judge`` is optional (a judge-less invocation keeps the old composite
 gate for local use); in MLflow mode judge metrics are required — a run
-without them predates the judge leg and must not gate as a pass. Both
-thresholds are overridable via EVAL_JUDGE_CORRECTNESS_THRESHOLD /
-EVAL_JUDGE_REFUSAL_THRESHOLD (e.g. per-deployment .env HELM_SET overrides).
+without them predates the judge leg and must not gate as a pass — unless
+EVAL_JUDGE_REQUIRED=false, which the eval Job sets when the judge leg is
+disabled (chart value evals.job.judge.enabled=false) so its own runs gate
+composite-only. Both thresholds are overridable via
+EVAL_JUDGE_CORRECTNESS_THRESHOLD / EVAL_JUDGE_REFUSAL_THRESHOLD (e.g.
+per-deployment .env HELM_SET overrides).
 """
 
 import argparse
@@ -39,6 +42,8 @@ from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError, gate_inp
 
 CORRECTNESS_THRESHOLD_ENV = "EVAL_JUDGE_CORRECTNESS_THRESHOLD"
 REFUSAL_THRESHOLD_ENV = "EVAL_JUDGE_REFUSAL_THRESHOLD"
+JUDGE_REQUIRED_ENV = "EVAL_JUDGE_REQUIRED"
+FALSY_ENV_VALUES = ("false", "0", "no")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -164,10 +169,19 @@ def _thresholds_error(correctness_threshold: float, refusal_threshold: float) ->
 
 def _mlflow_inputs(
     experiment: str, run_name: str | None
-) -> tuple[float, dict[str, float], dict[str, float]]:
+) -> tuple[float, dict[str, float], dict[str, float] | None]:
     with MlflowEvalsClient.from_env() as client:
         metrics = client.latest_run_metrics(experiment, run_name=run_name)
-    return gate_inputs_from_metrics(metrics)
+    return gate_inputs_from_metrics(metrics, require_judge=_judge_required())
+
+
+def _judge_required() -> bool:
+    """Whether MLflow-mode runs must carry judge metrics (default: yes).
+
+    The eval Job sets EVAL_JUDGE_REQUIRED=false when its judge toggle is
+    off, so its own composite-only runs gate instead of fail-closing.
+    """
+    return os.environ.get(JUDGE_REQUIRED_ENV, "").lower() not in FALSY_ENV_VALUES
 
 
 if __name__ == "__main__":

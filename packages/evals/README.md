@@ -121,13 +121,22 @@ Exits 0 when every gate passes, 1 otherwise. `--judge` is optional here —
 without it the verdict falls back to the composite-only gate for local
 use; the in-cluster Job always passes it, and the MLflow mode below
 **requires** judge metrics (a run without them predates the judge leg and
-must not gate as a pass).
+must not gate as a pass — unless `EVAL_JUDGE_REQUIRED=false`, which the
+Job sets itself when the judge toggle is off).
 
 ### In-cluster mode (the nightly path)
 
 ```bash
 make evals-in-cluster            # triggers the Job and waits for it
+make evals-in-cluster EVAL_JUDGE_ENABLED=false   # composite-only gate
 ```
+
+`EVAL_JUDGE_ENABLED=false` (chart value `evals.job.judge.enabled=false`)
+skips the judge step: the run logs no judge metrics and the gate falls
+back to the composite-only verdict — the Job sets
+`EVAL_JUDGE_REQUIRED=false` so its own judge-less run does not trip the
+fail-closed missing-judge-metrics check. Expect roughly half the run
+time.
 
 The Job is rendered by `chart/templates/eval-job.yaml` (values
 `evals.job.*`, disabled by default) and runs the `noka-evals` image. It

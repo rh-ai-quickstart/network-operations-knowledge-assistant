@@ -12,8 +12,12 @@ PASSING_JUDGE = {"judge/correctness": 0.9, "judge/refusal": 0.95, "judge/contras
 
 @pytest.fixture(autouse=True)
 def clean_threshold_env(monkeypatch):
-    """Gate tests must not inherit the operator's threshold overrides."""
-    for name in ("EVAL_JUDGE_CORRECTNESS_THRESHOLD", "EVAL_JUDGE_REFUSAL_THRESHOLD"):
+    """Gate tests must not inherit the operator's threshold/judge overrides."""
+    for name in (
+        "EVAL_JUDGE_CORRECTNESS_THRESHOLD",
+        "EVAL_JUDGE_REFUSAL_THRESHOLD",
+        "EVAL_JUDGE_REQUIRED",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -276,6 +280,26 @@ def test_experiment_mode_without_judge_metrics_errors(result_files, monkeypatch,
     stderr = capsys.readouterr().err
     assert "ERROR:" in stderr and "judge" in stderr
     assert "Traceback" not in stderr
+
+
+def test_experiment_mode_judge_not_required_gates_composite_only(result_files, monkeypatch):
+    # The eval Job's judge toggle off: it sets EVAL_JUDGE_REQUIRED=false,
+    # so its own judge-less run gates composite-only instead of
+    # fail-closing on the missing judge metrics.
+    _, _, report = result_files
+    monkeypatch.setenv("EVAL_JUDGE_REQUIRED", "false")
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client(
+            {"acc": 0.8, **{name: 0.8 for name in RAGAS_METRICS}}
+        )(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    body = json.loads(report.read_text())
+    assert code == 0
+    assert body["passed"] is True
+    assert "judge" not in body  # legacy composite-only report shape
 
 
 def test_experiment_mode_mlflow_errors_print_error_not_a_traceback(
