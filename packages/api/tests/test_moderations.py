@@ -450,6 +450,7 @@ async def test_healthy_canary_pass_returns_true_with_empty_reason():
     settings = SimpleNamespace(
         guardrails_config_id="noka-test",
         guardrails_base_url="http://guardrails-test:8000",
+        guardrails_check_model="gpt-oss-20b",
         status_timeout_seconds=5.0,
     )
     respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "passed"}))
@@ -458,3 +459,31 @@ async def test_healthy_canary_pass_returns_true_with_empty_reason():
         assert await guardrails.healthy() == (True, "")
     finally:
         await guardrails.aclose()
+
+
+@respx.mock
+async def test_check_text_sends_configured_check_model():
+    # APPENG-7137: the /v1/checks body's model comes from settings
+    # (GUARDRAILS_CHECK_MODEL env; the chart derives it from
+    # serving.modelId), not a hardcoded constant, so it tracks the
+    # served model.
+    from types import SimpleNamespace
+
+    from noka_bff.services.guardrails_client import GuardrailsClient
+
+    settings = SimpleNamespace(
+        guardrails_config_id="noka-test",
+        guardrails_base_url="http://guardrails-test:8000",
+        guardrails_check_model="test-model",
+        status_timeout_seconds=5.0,
+    )
+    route = respx.post(GUARDRAILS_CHECK_URL).mock(
+        return_value=Response(200, json={"status": "passed"})
+    )
+    guardrails = GuardrailsClient(settings)
+    try:
+        await guardrails.check_text("benign text")
+    finally:
+        await guardrails.aclose()
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["model"] == "test-model"

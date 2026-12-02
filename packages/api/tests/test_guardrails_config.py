@@ -65,3 +65,20 @@ def test_actions_are_all_executed_by_rails():
     # Conversely: an action nothing executes is dead code in the image.
     unused = _action_names() - _execute_names()
     assert not unused, f"actions never executed by rails.co: {sorted(unused)}"
+
+
+def test_main_model_matches_bff_check_model_default():
+    # The config's main model is rewritten at render time from
+    # serving.modelId's short name (chart/templates/guardrails.yaml),
+    # keyed on this literal; the BFF's packaged default check model
+    # (packages/api config.py) must name the same model so the two
+    # defaults cannot drift apart.
+    from noka_bff.config import DEFAULT_GUARDRAILS_CHECK_MODEL
+
+    config = yaml.safe_load(CONFIG_PATH.read_text())
+    main_model = config["models"][0]["model"]
+    assert main_model == DEFAULT_GUARDRAILS_CHECK_MODEL, (
+        f"chart/files/guardrails/config.yaml main model {main_model!r} != BFF "
+        f"DEFAULT_GUARDRAILS_CHECK_MODEL {DEFAULT_GUARDRAILS_CHECK_MODEL!r} — "
+        "update both (the chart's render-time substitution keys on this literal)"
+    )

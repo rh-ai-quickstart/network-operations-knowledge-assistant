@@ -89,7 +89,10 @@ storage:
 registered_resources:
   models:
     - metadata: {}
-      model_id: openai/gpt-oss-20b
+      # Served model (packaged default: openai/gpt-oss-20b). NOKA_MODEL_ID
+      # on the ogx compose service swaps it; the BFF's OGX_MODEL follows
+      # the same env (compose.yml).
+      model_id: ${env.NOKA_MODEL_ID:=openai/gpt-oss-20b}
       provider_id: noka-llm
       model_type: llm
   vector_dbs: []

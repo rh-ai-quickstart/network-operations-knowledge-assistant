@@ -60,6 +60,11 @@ spec:
               value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "guardrails")) | quote }}
             - name: GUARDRAILS_CONFIG_ID
               value: {{ .Values.guardrails.configId | quote }}
+            # Model sent in /v1/checks requests (the server requires a
+            # non-empty model): serving.modelId's short name, so a model
+            # swap keeps the BFF and the guardrails config in agreement.
+            - name: GUARDRAILS_CHECK_MODEL
+              value: {{ include "noka.modelName" . | quote }}
             {{- end }}
             # CORS_ORIGINS, chat prompt: BFF defaults
           readinessProbe:

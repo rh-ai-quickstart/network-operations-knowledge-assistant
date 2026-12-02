@@ -55,6 +55,10 @@ services:
       # OGX posts user prompts and model output here (OpenAI moderations
       # shape); the BFF adapter translates to guardrails /v1/checks.
       MODERATION_ENDPOINT: http://bff:8000/moderations
+      # Registered model id (compose/ogx-config.yaml model_id). Swap the
+      # served model by setting NOKA_MODEL_ID together with
+      # NOKA_MODEL_PATH (llama-server) so the file and id move together.
+      NOKA_MODEL_ID: ${NOKA_MODEL_ID:-openai/gpt-oss-20b}
     volumes:
       - ./compose/ogx-config.yaml:/app-config/config.yaml:ro,Z
       - ogxdata:/.llama
@@ -89,7 +93,10 @@ services:
     build:
       context: serving/llama-server
     environment:
-      MODEL_PATH: /artifacts/models/gpt-oss-20b.gguf
+      # Served model (packaged default: openai/gpt-oss-20b's GGUF). Swap
+      # via NOKA_MODEL_PATH + NOKA_MODEL_ID (see .env.example) — the OGX
+      # model id below must move with the file.
+      MODEL_PATH: ${NOKA_MODEL_PATH:-/artifacts/models/gpt-oss-20b.gguf}
       CTX_SIZE: "8192"
     volumes:
       - models:/artifacts
@@ -104,7 +111,9 @@ services:
       context: packages/api
     environment:
       OGX_BASE_URL: http://ogx:8321
-      OGX_MODEL: noka-llm/openai/gpt-oss-20b # OGX provider-qualified id (ogx-ai.models key)
+      # OGX provider-qualified id — must match compose/ogx-config.yaml's
+      # registered model_id (NOKA_MODEL_ID, default openai/gpt-oss-20b)
+      OGX_MODEL: noka-llm/${NOKA_MODEL_ID:-openai/gpt-oss-20b}
       OGX_VECTOR_STORE_NAME: noc-corpus
       MODEL_HEALTH_URL: http://llama-server:8080/health
       S4_HEALTH_URL: http://s4:7480

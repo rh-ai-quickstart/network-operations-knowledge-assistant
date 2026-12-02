@@ -10,6 +10,12 @@
 # OGX forwards BOTH user prompts and model output through the same
 # moderation call, so the input rails below act as input and output
 # filters: they run on whatever text OGX submits for checking.
+#
+# The main model below is the packaged default (openai/gpt-oss-20b's
+# short name): the chart rewrites it at render time to serving.modelId's
+# short name (templates/guardrails.yaml), so the deployed config always
+# names the served model. Keep the literal in sync with the BFF's
+# DEFAULT_GUARDRAILS_CHECK_MODEL (pinned by test_guardrails_config.py).
 models:
   - type: main
     engine: openai

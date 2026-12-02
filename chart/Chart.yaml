@@ -1,6 +1,6 @@
 apiVersion: v2
 name: network-operations-knowledge-assistant
-description: RAG chatbot for telecom NOC engineers — OGX RAG over pgvector, gpt-oss-20b serving (vLLM via KServe on GPU and CPU; llama.cpp dev flag)
+description: RAG chatbot for telecom NOC engineers — OGX RAG over pgvector, vLLM serving via KServe on GPU and CPU (model set by chart values; llama.cpp dev flag)
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

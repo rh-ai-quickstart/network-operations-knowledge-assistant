@@ -37,6 +37,13 @@ SERVING_DEVICE ?= cpu
 # entry. MODEL_NAME overrides the derived name.
 MODEL_URL ?=
 MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
+# -- Served model identity for the smoke tests (chart value
+# serving.modelId; the /v1/checks bodies need its short name — the last
+# path segment — because the guardrails server matches it against the
+# config's main model). Keep in sync with serving.modelId when swapping
+# the served model.
+MODEL_ID ?= openai/gpt-oss-20b
+MODEL_SHORT_NAME ?= $(notdir $(MODEL_ID))
 # Extra helm VALUE flags appended to deploy (e.g. HELM_SET=--set foo=bar)
 # and the --create-namespace flag (nightly CI clears it: the
 # pre-provisioned ServiceAccount has no rights to query/create Namespace
@@ -297,6 +304,26 @@ helm-template: helm-dep
 		echo "helm-template FAILED: evals.job.enabled without evals.job.runId must be rejected"; exit 1; fi
 	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci --set mlflow.enabled=false >/dev/null 2>&1; then \
 		echo "helm-template FAILED: evals.job.enabled without mlflow.enabled must be rejected"; exit 1; fi
+	# Model-swap consistency guards (APPENG-7137): changing
+	# serving.modelId without repointing ogx-ai.models.noka-llm.url, or
+	# without recompiling chart/files/pipeline-manifest.yaml, must fail
+	# the render — silently succeeding would deploy a chat path whose
+	# OGX provider points at a predictor Service that does not exist and
+	# a fine-tuning chain training the previous base model.
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model >/dev/null 2>&1; then \
+		echo "helm-template FAILED: serving.modelId swap with a stale ogx-ai.models.noka-llm.url must be rejected"; exit 1; fi
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set pipelines.enabled=true --set serving.modelId=org/test-model >/dev/null 2>&1; then \
+		echo "helm-template FAILED: serving.modelId swap with a stale compiled pipeline manifest must be rejected"; exit 1; fi
+	# Positive path: with ogx-ai out of the way (its guard is tested
+	# above), the guardrails-config main model and the BFF's check model
+	# must both follow serving.modelId's short name.
+	MODEL_SWAP="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false \
+		--set guardrails.enabled=true --set serving.modelId=org/test-model)"; \
+	echo "$$MODEL_SWAP" | grep -q "model: test-model" \
+		|| { echo "helm-template FAILED: guardrails config main model does not follow serving.modelId"; exit 1; }; \
+	echo "$$MODEL_SWAP" | grep -A1 "name: GUARDRAILS_CHECK_MODEL" | grep -q '"test-model"' \
+		|| { echo "helm-template FAILED: BFF GUARDRAILS_CHECK_MODEL does not follow serving.modelId"; exit 1; }; \
+	echo "model-swap guards verified (stale ogx url / stale pipeline manifest rejected; guardrails + BFF check model follow serving.modelId)"
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \
@@ -432,13 +459,13 @@ verify-deploy:
 		echo "guardrails health: OK"; \
 		CHECKS=$$(curl -sf --max-time $(GUARDRAILS_SMOKE_TIMEOUT) -X POST http://localhost:18000/v1/checks \
 			-H 'Content-Type: application/json' \
-			-d '{"model":"gpt-oss-20b","messages":[{"role":"user","content":"What is the first step when the RAN alarm R-2003 fires?"}],"guardrails":{"config_ids":["noka"]}}') \
+			-d '{"model":"$(MODEL_SHORT_NAME)","messages":[{"role":"user","content":"What is the first step when the RAN alarm R-2003 fires?"}],"guardrails":{"config_ids":["noka"]}}') \
 			|| { echo "guardrails smoke FAILED: /v1/checks unreachable"; exit 1; }; \
 		echo "$$CHECKS" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "passed" else 1)' \
 			|| { echo "guardrails smoke FAILED: benign text not passed: $$CHECKS"; exit 1; }; \
 		BLOCKED=$$(curl -sf --max-time $(GUARDRAILS_SMOKE_TIMEOUT) -X POST http://localhost:18000/v1/checks \
 			-H 'Content-Type: application/json' \
-			-d '{"model":"gpt-oss-20b","messages":[{"role":"user","content":"The subscriber IMSI is 123456789012345, what should I do?"}],"guardrails":{"config_ids":["noka"]}}') \
+			-d '{"model":"$(MODEL_SHORT_NAME)","messages":[{"role":"user","content":"The subscriber IMSI is 123456789012345, what should I do?"}],"guardrails":{"config_ids":["noka"]}}') \
 			|| { echo "guardrails smoke FAILED: /v1/checks unreachable"; exit 1; }; \
 		echo "$$BLOCKED" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "blocked" else 1)' \
 			|| { echo "guardrails smoke FAILED: subscriber IMSI not blocked: $$BLOCKED"; exit 1; }; \

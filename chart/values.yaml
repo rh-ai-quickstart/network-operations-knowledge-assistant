@@ -45,10 +45,15 @@ serving:
   # path this is also the KServe InferenceService model id. Single source
   # of truth for the served model's identity: the BFF health URL, the
   # eval-job endpoints, the OGX registration, the MLflow registry name,
-  # and osft.baseModel all derive from it (see templates/_helpers.tpl).
+  # osft.baseModel, the guardrails check model, and the guardrails
+  # config's main model all derive from it (see templates/_helpers.tpl).
   # Swapping the model means setting this plus the llm-service.models
   # entry (key = short name, e.g. gpt-oss-20b) and the
-  # ogx-ai.models.noka-llm.url predictor URL — everything else follows.
+  # ogx-ai.models.noka-llm.url predictor URL — a stale predictor URL or a
+  # stale compiled pipeline manifest fails the render loudly instead of
+  # deploying a broken chat path (templates/ogx-run-config.yaml,
+  # templates/pipeline.yaml), and the guardrails/eval consumers follow
+  # this value automatically.
   modelId: openai/gpt-oss-20b
   # -- HuggingFace token for model/dataset pulls. NEVER commit a real
   # value — supply at deploy time: --set serving.hfToken=$HF_TOKEN.
@@ -538,6 +543,11 @@ ogx-ai:
     # llama-server Service. No `id` here: the registered model id
     # derives from serving.modelId in the parent's ogx-run-config (the
     # subchart's own run-config ConfigMap is rendered but unmounted).
+    # The url cannot be derived (the subchart fabricates a URL for empty
+    # values and probes the raw value in its init container), so it must
+    # move with serving.modelId on a model swap — the parent's
+    # ogx-run-config render fails loudly when it still names a
+    # predictor Service the swapped model does not render.
     noka-llm:
       enabled: true
       url: http://gpt-oss-20b-vllm:80/v1

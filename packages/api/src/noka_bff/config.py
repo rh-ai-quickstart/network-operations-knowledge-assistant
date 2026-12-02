@@ -28,6 +28,12 @@ DEFAULT_MODEL_HEALTH_URL = "http://llama-server:8080/health"
 DEFAULT_S4_HEALTH_URL = "http://s4:7480"
 DEFAULT_GUARDRAILS_BASE_URL = "http://guardrails:8000"
 DEFAULT_GUARDRAILS_CONFIG_ID = "noka"
+# Model name sent in /v1/checks requests (see guardrails_client). Packaged
+# default: openai/gpt-oss-20b's short name — the chart overrides it with
+# GUARDRAILS_CHECK_MODEL derived from serving.modelId, and
+# chart/files/guardrails/config.yaml names the same default (pinned
+# together by test_guardrails_config.py).
+DEFAULT_GUARDRAILS_CHECK_MODEL = "gpt-oss-20b"
 
 
 class Settings(BaseSettings):
@@ -65,6 +71,10 @@ class Settings(BaseSettings):
     guardrails_enabled: bool = False
     guardrails_base_url: str = DEFAULT_GUARDRAILS_BASE_URL
     guardrails_config_id: str = DEFAULT_GUARDRAILS_CONFIG_ID
+    # Follows serving.modelId's short name when deployed by the chart
+    # (bff.yaml GUARDRAILS_CHECK_MODEL); the packaged default matches the
+    # guardrails config's main model.
+    guardrails_check_model: str = DEFAULT_GUARDRAILS_CHECK_MODEL
     status_timeout_seconds: float = 3.0
     cors_origins: str = DEFAULT_CORS_ORIGINS
     max_sessions: int = 100

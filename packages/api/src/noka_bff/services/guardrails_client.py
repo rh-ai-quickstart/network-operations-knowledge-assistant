@@ -26,7 +26,8 @@ BLOCKED_STATUS = "blocked"
 # nemoguardrails), so a non-empty ``model`` is REQUIRED — the server
 # returns 422 without it. The value is never used to call an LLM: the
 # noka rails are pattern-only (see chart/files/guardrails/actions.py).
-CHECK_MODEL = "gpt-oss-20b"
+# It comes from settings.guardrails_check_model (the chart derives it
+# from serving.modelId's short name so it tracks the served model).
 
 # Benign operational text for the health gate: no rail matches it, so a
 # correctly wired deployment answers "passed".
@@ -40,6 +41,7 @@ class GuardrailsUnavailableError(Exception):
 class GuardrailsClient:
     def __init__(self, settings) -> None:
         self._config = {"config_ids": [settings.guardrails_config_id]}
+        self._check_model = settings.guardrails_check_model
         base_url = settings.guardrails_base_url.rstrip("/")
         self._check_url = f"{base_url}{CHECK_PATH}"
         self._client = httpx.AsyncClient(timeout=settings.status_timeout_seconds)
@@ -83,7 +85,7 @@ class GuardrailsClient:
         the chat-time ``healthy()`` gate is what enforces moderation.
         """
         body = {
-            "model": CHECK_MODEL,
+            "model": self._check_model,
             "messages": [{"role": "user", "content": text}],
             "guardrails": self._config,
         }

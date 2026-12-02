@@ -1,4 +1,23 @@
 {{- if index .Values "ogx-ai" "enabled" }}
+{{- /* Render-time consistency guard (APPENG-7137): on the real serving
+       paths (llm-service enabled) the ogx-ai.models.noka-llm.url value
+       cannot be derived from serving.modelId — it lives in values and
+       feeds the ogx-ai subchart directly (which fabricates a URL for
+       empty values and probes the raw value in its wait-for-models init
+       container), so the parent chart cannot template it. A model swap
+       that forgets to repoint it would otherwise fail SILENTLY: OGX
+       would register a provider pointing at a predictor Service that no
+       longer exists (HTTP 404 / connection refused at chat time). The
+       guard matches only URLs shaped like an llm-service predictor
+       (host ending in -vllm); anything else (llama-server dev path,
+       custom external endpoint) passes through untouched. */}}
+{{- if index .Values "llm-service" "enabled" }}
+{{- $llmUrlHost := regexReplaceAll "https?://([^:/]+).*" (index .Values "ogx-ai" "models" "noka-llm" "url") "$1" }}
+{{- $predictor := include "noka.predictorService" . }}
+{{- if and (hasSuffix "-vllm" $llmUrlHost) (ne $llmUrlHost $predictor) }}
+{{- fail (printf "ogx-ai.models.noka-llm.url points at the llm-service predictor %q but serving.modelId (%s) renders predictor %q — update the url (or disable llm-service on the cpu-dev path) so OGX registers the served model" $llmUrlHost .Values.serving.modelId $predictor) }}
+{{- end }}
+{{- end }}
 {{- /* ogx-ai.models.noka-llm.url may point at the chart-rendered
        llama-server Service (the cpu-dev overlay); rewrite that host to
        the release-prefixed Service when global.prefixedServiceNames is
