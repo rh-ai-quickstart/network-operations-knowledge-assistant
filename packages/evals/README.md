@@ -110,6 +110,10 @@ Fixture paths default to the packaged `fixtures/` sets; the judge endpoint
 resolves from `EVAL_JUDGE_URL` / `EVAL_JUDGE_MODEL`, falling back to
 `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` (self-judging).
 
+Run `make evals-in-cluster` to evaluate the active cluster. The Job registers
+its Correctness and Refusal judges in the MLflow experiment's Judges tab
+before grading and reuses unchanged registrations.
+
 Nightly runs require the repository variables `EVAL_JUDGE_URL` and
 `EVAL_JUDGE_MODEL` for the dedicated judge. Store its bearer token, if
 required, in the `EVAL_JUDGE_API_KEY` repository secret. Set

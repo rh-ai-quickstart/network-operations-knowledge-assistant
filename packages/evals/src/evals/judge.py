@@ -14,6 +14,7 @@ from mlflow.exceptions import MlflowException
 from mlflow.genai.scorers import Correctness, Guidelines
 
 from evals.fixtures import load_contrast_questions, load_off_topic_questions, load_questions
+from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError
 from evals.pairs import DEFAULT_REQUEST_TIMEOUT_SECONDS, BffClient
 
 OPENAI_PREFIX = "/v1"
@@ -121,6 +122,9 @@ def _sample(rows: list[dict], count: int, rng: random.Random) -> list[dict]:
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bff-url", required=True, help="BFF base URL to chat with")
+    parser.add_argument(
+        "--register-experiment", help="Register the judges in this MLflow experiment"
+    )
     parser.add_argument("--questions", default=None, help="Correctness fixtures JSONL path")
     parser.add_argument("--off-topic", default=None, help="Off-topic refusal fixtures JSONL path")
     parser.add_argument("--contrast", default=None, help="Contrast fixtures JSONL path")
@@ -156,22 +160,33 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     try:
         model = _configure_model(args.judge_url, args.judge_model)
+        correctness = Correctness(model=model)
+        refusal = Guidelines(model=model, name="refusal", guidelines=REFUSAL_GUIDELINE)
         rng = random.Random(args.sample_seed)
         questions = _sample(load_questions(args.questions), args.sample_questions, rng)
         off_topic = _sample(load_off_topic_questions(args.off_topic), args.sample_off_topic, rng)
         contrast = _sample(load_contrast_questions(args.contrast), args.sample_contrast, rng)
+        if args.register_experiment:
+            with MlflowEvalsClient.from_env() as mlflow_client:
+                mlflow_client.register_judges(
+                    args.register_experiment,
+                    {scorer.name: scorer.model_dump() for scorer in (correctness, refusal)},
+                )
+            print(f"MLflow judges registered in {args.register_experiment}", flush=True)
         results = run_judge(
-            BffClient(args.bff_url),
-            Correctness(model=model),
-            Guidelines(model=model, name="refusal", guidelines=REFUSAL_GUIDELINE),
-            questions,
-            off_topic,
-            contrast,
+            BffClient(args.bff_url), correctness, refusal, questions, off_topic, contrast
         )
         output_path = Path(args.output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    except (JudgeError, MlflowException, httpx.HTTPError, OSError, ValueError) as error:
+    except (
+        JudgeError,
+        MlflowException,
+        MlflowResultsError,
+        httpx.HTTPError,
+        OSError,
+        ValueError,
+    ) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     print(json.dumps({key: value for key, value in results.items() if key != "details"}, indent=2))

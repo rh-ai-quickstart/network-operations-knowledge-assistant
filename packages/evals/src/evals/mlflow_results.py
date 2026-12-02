@@ -20,6 +20,7 @@ Split from the gate CLI so the MLflow protocol is testable without any
 server: ``transport`` accepts an ``httpx.MockTransport``.
 """
 
+import json
 import os
 import ssl
 import time
@@ -33,6 +34,8 @@ SA_TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 MLFLOW_STATIC_PREFIX = "/mlflow"
 EXPERIMENT_BY_NAME = "/api/2.0/mlflow/experiments/get-by-name"
 EXPERIMENT_CREATE = "/api/2.0/mlflow/experiments/create"
+SCORERS_LIST = "/api/3.0/mlflow/scorers/list"
+SCORERS_REGISTER = "/api/3.0/mlflow/scorers/register"
 RUNS_SEARCH = "/api/2.0/mlflow/runs/search"
 RUN_CREATE = "/api/2.0/mlflow/runs/create"
 RUN_LOG_BATCH = "/api/2.0/mlflow/runs/log-batch"
@@ -200,6 +203,28 @@ class MlflowEvalsClient:
         )
         self._request("POST", RUN_UPDATE, json_body={"run_id": run_id, "status": "FINISHED"})
         return run_id
+
+    def register_judges(self, experiment_name: str, judges: dict[str, dict]) -> None:
+        """Register the current judge definitions, reusing unchanged versions."""
+        experiment_id = self._get_or_create_experiment(experiment_name)
+        response = self._request("GET", SCORERS_LIST, params={"experiment_id": experiment_id})
+        registered = {
+            scorer["scorer_name"]: json.loads(scorer["serialized_scorer"])
+            for scorer in response.get("scorers", [])
+            if scorer["scorer_name"] in judges
+        }
+        for name, definition in judges.items():
+            if registered.get(name) == definition:
+                continue
+            self._request(
+                "POST",
+                SCORERS_REGISTER,
+                json_body={
+                    "experiment_id": experiment_id,
+                    "name": name,
+                    "serialized_scorer": json.dumps(definition),
+                },
+            )
 
     def _get_or_create_experiment(self, experiment_name: str) -> str:
         try:

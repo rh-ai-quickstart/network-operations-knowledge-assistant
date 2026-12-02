@@ -27,6 +27,41 @@ def make_client(handler, token: str | None = "test-token") -> MlflowEvalsClient:
     )
 
 
+def test_register_judges_reuses_matching_versions_and_registers_missing_ones():
+    definitions = {"correctness": {"model": "test-model"}, "refusal": {"model": "test-model"}}
+    registered = {"correctness": definitions["correctness"]}
+    writes = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        if request.url.path.endswith("/api/3.0/mlflow/scorers/list"):
+            assert request.method == "GET"
+            assert dict(request.url.params) == {"experiment_id": EXPERIMENT_ID}
+            return httpx.Response(
+                200,
+                json={
+                    "scorers": [
+                        {"scorer_name": name, "serialized_scorer": json.dumps(definition)}
+                        for name, definition in registered.items()
+                    ]
+                },
+            )
+        assert request.url.path.endswith("/api/3.0/mlflow/scorers/register")
+        assert request.method == "POST"
+        body = json.loads(request.content)
+        assert body["experiment_id"] == EXPERIMENT_ID
+        writes.append(body["name"])
+        registered[body["name"]] = json.loads(body["serialized_scorer"])
+        return httpx.Response(200, json={"version": 1})
+
+    with make_client(handler) as client:
+        client.register_judges("noka-evals", definitions)
+        client.register_judges("noka-evals", definitions)
+    assert writes == ["refusal"]
+    assert registered == definitions
+
+
 def experiment_handler(runs_for_search):
     """Handler answering get-by-name then runs/search, recording requests."""
 

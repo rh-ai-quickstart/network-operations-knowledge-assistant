@@ -111,6 +111,7 @@ spec:
               # EVAL_MODEL_* when EVAL_JUDGE_* are unset.
               evals-judge \
                 --bff-url "$BFF_URL" \
+                --register-experiment "$MLFLOW_EXPERIMENT" \
                 --questions /app/fixtures/noc_questions.jsonl \
                 --off-topic /app/fixtures/off_topic_questions.jsonl \
                 --contrast /app/fixtures/contrast_questions.jsonl \
