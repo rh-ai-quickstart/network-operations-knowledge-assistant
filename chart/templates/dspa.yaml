@@ -29,7 +29,7 @@
 # object storage is external S4, so no MinIO comes with it. The pipeline
 # run UI is the OpenShift AI console, not a deployment in this namespace.
 apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
-kind: DataSciencePipelineApplication
+kind: DataSciencePipelinesApplication
 metadata:
   name: {{ .Values.pipelines.name }}
   labels:
@@ -58,10 +58,14 @@ spec:
     mariaDB: {}
   objectStorage:
     externalStorage:
-      # S4 serves on port 7480 in this namespace (same endpoint the
-      # noka.s4Env helper hands the hook Jobs), plain HTTP, dev
-      # credentials from the subchart's s4-credentials Secret.
-      host: s4
+      # S4 serves on port 7480 in this namespace, plain HTTP, dev
+      # credentials from the subchart's s4-credentials Secret. The host
+      # must be the namespace FQDN, not the bare short name the hook
+      # Jobs use (noka.s4Env): the DSPO runs its object-store
+      # connectivity check from the operator's namespace, where a bare
+      # "s4" does not resolve and the DSPA wedges in
+      # ObjectStoreAvailable=FailingToDeploy.
+      host: s4.{{ .Release.Namespace }}.svc.cluster.local
       port: "7480"
       scheme: http
       bucket: {{ .Values.bootstrap.bucket | quote }}
