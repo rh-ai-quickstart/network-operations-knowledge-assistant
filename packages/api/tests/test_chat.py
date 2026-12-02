@@ -1,5 +1,6 @@
 """Chat endpoint tests: streaming, citations, degradation."""
 
+import asyncio
 import json
 
 import respx
@@ -184,3 +185,57 @@ def test_chat_system_prompt_carries_off_topic_refusal_instruction(client):
     assert "only operational questions" in system_message["content"]
     assert "outside network operations" in system_message["content"]
     assert "politely decline" in system_message["content"]
+
+
+async def test_chat_emits_keepalive_pings_during_generation_gaps(monkeypatch):
+    # CPU-served models stall for minutes between the session event and the
+    # first delta; idle SSE streams are killed by intermediaries (~30s
+    # router default, ~60s VPN). The stream must keep emitting pings while
+    # the model works, then the real events, with done last.
+    from types import SimpleNamespace
+
+    import noka_bff.services.chat_service as chat_service_module
+    from noka_bff.services.chat_service import ChatService
+
+    monkeypatch.setattr(chat_service_module, "KEEPALIVE_INTERVAL_SECONDS", 0.05)
+
+    class SlowOgx:
+        async def vector_store_ready(self):
+            return True
+
+        async def stream_chat(self, messages):
+            await asyncio.sleep(0.2)  # generation gap: several keepalive intervals
+            yield {"type": "delta", "text": "Check the "}
+            await asyncio.sleep(0.2)
+            yield {"type": "delta", "text": "BGP flap runbook."}
+
+    class MemorySessions:
+        def __init__(self):
+            self.history_store = {}
+
+        def create(self):
+            session_id = "s1"
+            self.history_store[session_id] = []
+            return session_id
+
+        def history(self, session_id):
+            return self.history_store[session_id]
+
+        def append(self, session_id, message):
+            self.history_store[session_id].append(message)
+
+    settings = SimpleNamespace(
+        ogx_model="test-model", chat_system_prompt="system", guardrails_enabled=False
+    )
+    service = ChatService(
+        settings=settings, sessions=MemorySessions(), ogx=SlowOgx(), guardrails=None
+    )
+
+    events = [event async for event in service.stream_chat_events("BGP flap?", None)]
+
+    event_types = [event["type"] for event in events]
+    assert event_types[0] == "session"
+    assert event_types.count("ping") >= 2, "no keepalive pings during generation gaps"
+    deltas = [event for event in events if event["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == "Check the BGP flap runbook."
+    assert event_types[-1] == "done"

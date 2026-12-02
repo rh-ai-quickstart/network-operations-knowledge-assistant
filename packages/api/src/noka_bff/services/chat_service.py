@@ -1,7 +1,8 @@
 """Chat orchestration: session history, OGX proxying, graceful degradation."""
 
+import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 
 from noka_bff.services.guardrails_client import GuardrailsUnavailableError
 from noka_bff.services.ogx_client import OgxUnavailableError
@@ -13,6 +14,15 @@ EVENT_SESSION = "session"
 EVENT_DELTA = "delta"
 EVENT_CITATIONS = "citations"
 EVENT_DONE = "done"
+EVENT_PING = "ping"
+
+# SSE keepalive: CPU-served models spend minutes between the session event
+# and the first delta (RAG prompt evaluation), and silent streams get cut by
+# every intermediary with an idle timeout — the OpenShift router (30s
+# default, raised via the ui Route annotation), site-to-cluster VPNs and
+# browser proxies (~60s observed). A ping every 15s keeps them all alive;
+# clients ignore event types they do not handle.
+KEEPALIVE_INTERVAL_SECONDS = 15.0
 
 DEP_MODEL = "model"
 DEP_OGX = "ogx"
@@ -91,7 +101,7 @@ class ChatService:
 
         assistant_text: list[str] = []
         try:
-            async for event in self._ogx.stream_chat(self._messages(session_id)):
+            async for event in self._keepalive_wrapped(self._messages(session_id)):
                 if event["type"] == EVENT_DELTA:
                     assistant_text.append(event["text"])
                 yield event
@@ -117,6 +127,30 @@ class ChatService:
         messages = [{"role": "system", "content": self._settings.chat_system_prompt}]
         messages.extend({"role": m["role"], "content": m["content"]} for m in history)
         return messages
+
+    async def _keepalive_wrapped(self, messages: list[dict]) -> AsyncIterator[dict]:
+        """Yield OGX events, emitting ping events during generation gaps.
+
+        Waiting on ``__anext__`` directly cannot produce pings mid-wait, so
+        each next-event read runs as a task raced against the keepalive
+        interval. The read task is never cancelled by the race (asyncio.wait
+        leaves it running), so the underlying httpx stream is undisturbed.
+        """
+        stream = self._ogx.stream_chat(messages)
+        next_event: asyncio.Task = asyncio.ensure_future(_next_or_end(stream))
+        try:
+            while True:
+                done, _ = await asyncio.wait({next_event}, timeout=KEEPALIVE_INTERVAL_SECONDS)
+                if not done:
+                    yield {"type": EVENT_PING}
+                    continue
+                event = next_event.result()
+                if event is STREAM_END:
+                    return
+                yield event
+                next_event = asyncio.ensure_future(_next_or_end(stream))
+        finally:
+            next_event.cancel()
 
     async def _gate_open(self, checks: dict[str, bool]) -> bool:
         """Run the guardrails canary gate; close it (and log why) on failure.
@@ -148,3 +182,16 @@ class ChatService:
             {"type": EVENT_DELTA, "text": FALLBACK_REPLY},
             {"type": EVENT_DONE, "model": None, "deps": build_deps(checks)},
         ]
+
+
+# Sentinel returned when the wrapped OGX stream finishes. Distinct from None
+# (a legitimate, if unlikely, event) and from StopAsyncIteration (which must
+# not cross a Task boundary — asyncio converts it to RuntimeError).
+STREAM_END = object()
+
+
+async def _next_or_end(stream: AsyncGenerator[dict, None]) -> dict | object:
+    try:
+        return await stream.__anext__()
+    except StopAsyncIteration:
+        return STREAM_END
