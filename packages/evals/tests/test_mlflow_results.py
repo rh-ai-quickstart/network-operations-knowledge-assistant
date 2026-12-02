@@ -223,6 +223,29 @@ def test_latest_run_metrics_wraps_non_json_body():
         make_client(handler).latest_run_metrics("noka-evals")
 
 
+def test_latest_run_metrics_rejects_non_object_200_body():
+    # A 200 with a valid-JSON non-object body (a gateway/route
+    # misconfiguration answering with a JSON array) used to pass through
+    # _request and die as AttributeError in every caller.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[1, 2, 3])
+
+    with pytest.raises(MlflowResultsError, match="non-object"):
+        make_client(handler).latest_run_metrics("noka-evals")
+
+
+def test_latest_run_metrics_rejects_non_list_runs_value():
+    # A non-list "runs" value used to iterate its keys and die as
+    # AttributeError on the first run lookup.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        return httpx.Response(200, json={"runs": {"run-1": {}}})
+
+    with pytest.raises(MlflowResultsError, match="non-list 'runs'"):
+        make_client(handler).latest_run_metrics("noka-evals")
+
+
 def test_from_env_requires_both_env_vars(monkeypatch):
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
     monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
@@ -346,6 +369,17 @@ def test_ssl_context_defaults_to_builtin_verification():
 
 
 JUDGE_METRICS = {"judge/correctness": 0.9, "judge/refusal": 0.95, "judge/contrast": 0.8}
+
+
+def test_gate_inputs_from_metrics_rejects_non_finite_metric():
+    # Bare NaN/Infinity literals survive JSON parsing and the float() in
+    # _metrics_by_name: Infinity would gate passed=True on corrupt data,
+    # NaN would fail closed only later and write an invalid-strict-JSON
+    # gate report (and never match itself in duplicate checks).
+    with pytest.raises(MlflowResultsError, match="not finite"):
+        gate_inputs_from_metrics(
+            {"acc": float("inf"), **{name: 1.0 for name in RAGAS_METRICS}, **JUDGE_METRICS}
+        )
 
 
 def test_gate_inputs_from_metrics_strips_prefixes():

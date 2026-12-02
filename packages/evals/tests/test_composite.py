@@ -199,6 +199,22 @@ def test_composite_requires_known_ragas_metric():
         composite_score(lm_eval_accuracy=0.9, ragas_scores={"stray": 1.0})
 
 
+def test_composite_surfaces_missing_ragas_metrics():
+    # Partial RAGAS sets keep the pre-existing "at least one metric"
+    # semantics, but the report names the absent legs so a pass carried
+    # by one metric is auditable instead of silent.
+    report = composite_score(lm_eval_accuracy=0.8, ragas_scores={"faithfulness": 1.0})
+    assert report["missing_ragas_metrics"] == [
+        name for name in RAGAS_METRICS if name != "faithfulness"
+    ]
+    assert report["metrics"]["ragas_mean"] == 1.0  # mean over the present metric only
+
+
+def test_composite_full_ragas_set_reports_no_missing_metrics():
+    report = composite_score(lm_eval_accuracy=0.8, ragas_scores=perfect_ragas())
+    assert "missing_ragas_metrics" not in report
+
+
 def test_load_lm_eval_accuracy_averages_tasks(tmp_path: Path):
     results = {
         "results": {
@@ -229,3 +245,53 @@ def test_load_ragas_scores_filters_to_known_metrics(tmp_path: Path):
     path = tmp_path / "ragas.json"
     path.write_text(json.dumps({"faithfulness": 0.9, "extra": 1.0}), encoding="utf-8")
     assert load_ragas_scores(str(path)) == {"faithfulness": 0.9}
+
+
+@pytest.mark.parametrize("payload", ["[]", '{"results": []}'])
+def test_load_lm_eval_accuracy_rejects_non_object_json(tmp_path: Path, payload):
+    # A non-object results JSON (or a non-object "results" value) used to
+    # die in AttributeError — file mode has no catch for it.
+    path = tmp_path / "results.json"
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError, match="must be an object"):
+        load_lm_eval_accuracy(str(path))
+
+
+def test_load_lm_eval_accuracy_coerces_numeric_string(tmp_path: Path):
+    # A quoted accuracy (some harness writers emit strings) still gates.
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps({"results": {"telecom_qa": {"acc,none": "0.8"}}}), encoding="utf-8")
+    assert load_lm_eval_accuracy(str(path)) == pytest.approx(0.8)
+
+
+def test_load_lm_eval_accuracy_rejects_non_numeric_metric(tmp_path: Path):
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps({"results": {"telecom_qa": {"acc,none": "n/a"}}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a number"):
+        load_lm_eval_accuracy(str(path))
+
+
+def test_load_lm_eval_accuracy_rejects_non_finite_metric(tmp_path: Path):
+    # A bare Infinity literal parses via json.load and used to pass
+    # through uncoerced — a gate that exits 0 with passed=True on corrupt
+    # data.
+    path = tmp_path / "results.json"
+    path.write_text('{"results": {"telecom_qa": {"acc,none": Infinity}}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="not finite"):
+        load_lm_eval_accuracy(str(path))
+
+
+def test_load_ragas_scores_rejects_non_finite_metric(tmp_path: Path):
+    # A bare NaN literal parses via json.load and used to pass through —
+    # a gate report that is invalid strict JSON.
+    path = tmp_path / "ragas.json"
+    path.write_text('{"faithfulness": NaN}', encoding="utf-8")
+    with pytest.raises(ValueError, match="not finite"):
+        load_ragas_scores(str(path))
+
+
+def test_load_judge_scores_rejects_non_finite_metric(tmp_path: Path):
+    path = tmp_path / "judge.json"
+    path.write_text('{"correctness": Infinity, "refusal": 0.9}', encoding="utf-8")
+    with pytest.raises(ValueError, match="not finite"):
+        load_judge_scores(str(path))

@@ -439,8 +439,14 @@ def test_cli_reports_null_ragas_metric(tmp_path, result_files, capsys):
     assert "Traceback" not in stderr
 
 
-@pytest.mark.parametrize("lm_eval_payload", ["[]", '{"results": []}'])
-def test_cli_reports_non_object_results_json(tmp_path, capsys, lm_eval_payload):
+@pytest.mark.parametrize(
+    ("lm_eval_payload", "expected_error"),
+    [
+        ("[]", "lm-eval results JSON must be an object"),
+        ('{"results": []}', "lm-eval results JSON 'results' value must be an object"),
+    ],
+)
+def test_cli_reports_non_object_results_json(tmp_path, capsys, lm_eval_payload, expected_error):
     # A non-object results JSON (or a non-object "results" value) would
     # otherwise die in AttributeError — outside the ERROR + exit-1
     # contract. The message must name the shape problem.
@@ -453,7 +459,7 @@ def test_cli_reports_non_object_results_json(tmp_path, capsys, lm_eval_payload):
     )
     assert code == 1
     stderr = capsys.readouterr().err
-    assert "ERROR: lm-eval results JSON must be an object" in stderr
+    assert f"ERROR: {expected_error}" in stderr
     assert "Traceback" not in stderr
 
 
@@ -489,4 +495,66 @@ def test_cli_reports_invalid_tracking_uri(tmp_path, result_files, monkeypatch, c
     assert code == 1
     stderr = capsys.readouterr().err
     assert "ERROR: MLflow" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_cli_reports_non_object_200_body(result_files, monkeypatch, capsys):
+    # A 200 with a valid-JSON non-object body (a gateway/route
+    # misconfiguration answering with a JSON array) used to pass through
+    # _request and die as AttributeError — outside the ERROR + exit-1
+    # contract. _request rejects it at the seam now.
+    lm_eval, ragas = result_files
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[1, 2, 3])
+
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: MlflowEvalsClient(
+            "https://mlflow.example.svc:8443",
+            workspace="noka",
+            token="test-token",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: MLflow" in stderr
+    assert "non-object" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_cli_reports_non_finite_ragas_metric(tmp_path, result_files, capsys):
+    # A bare NaN literal parses via json.load and used to pass the loader:
+    # the CLI logged a run whose gate report was invalid strict JSON.
+    lm_eval, ragas = result_files
+    scores = {name: 0.75 for name in RAGAS_METRICS}
+    scores[RAGAS_METRICS[0]] = float("nan")
+    ragas.write_text(json.dumps(scores))
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert f"ERROR: ragas metric {RAGAS_METRICS[0]} is not finite" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_cli_reports_non_finite_lm_eval_metric(tmp_path, capsys):
+    # A bare Infinity literal parses via json.load and used to be logged
+    # as-is — a run that gates passed=True on corrupt data.
+    lm_eval = tmp_path / "lm-eval.json"
+    lm_eval.write_text(json.dumps({"results": {"telecom_qa": {"acc,none": float("inf")}}}))
+    ragas = tmp_path / "ragas.json"
+    ragas.write_text(json.dumps({name: 0.75 for name in RAGAS_METRICS}))
+    code = mlflow_log.main(
+        ["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--experiment", "noka-evals"]
+    )
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: lm-eval metric telecom_qa/acc,none is not finite" in stderr
     assert "Traceback" not in stderr

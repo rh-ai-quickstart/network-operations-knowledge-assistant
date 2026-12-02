@@ -13,6 +13,7 @@ quality legs. Contrast (over-refusal canary) is report-only.
 """
 
 import json
+import math
 
 PASS_THRESHOLD = 0.70
 ACCURACY_WEIGHT = 0.5
@@ -44,6 +45,11 @@ def composite_score(
     readers and older callers keep working. With it, the report carries a
     ``judge`` block and promotion additionally requires every gating
     judge metric to clear its threshold.
+
+    A partial RAGAS set keeps the pre-existing "at least one metric"
+    semantics (every consumer shares it), but the report names the absent
+    legs under ``missing_ragas_metrics`` so a pass carried by one metric
+    is auditable instead of silent.
     """
     known_ragas = {name: ragas_scores[name] for name in RAGAS_METRICS if name in ragas_scores}
     if not known_ragas:
@@ -60,6 +66,9 @@ def composite_score(
         "threshold": composite_threshold,
         "passed": composite >= composite_threshold,
     }
+    missing_ragas = [name for name in RAGAS_METRICS if name not in ragas_scores]
+    if missing_ragas:
+        report["missing_ragas_metrics"] = missing_ragas
     if judge_scores is None:
         return report
     judge_block, judge_passed = _judge_block(judge_scores, correctness_threshold, refusal_threshold)
@@ -114,20 +123,43 @@ def _judge_block(
     return judge_block, passed
 
 
+def as_finite_score(value: object, name: str) -> float:
+    """Coerce a result-file metric value to a finite float, or name it.
+
+    Null, non-numeric and non-finite values are errors naming the metric:
+    bare ``NaN``/``Infinity`` literals parse via ``json.load``, and while
+    NaN fails closed it writes an invalid-strict-JSON gate report (and
+    never matches itself in duplicate checks), while Infinity exits 0 with
+    ``passed=True`` on corrupt data — both must die at the loader with a
+    message the operator can act on.
+    """
+    if value is None:
+        raise ValueError(f"{name} is null — no score was produced")
+    try:
+        score = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} is not a number: {value!r}") from error
+    if not math.isfinite(score):
+        raise ValueError(f"{name} is not finite: {value!r}")
+    return score
+
+
 def load_lm_eval_accuracy(results_path: str) -> float:
     """Mean MCQ accuracy across tasks from an lm-eval --results JSON file."""
     with open(results_path, encoding="utf-8") as handle:
         results = json.load(handle)
+    if not isinstance(results, dict):
+        raise ValueError("lm-eval results JSON must be an object")
+    task_results = results.get("results", {})
+    if not isinstance(task_results, dict):
+        raise ValueError("lm-eval results JSON 'results' value must be an object")
     accuracies = []
-    for task_metrics in results.get("results", {}).values():
+    for task, task_metrics in task_results.items():
         for key in LM_EVAL_ACC_KEYS:
             if key in task_metrics:
-                value = task_metrics[key]
-                if value is None:
-                    # Symmetry with the ragas null guard: name the metric
-                    # instead of failing later at sum() with a TypeError.
-                    raise ValueError(f"lm-eval metric {key} is null — no score was produced")
-                accuracies.append(value)
+                accuracies.append(
+                    as_finite_score(task_metrics[key], f"lm-eval metric {task}/{key}")
+                )
                 break
         else:
             raise ValueError(f"no accuracy metric found in task results: {task_metrics}")
@@ -146,16 +178,13 @@ def load_ragas_scores(results_path: str) -> dict[str, float]:
     for name in RAGAS_METRICS:
         if name not in results:
             continue
-        value = results[name]
-        if value is None:
-            raise ValueError(f"ragas metric {name} is null — no score was produced")
-        scores[name] = float(value)
+        scores[name] = as_finite_score(results[name], f"ragas metric {name}")
     if not scores:
-        # Empty must be an error, not a silent {}: the in-cluster CLI has
-        # no same-stage safety net, and the failure would otherwise first
-        # surface two stages later at evals-gate as an MLflow-pointing
-        # "no RAGAS scores" that hides the real cause (missing/renamed
-        # keys in ragas.json).
+        # Empty must be an error, not a silent {}: evals-mlflow-log would
+        # otherwise log a run with no RAGAS metrics and exit 0, and the
+        # failure would first surface two stages later at evals-gate as an
+        # MLflow-pointing "no RAGAS scores" that hides the real cause
+        # (missing/renamed keys in ragas.json).
         raise ValueError("ragas results contain no metrics — no scores were produced")
     return scores
 
@@ -173,11 +202,8 @@ def load_judge_scores(results_path: str) -> dict[str, float]:
                 f"judge results missing gating metric {name!r} — the judge leg did not "
                 "produce a complete result (keys: " + f"{sorted(results)})"
             )
-        value = results[name]
-        if value is None:
-            raise ValueError(f"judge metric {name} is null — no score was produced")
-        scores[name] = float(value)
+        scores[name] = as_finite_score(results[name], f"judge metric {name}")
     # Contrast is report-only: carry it through when present, ignore absence.
     if results.get("contrast") is not None:
-        scores["contrast"] = float(results["contrast"])
+        scores["contrast"] = as_finite_score(results["contrast"], "judge metric contrast")
     return scores

@@ -2,8 +2,9 @@
 
 import json
 
+import httpx
 import pytest
-from evals import gate
+from evals import gate, mlflow_results
 from evals.composite import RAGAS_METRICS
 from evals.mlflow_results import MlflowEvalsClient
 
@@ -462,6 +463,89 @@ def test_experiment_mode_invalid_tracking_uri_prints_error_not_a_traceback(monke
     assert code == 1
     stderr = capsys.readouterr().err
     assert "ERROR: MLflow" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_experiment_mode_non_utf8_token_file_prints_error_not_a_traceback(
+    tmp_path, monkeypatch, capsys
+):
+    # The MLflow-mode catch's ValueError arm: a non-UTF8 SA token file
+    # raises UnicodeDecodeError (a ValueError subclass) at token load,
+    # before any request is made.
+    token_file = tmp_path / "token"
+    token_file.write_bytes(b"\xff\xfe\xfa")
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
+    monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
+    monkeypatch.setattr(mlflow_results, "SA_TOKEN_FILE", token_file)
+    code = gate.main(["--experiment", "noka-evals"])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_experiment_mode_non_object_200_body_prints_error_not_a_traceback(
+    result_files, monkeypatch, capsys
+):
+    # A 200 with a valid-JSON non-object body (a gateway/route
+    # misconfiguration answering with a JSON array) used to escape as
+    # AttributeError — outside the ERROR + exit-1 contract. _request
+    # rejects it at the seam now.
+    _, _, report = result_files
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[1, 2, 3])
+
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: MlflowEvalsClient(
+            "https://mlflow.example.svc:8443",
+            workspace="noka",
+            token="test-token",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: MLflow" in stderr
+    assert "non-object" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_experiment_mode_non_finite_metric_prints_error_not_a_traceback(
+    result_files, monkeypatch, capsys
+):
+    # A bare Infinity literal in the run's metrics used to exit 0 with
+    # passed=True on corrupt data (NaN wrote an invalid-strict-JSON
+    # report); both must hit ERROR + exit 1.
+    _, _, report = result_files
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client(
+            {"acc": float("inf"), **{name: 0.8 for name in RAGAS_METRICS}, **PASSING_JUDGE}
+        )(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr
+    assert "not finite" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_file_mode_unwritable_report_path_errors(result_files, tmp_path, capsys):
+    # The --output OSError catch: an unwritable report path (here: a
+    # directory) must hit the ERROR + exit-1 contract after the verdict
+    # already printed, not end the job's log in a traceback.
+    lm_eval, ragas, _ = result_files
+    code = gate.main(["--lm-eval", str(lm_eval), "--ragas", str(ragas), "--output", str(tmp_path)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: cannot write report" in stderr
     assert "Traceback" not in stderr
 
 

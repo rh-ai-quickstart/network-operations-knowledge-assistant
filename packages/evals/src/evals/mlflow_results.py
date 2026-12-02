@@ -21,6 +21,7 @@ server: ``transport`` accepts an ``httpx.MockTransport``.
 """
 
 import json
+import math
 import os
 import ssl
 import time
@@ -129,7 +130,13 @@ class MlflowEvalsClient:
             if page_token:
                 json_body["page_token"] = page_token
             response = self._request("POST", RUNS_SEARCH, json_body=json_body)
-            for run in response.get("runs", []):
+            runs = response.get("runs", [])
+            if not isinstance(runs, list):
+                # A non-list "runs" value (e.g. an object) would otherwise
+                # iterate its keys and die as AttributeError — outside both
+                # CLIs' error contracts.
+                raise MlflowResultsError(f"MLflow {RUNS_SEARCH} returned a non-list 'runs' value")
+            for run in runs:
                 if run.get("info", {}).get("status") != "FINISHED":
                     continue
                 if run_name is not None and _run_name_of(run) != run_name:
@@ -269,9 +276,17 @@ class MlflowEvalsClient:
                 error_code=_error_code(response),
             )
         try:
-            return response.json()
+            body = response.json()
         except ValueError as error:
             raise MlflowResultsError(f"MLflow {path} returned a non-JSON body") from error
+        if not isinstance(body, dict):
+            # A 200 with a valid-JSON non-object body (e.g. a gateway/route
+            # misconfiguration answering with a JSON array) would otherwise
+            # pass through and die as AttributeError in every caller —
+            # outside both CLIs' error contracts. Closing it here covers
+            # every caller at the seam.
+            raise MlflowResultsError(f"MLflow {path} returned a non-object JSON body")
+        return body
 
     @classmethod
     def from_env(cls, transport: httpx.BaseTransport | None = None) -> "MlflowEvalsClient":
@@ -357,7 +372,16 @@ def gate_inputs_from_metrics(
     toggles — a judge-only smoke run) absent legs read back as ``None`` /
     ``{}`` so the caller can gate judge-only; what is present is still
     read and conflicting duplicates still error.
+
+    Non-finite metric values are rejected: bare ``NaN``/``Infinity``
+    literals survive JSON parsing (and the ``float()`` in
+    ``_metrics_by_name``), NaN fails closed only later and writes an
+    invalid-strict-JSON gate report, while Infinity would exit 0 with
+    ``passed=True`` on corrupt data.
     """
+    for name, value in metrics.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            raise MlflowResultsError(f"MLflow run metric {name!r} is not finite: {value!r}")
     accuracy = _mcq_accuracy(metrics, required=require_composite)
     ragas_scores = _ragas_scores(metrics, required=require_composite)
     judge_scores = _judge_scores(metrics, required=require_judge)

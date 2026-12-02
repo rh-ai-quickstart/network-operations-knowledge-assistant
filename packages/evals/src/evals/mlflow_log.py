@@ -23,7 +23,12 @@ import argparse
 import json
 import sys
 
-from evals.composite import LM_EVAL_ACC_KEYS, load_judge_scores, load_ragas_scores
+from evals.composite import (
+    LM_EVAL_ACC_KEYS,
+    as_finite_score,
+    load_judge_scores,
+    load_ragas_scores,
+)
 from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError
 
 # lm-eval 0.4.x suffixes aggregation-only metrics with ",none" (e.g.
@@ -58,23 +63,23 @@ def gate_metrics_from_files(
     if lm_eval_path is not None:
         with open(lm_eval_path, encoding="utf-8") as handle:
             results = json.load(handle)
-        task_results = results.get("results", {}) if isinstance(results, dict) else None
-        if not isinstance(task_results, dict):
+        if not isinstance(results, dict):
             # A non-object results JSON (e.g. a bare list) would otherwise die
             # in AttributeError — outside the CLI's ERROR + exit-1 contract.
-            raise ValueError("lm-eval results JSON must be an object with a 'results' object")
+            raise ValueError("lm-eval results JSON must be an object")
+        task_results = results.get("results", {})
+        if not isinstance(task_results, dict):
+            raise ValueError("lm-eval results JSON 'results' value must be an object")
         for task, task_metrics in task_results.items():
             for key in LM_EVAL_ACC_KEYS:
                 if key in task_metrics:
-                    value = task_metrics[key]
-                    if value is None:
-                        # Names the task and key: with TypeError in main's
-                        # tuple this would otherwise surface as an opaque
-                        # float() error the operator cannot act on.
-                        raise ValueError(
-                            f"lm-eval metric {task}/{key} is null — no score was produced"
-                        )
-                    metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = float(value)
+                    # as_finite_score names the task and key: a null or
+                    # non-finite accuracy would otherwise surface as an
+                    # opaque error the operator cannot act on, or worse,
+                    # log a run that gates on corrupt data.
+                    metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = (
+                        as_finite_score(task_metrics[key], f"lm-eval metric {task}/{key}")
+                    )
                     break
             else:
                 raise ValueError(f"no accuracy metric found in task results: {task_metrics}")
