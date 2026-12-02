@@ -37,7 +37,7 @@ spec:
             - name: OGX_VECTOR_STORE_NAME
               value: {{ .Values.bff.ogxVectorStoreName | quote }}
             - name: MODEL_HEALTH_URL
-              value: {{ .Values.bff.modelHealthUrl | quote }}
+              value: {{ include "noka.modelHealthUrl" . | quote }}
             - name: MODEL_TIMEOUT_SECONDS
               value: {{ .Values.bff.modelTimeoutSeconds | quote }}
             - name: S4_HEALTH_URL

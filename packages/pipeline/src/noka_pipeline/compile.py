@@ -108,7 +108,11 @@ def config_from_values(values: dict) -> PipelineConfig:
     def image(component: dict) -> str:
         return f"{registry}/{component['image']}:{tag}"
 
-    base_model = values["osft"]["baseModel"]
+    # osft.baseModel defaults to the served model (serving.modelId) in
+    # the chart templates; honor an explicit override the same way.
+    base_model = values["osft"].get("baseModel") or values["serving"].get("modelId")
+    if not base_model:
+        raise SystemExit("neither osft.baseModel nor serving.modelId is set")
     serving_model = _serving_model(values, base_model)
     # The chart mounts the HF token Secret only when serving.hfToken is
     # set (templates/hf-token.yaml); the evals step mirrors that.

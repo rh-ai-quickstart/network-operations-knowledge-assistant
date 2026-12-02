@@ -39,6 +39,13 @@ spec:
             # seed job creates it, the BFF reads it — one knob for both.
             - name: OGX_VECTOR_STORE_NAME
               value: {{ .Values.bff.ogxVectorStoreName | quote }}
+            # Embedding model the vector store is created with: same knob
+            # as the OGX run-config's default_embedding_model (values
+            # `embedding.*`), so both stay on one model.
+            - name: EMBEDDING_MODEL
+              value: {{ printf "sentence-transformers/%s" .Values.embedding.modelId | quote }}
+            - name: EMBEDDING_DIMENSION
+              value: {{ .Values.embedding.dimension | quote }}
             {{- include "noka.s4Env" . | nindent 12 }}
           resources:
             requests:

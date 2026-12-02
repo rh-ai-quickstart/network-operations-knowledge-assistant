@@ -73,7 +73,13 @@ spec:
     name: ui
   port:
     targetPort: http
+  {{- with .Values.ui.route.path }}
+  path: {{ . }}
+  {{- end }}
+  {{- with .Values.ui.route.host }}
+  # Empty host = the cluster's auto-generated route domain.
+  host: {{ . }}
+  {{- end }}
   tls:
-    termination: edge
-    insecureEdgeTerminationPolicy: Redirect
+    {{- toYaml .Values.ui.route.tls | nindent 4 }}
 {{- end }}

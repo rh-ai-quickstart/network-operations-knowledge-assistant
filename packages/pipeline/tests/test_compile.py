@@ -134,6 +134,26 @@ def test_config_follows_a_custom_base_model():
     assert config.gpu_tolerations == [{"key": "g5-gpu", "effect": "NoSchedule"}]
 
 
+def test_base_model_falls_back_to_serving_model_id():
+    """An empty osft.baseModel derives from serving.modelId (the chart's
+    single source of truth for the served model's identity)."""
+    values = minimal_values(
+        osft={"baseModel": ""},
+        serving={"modelId": "teknium/OpenHermes-2.5-Mistral-7B"},
+    )
+    values["llm-service"]["models"] = {"openhermes": {"id": "teknium/OpenHermes-2.5-Mistral-7B"}}
+
+    config = config_from_values(values)
+
+    assert config.base_model == "teknium/OpenHermes-2.5-Mistral-7B"
+
+
+def test_config_fails_when_no_base_model_anywhere():
+    values = minimal_values(osft={"baseModel": ""}, serving={"hfToken": ""})
+    with pytest.raises(SystemExit, match="neither osft.baseModel"):
+        config_from_values(values)
+
+
 def test_config_mounts_hf_token_when_set():
     values = minimal_values(serving={"hfToken": "not-empty"})
     assert config_from_values(values).hf_token_secret == "hf-token"

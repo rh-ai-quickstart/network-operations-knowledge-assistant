@@ -38,7 +38,9 @@ spec:
           command: ["python", "-m", "bootstrap", "sync-model"]
           env:
             - name: MODEL_ID
-              value: {{ index .Values "llm-service" "models" "gpt-oss-20b" "id" | quote }}
+              # serving.modelId is the source of truth; the llm-service
+              # models entry (key = short name) must match it.
+              value: {{ .Values.serving.modelId | quote }}
             - name: MODEL_SCRATCH_DIR
               value: /scratch
             {{- include "noka.s4Env" . | nindent 12 }}
@@ -69,7 +71,7 @@ spec:
             - name: MLFLOW_WORKSPACE
               value: {{ .Release.Namespace | quote }}
             - name: MLFLOW_MODEL_NAME
-              value: {{ .Values.mlflow.modelName | quote }}
+              value: {{ .Values.mlflow.modelName | default (include "noka.modelName" .) | quote }}
             {{- /* The serving CA is loaded per-connection by
                    mlflow_registry (see packages/bootstrap). Deliberately
                    NOT SSL_CERT_FILE: that env var replaces the CA bundle

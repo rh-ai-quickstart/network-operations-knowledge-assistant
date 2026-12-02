@@ -29,7 +29,13 @@ serving:
   # flag, never used for real serving).
   device: cpu
   # -- Model id registered in OGX and served by the backend. On the GPU
-  # path this is also the KServe InferenceService model id.
+  # path this is also the KServe InferenceService model id. Single source
+  # of truth for the served model's identity: the BFF health URL, the
+  # eval-job endpoints, the OGX registration, the MLflow registry name,
+  # and osft.baseModel all derive from it (see templates/_helpers.tpl).
+  # Swapping the model means setting this plus the llm-service.models
+  # entry (key = short name, e.g. gpt-oss-20b) and the
+  # ogx-ai.models.noka-llm.url predictor URL — everything else follows.
   modelId: openai/gpt-oss-20b
   # -- HuggingFace token for model/dataset pulls. NEVER commit a real
   # value — supply at deploy time: --set serving.hfToken=$HF_TOKEN.
@@ -41,7 +47,10 @@ serving:
   # Rendered only when serving.device: cpu-dev (chart/values-dev.yaml).
   cpu:
     # -- Where the llama-server container expects the GGUF (shared volume).
-    modelPath: /artifacts/models/gpt-oss-20b.gguf
+    # Empty = derived from serving.modelId's short name
+    # (/artifacts/models/<name>.gguf); set to override (values-ci.yaml
+    # pins a small CI GGUF whose name differs).
+    modelPath: ""
     # -- GGUF download URL used when the model is not on the shared
     # volume (llama-server entrypoint downloads with bearer auth).
     modelUrl: ""
@@ -64,8 +73,9 @@ serving:
     # register). Set false for the plain S4/modelUrl path (CI does).
     modelRegistry:
       enabled: true
-      # -- Registered-model name for the cpu-dev-path GGUF.
-      modelName: gpt-oss-20b-gguf
+      # -- Registered-model name for the cpu-dev-path GGUF. Empty =
+      # derived from serving.modelId's short name (<name>-gguf).
+      modelName: ""
 
 # ─── Application components ─────────────────────────────────────
 
@@ -74,11 +84,11 @@ bff:
   replicas: 1
   # -- OGX vector store name (the seed job creates it; OGX assigns the id)
   ogxVectorStoreName: noc-corpus
-  # -- Health URL of the model server probed by GET /api/status. Both real
-  # serving paths (cpu/gpu) point at the vLLM/KServe predictor Service
-  # rendered by the llm-service subchart; values-dev.yaml repoints it at
+  # -- Health URL of the model server probed by GET /api/status. Empty =
+  # derived from serving.modelId (the vLLM/KServe predictor Service
+  # rendered by the llm-service subchart); values-dev.yaml repoints it at
   # the llama-server Service.
-  modelHealthUrl: http://gpt-oss-20b-vllm:80/health
+  modelHealthUrl: ""
   # -- BFF httpx timeout (seconds) for the OGX chat stream. httpx applies
   # this as a per-read gap: it fires after this long WITHOUT data from
   # OGX, not as a whole-request budget. CPU-served models go silent for
@@ -100,12 +110,25 @@ ui:
   image: noka-ui
   replicas: 1
   # -- Expose the UI (and, via its proxy, the BFF) through an OpenShift
-  # Route. Disable on non-OpenShift clusters (e.g. Kind CI).
+  # Route. Disable on non-OpenShift clusters (e.g. Kind CI) and use
+  # port-forwarding there: `oc port-forward svc/ui 8080:8080` (or
+  # kubectl) reaches the UI and its /api proxy without any Ingress.
   route:
     enabled: true
     # -- HAProxy route timeout (OpenShift duration string). Must outlast the
     # quiet gap between the SSE session event and the model's first token.
     timeout: 5m
+    # -- Custom hostname. Empty = the cluster's auto-generated route
+    # domain (the OpenShift default), so an unset host keeps the
+    # pre-existing behavior.
+    host: ""
+    # -- Route path (uncommon; "/" renders no path constraint, matching
+    # the OpenShift default).
+    path: ""
+    # -- TLS termination settings, passed through to the Route spec.
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
   resources:
     requests:
       cpu: 100m
@@ -295,8 +318,10 @@ osft:
   # -- Trainer image (runs python -m noka_osft.train)
   image: noka-osft-trainer
   # -- Base model fine-tuned (HuggingFace id; must match the served
-  # model). gpt-oss-20b is ungated — no HF token needed.
-  baseModel: openai/gpt-oss-20b
+  # model). Empty = derived from serving.modelId, keeping the trainer
+  # and the serving path on the same model by construction. gpt-oss-20b
+  # is ungated — no HF token needed.
+  baseModel: ""
   # -- SDG training data, as an S4 key under the bootstrap bucket. The
   # SDG step is notebook-only today (GAP-11); the notebook uploads
   # sdg/sdg_output.jsonl.
@@ -373,7 +398,8 @@ mlflow:
     create: true
   # -- Registered-model name for the served LLM snapshot staged by the
   # model-sync hook; the version's source is s3://<bucket>/models/<id>.
-  modelName: gpt-oss-20b
+  # Empty = derived from serving.modelId's short name.
+  modelName: ""
 
 # ─── In-cluster evals ───────────────────────────────────────────
 # Optional Job (APPENG-7099) that runs the eval legs — lm-eval telecom
@@ -424,12 +450,21 @@ pgvector:
     password: rag_password
     dbname: rag_blueprint
 
+# ─── Embedding model (inline sentence-transformers) ──────────────
+# The OGX run-config's default embedding model and the seed job's
+# vector-store embedding both resolve from here. The pin to
+# nomic-ai/nomic-embed-text-v1.5 is a recorded deviation from the
+# spec's OTel-Embedding-109M; it is now overridable, but the dimension
+# must match the chosen model's output (pgvector stores fixed-width
+# vectors, and an existing store cannot be re-dimensioned — swapping
+# the embedding model requires re-seeding the corpus).
+embedding:
+  modelId: nomic-ai/nomic-embed-text-v1.5
+  dimension: 768
+
 # ─── Subchart: ogx-ai ───────────────────────────────────────────
 ogx-ai:
   enabled: true
-  # The chart pins the inline embedding model to
-  # nomic-ai/nomic-embed-text-v1.5 (not overridable via values); recorded
-  # as a deviation from the spec's OTel-Embedding-109M.
   pgvector:
     enabled: true
   route:
@@ -438,9 +473,10 @@ ogx-ai:
     # Custom model key: registered in OGX as remote::vllm provider.
     # Both real serving paths (cpu/gpu) point at the llm-service
     # InferenceService Service; values-dev.yaml repoints it at the
-    # llama-server Service.
+    # llama-server Service. No `id` here: the registered model id
+    # derives from serving.modelId in the parent's ogx-run-config (the
+    # subchart's own run-config ConfigMap is rendered but unmounted).
     noka-llm:
-      id: openai/gpt-oss-20b
       enabled: true
       url: http://gpt-oss-20b-vllm:80/v1
       # OGX derives the vLLM completion cap as max_tokens minus prompt

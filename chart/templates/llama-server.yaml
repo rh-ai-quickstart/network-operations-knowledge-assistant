@@ -52,7 +52,7 @@ spec:
           env:
             # Bootstrap fetch-artifacts writes here (ARTIFACTS_DIR=/artifacts)
             - name: MODEL_PATH
-              value: {{ .Values.serving.cpu.modelPath | quote }}
+              value: {{ include "noka.cpuModelPath" . | quote }}
             {{- with .Values.serving.cpu.modelUrl }}
             - name: MODEL_URL
               value: {{ . | quote }}

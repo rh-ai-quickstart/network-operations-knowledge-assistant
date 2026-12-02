@@ -119,26 +119,25 @@ spec:
             - name: MODEL_URL
               value: http://llama-server:8080
             - name: MODEL_NAME
-              value: gpt-oss-20b
+              value: {{ include "noka.modelName" . | quote }}
             - name: EVAL_MODEL_API_URL
               value: http://llama-server:8080/v1
             - name: EVAL_MODEL_NAME
-              value: gpt-oss-20b
+              value: {{ include "noka.modelName" . | quote }}
             {{- else }}
             # vLLM validates the requested model name on every call (404
-            # on mismatch), so this must match --served-model-name —
-            # which the llm-service subchart derives from
-            # llm-service.models.<name>.id, an independent key from
-            # serving.modelId (both are openai/gpt-oss-20b today, but
-            # nothing wires them together: change one without the other
-            # and this Job 404s). The RAGAS judge targets the same
+            # on mismatch), so MODEL_NAME must match --served-model-name
+            # — both resolve from serving.modelId (the llm-service
+            # subchart's models entry must use the same id). The
+            # predictor Service name is likewise derived from the model's
+            # short name (<name>-vllm). The RAGAS judge targets the same
             # in-cluster model server (/v1 appended).
             - name: MODEL_URL
-              value: http://gpt-oss-20b-vllm:80
+              value: {{ printf "http://%s:80" (include "noka.predictorService" .) | quote }}
             - name: MODEL_NAME
               value: {{ .Values.serving.modelId | quote }}
             - name: EVAL_MODEL_API_URL
-              value: http://gpt-oss-20b-vllm:80/v1
+              value: {{ printf "http://%s:80/v1" (include "noka.predictorService" .) | quote }}
             - name: EVAL_MODEL_NAME
               value: {{ .Values.serving.modelId | quote }}
             {{- end }}

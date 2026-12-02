@@ -55,12 +55,12 @@ spec:
             - name: ARTIFACTS_DIR
               value: /artifacts
             # Where the served GGUF lands on the shared volume (relative
-            # to /artifacts). Derived from modelPath so a changed model
-            # (serving.cpu.modelUrl + modelPath) relocates both the file
-            # and its S3 key/registry source; modelPath must stay under
-            # /artifacts — that is the only mounted volume.
+            # to /artifacts). Derived from modelPath (itself derived from
+            # serving.modelId when unset) so a changed model relocates
+            # both the file and its S3 key/registry source; the path must
+            # stay under /artifacts — that is the only mounted volume.
             - name: SERVED_MODEL_PATH
-              value: {{ trimPrefix "/artifacts/" .Values.serving.cpu.modelPath | quote }}
+              value: {{ trimPrefix "/artifacts/" (include "noka.cpuModelPath" .) | quote }}
             {{- end }}
             {{- if include "noka.cpuModelRegistry" . }}
             # Registry resolution for the served GGUF (artifacts.py):
@@ -72,7 +72,7 @@ spec:
             - name: MLFLOW_WORKSPACE
               value: {{ .Release.Namespace | quote }}
             - name: MLFLOW_MODEL_NAME
-              value: {{ .Values.serving.cpu.modelRegistry.modelName | quote }}
+              value: {{ .Values.serving.cpu.modelRegistry.modelName | default (printf "%s-gguf" (include "noka.modelName" .)) | quote }}
             # Per-connection CA (NOT SSL_CERT_FILE — see mlflow_registry.py).
             - name: MLFLOW_CA_FILE
               value: /etc/mlflow-ca/service-ca.crt

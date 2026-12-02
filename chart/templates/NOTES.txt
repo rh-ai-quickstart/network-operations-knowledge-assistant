@@ -8,7 +8,12 @@ Serving path: {{ .Values.serving.device | upper }}
 {{- end }}
 
 Get the external URLs:
+{{- if .Values.ui.route.enabled }}
   oc get route ui     -n {{ .Release.Namespace }}     # chat UI (BFF proxied at /api)
+{{- else }}
+  UI route disabled (non-OpenShift target?) — port-forward instead:
+  oc port-forward -n {{ .Release.Namespace }} svc/ui 8080:8080
+{{- end }}
   oc get route ogx-ai -n {{ .Release.Namespace }}     # OGX API
 
 MLflow: use the RHOAI platform instance (OpenShift AI console), not a
@@ -22,5 +27,5 @@ Smoke test:
   helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
 
 Post-install jobs: bootstrap (corpus -> S4), seed (S4 -> OGX vector store
-"{{ .Values.bff.ogxVectorStoreName }}"){{- if index .Values "llm-service" "enabled" }}, model-sync (HuggingFace snapshot -> S4 + MLflow registry entry "{{ .Values.mlflow.modelName }}"){{- end }}. Check them with:
+"{{ .Values.bff.ogxVectorStoreName }}"){{- if index .Values "llm-service" "enabled" }}, model-sync (HuggingFace snapshot -> S4 + MLflow registry entry "{{ .Values.mlflow.modelName | default (include "noka.modelName" .) }}"){{- end }}. Check them with:
   oc get jobs -n {{ .Release.Namespace }}

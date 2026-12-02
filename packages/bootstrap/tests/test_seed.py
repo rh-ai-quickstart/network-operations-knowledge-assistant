@@ -221,6 +221,20 @@ def test_seed_reuses_existing_store_by_name(tmp_path):
     assert ogx.list_store_files(existing["id"])
 
 
+def test_seed_creates_store_with_env_embedding_model(tmp_path, monkeypatch):
+    """EMBEDDING_MODEL / EMBEDDING_DIMENSION (set by the chart from the
+    `embedding` values) override the pinned default on store creation."""
+    s3, ogx = make_clients(tmp_path)
+    monkeypatch.setenv("EMBEDDING_MODEL", "sentence-transformers/other-embed")
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "1024")
+
+    seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+    store = ogx.list_vector_stores()[0]
+    assert store["embedding_model"] == "sentence-transformers/other-embed"
+    assert store["embedding_dimension"] == 1024
+
+
 def test_seed_raises_when_ogx_never_becomes_healthy(tmp_path, monkeypatch):
     s3, ogx = make_clients(tmp_path)
     ogx.healthy_value = False

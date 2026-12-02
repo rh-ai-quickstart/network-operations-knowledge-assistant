@@ -143,13 +143,21 @@ def _find_or_create_store(ogx: OgxClient, name: str) -> str:
         if store.get("name") == name:
             logger.info("reusing vector store %s (%s)", name, store["id"])
             return store["id"]
+    embedding_model = os.environ.get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+    embedding_dimension = int(os.environ.get("EMBEDDING_DIMENSION", EMBEDDING_DIMENSION))
     store = ogx.create_vector_store(
         name=name,
         provider_id=DEFAULT_PROVIDER_ID,
-        embedding_model=DEFAULT_EMBEDDING_MODEL,
-        embedding_dimension=EMBEDDING_DIMENSION,
+        embedding_model=embedding_model,
+        embedding_dimension=embedding_dimension,
     )
-    logger.info("created vector store %s (%s)", name, store["id"])
+    logger.info(
+        "created vector store %s (%s) with embedding model %s (dim %d)",
+        name,
+        store["id"],
+        embedding_model,
+        embedding_dimension,
+    )
     return store["id"]
 
 

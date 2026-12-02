@@ -153,7 +153,7 @@ data:
     registered_resources:
       models:
       - metadata: {}
-        model_id: {{ index .Values "ogx-ai" "models" "noka-llm" "id" }}
+        model_id: {{ .Values.serving.modelId }}
         provider_id: noka-llm
         model_type: llm
       vector_dbs: []
@@ -171,5 +171,5 @@ data:
       default_provider_id: pgvector
       default_embedding_model:
         provider_id: sentence-transformers
-        model_id: nomic-ai/nomic-embed-text-v1.5
+        model_id: {{ .Values.embedding.modelId }}
 {{- end }}

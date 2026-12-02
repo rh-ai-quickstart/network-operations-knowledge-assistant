@@ -18,6 +18,37 @@ true
 {{- end -}}
 {{- end -}}
 
+{{/* Short name of the served model: the last path segment of
+      serving.modelId (openai/gpt-oss-20b -> gpt-oss-20b). Keys the
+      llm-service predictor Service (<name>-vllm), the MLflow registry
+      name, and the cpu-dev GGUF paths, so a model swap propagates from
+      serving.modelId alone. */}}
+{{- define "noka.modelName" -}}
+{{- base .Values.serving.modelId -}}
+{{- end -}}
+
+{{/* Predictor Service the real serving paths (cpu/gpu) expose: the
+      llm-service subchart names it <model-key>-vllm, where the map key
+      is the model's short name (noka.modelName). */}}
+{{- define "noka.predictorService" -}}
+{{- printf "%s-vllm" (include "noka.modelName" .) -}}
+{{- end -}}
+
+{{/* BFF model health URL: bff.modelHealthUrl when set (values-dev.yaml
+      repoints it at llama-server), else the vLLM predictor /health
+      derived from serving.modelId. */}}
+{{- define "noka.modelHealthUrl" -}}
+{{- .Values.bff.modelHealthUrl | default (printf "http://%s:80/health" (include "noka.predictorService" .)) -}}
+{{- end -}}
+
+{{/* Effective cpu-dev GGUF path (shared models volume): the
+      serving.cpu.modelPath value, or /artifacts/models/<name>.gguf
+      derived from serving.modelId when unset. The path must stay under
+      /artifacts — that is the only mounted volume. */}}
+{{- define "noka.cpuModelPath" -}}
+{{- .Values.serving.cpu.modelPath | default (printf "/artifacts/models/%s.gguf" (include "noka.modelName" .)) -}}
+{{- end -}}
+
 {{/* S4 (S3-compatible) client env shared by the bootstrap, seed, and
       model-sync jobs and the OSFT TrainJob: endpoint, transport,
       bucket, and credentials. */}}
