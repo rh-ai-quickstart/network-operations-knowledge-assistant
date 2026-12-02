@@ -29,6 +29,12 @@ oc create sa mlflow-client -n "$NAMESPACE"
 oc create rolebinding mlflow-client-edit -n "$NAMESPACE" \
     --clusterrole=mlflow-operator-mlflow-edit \
     --serviceaccount="$NAMESPACE:mlflow-client"
+# Experiment reads (experiments/get-by-name is a GET): the platform -edit
+# ClusterRole carries only create/update/delete verbs, so without this
+# binding the eval Job's first MLflow call fails 403 PERMISSION_DENIED.
+oc create rolebinding mlflow-client-view -n "$NAMESPACE" \
+    --clusterrole=mlflow-operator-mlflow-view \
+    --serviceaccount="$NAMESPACE:mlflow-client"
 oc create role mlflow-client-registry-read -n "$NAMESPACE" \
     --verb=get,list \
     --resource=registeredmodels.mlflow.kubeflow.org

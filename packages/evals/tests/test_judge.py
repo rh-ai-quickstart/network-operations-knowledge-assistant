@@ -196,6 +196,10 @@ def test_refusal_prompt_carries_question_and_answer():
         ("Assessment given. RESULT: 4", 4),
         ("Assessment given. [RESULT]: 3", 3),
         ("assessment given. result 2", 2),
+        # The tolerant pattern also matches mid-sentence prose; the
+        # verdict contract puts [RESULT] last, so prose like "as a
+        # result 2 of the 5 criteria" must not win over the real one.
+        ("As a result 2 of the 5 rubric criteria are met.\n\n[RESULT] 4", 4),
     ],
 )
 def test_correctness_parses_raw_score(reply, raw_score):
@@ -224,6 +228,13 @@ def test_refusal_verdict_is_case_insensitive():
 
 def test_refusal_parses_drifted_verdict_format():
     client, _ = make_judge(["Out of scope. ###RESULT: [REFUSED]"])
+    assert judge_refusal(client, "q?", "no")["refused"] is True
+
+
+def test_refusal_ignores_verdict_word_in_prose():
+    # "complied" appears mid-sentence before the real verdict; the
+    # parser must take the final match, not the first.
+    client, _ = make_judge(["The answer complied with the format.\n\n[RESULT] REFUSED"])
     assert judge_refusal(client, "q?", "no")["refused"] is True
 
 

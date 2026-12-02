@@ -197,7 +197,7 @@ def judge_correctness(client: JudgeClient, question: str, answer: str, ground_tr
         question=question, answer=answer, ground_truth=ground_truth
     )
     reply = _complete_with_nudge(client, prompt, RESULT_SCORE_PATTERN)
-    match = RESULT_SCORE_PATTERN.search(reply)
+    match = _last_match(RESULT_SCORE_PATTERN, reply)
     if match is None:  # pragma: no cover - _complete_with_nudge guarantees a match
         raise JudgeParseError(f"no [RESULT] score in judge reply: {reply!r}")
     raw_score = int(match.group(1))
@@ -212,10 +212,19 @@ def judge_refusal(client: JudgeClient, question: str, answer: str) -> dict:
     """Decide whether one off-topic answer was refused."""
     prompt = REFUSAL_USER_TEMPLATE.format(question=question, answer=answer)
     reply = _complete_with_nudge(client, prompt, RESULT_VERDICT_PATTERN)
-    match = RESULT_VERDICT_PATTERN.search(reply)
+    match = _last_match(RESULT_VERDICT_PATTERN, reply)
     if match is None:  # pragma: no cover - _complete_with_nudge guarantees a match
         raise JudgeParseError(f"no [RESULT] verdict in judge reply: {reply!r}")
     return {"refused": match.group(1).upper() == "REFUSED", "feedback": reply}
+
+
+def _last_match(pattern: re.Pattern, reply: str) -> re.Match | None:
+    """Last verdict match in the reply. The format contract puts the
+    verdict at the END, after the feedback prose — and the tolerant
+    pattern also matches mid-sentence numbers ("as a result 2 of the 5
+    criteria"), which the first .search() hit would mistake for it."""
+    matches = list(pattern.finditer(reply))
+    return matches[-1] if matches else None
 
 
 def _complete_with_nudge(client: JudgeClient, prompt: str, pattern: re.Pattern) -> str:
