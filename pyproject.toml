@@ -6,3 +6,6 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+# E501 (line length) is ignored project-wide: prompt templates and other
+# literal content read better unwrapped than split across string literals.
+ignore = ["E501"]

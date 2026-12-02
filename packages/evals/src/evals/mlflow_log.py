@@ -1,18 +1,20 @@
 """Log eval results to the RHOAI platform MLflow (write side of the seam).
 
 The in-cluster eval job (chart/templates/eval-job.yaml, APPENG-7099) runs
-the lm-eval and RAGAS legs against in-cluster endpoints, then feeds their
-local result JSONs to this CLI so the gating metrics land as one finished
-MLflow run — the input the promotion gate's experiment mode
+the lm-eval, RAGAS and judge legs against in-cluster endpoints, then feeds
+their local result JSONs to this CLI so the gating metrics land as one
+finished MLflow run — the input the promotion gate's experiment mode
 (``evals-gate --experiment``) consumes.
 
     evals-mlflow-log \\
       --lm-eval eval-results/lm-eval-tuned/results.json \\
       --ragas eval-results/ragas.json \\
+      --judge eval-results/judge.json \\
       --experiment noka-evals
 
 Metric names mirror what the read side matches: ``<task>/<acc-key>`` per
-lm-eval task and ``ragas/<metric>`` per RAGAS score. Auth is the same
+lm-eval task, ``ragas/<metric>`` per RAGAS score, and ``judge/<metric>``
+per judge score (correctness, refusal, contrast). Auth is the same
 platform-MLflow kubernetes-auth protocol as the reader — see
 ``evals.mlflow_results``.
 """
@@ -21,7 +23,7 @@ import argparse
 import json
 import sys
 
-from evals.composite import LM_EVAL_ACC_KEYS, load_ragas_scores
+from evals.composite import LM_EVAL_ACC_KEYS, load_judge_scores, load_ragas_scores
 from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError
 
 # lm-eval 0.4.x suffixes aggregation-only metrics with ",none" (e.g.
@@ -29,13 +31,16 @@ from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError
 LM_EVAL_AGGREGATION_SUFFIX = ",none"
 
 
-def gate_metrics_from_files(lm_eval_path: str, ragas_path: str) -> dict[str, float]:
-    """Flatten lm-eval + RAGAS result JSONs into the gate's MLflow metrics.
+def gate_metrics_from_files(
+    lm_eval_path: str, ragas_path: str, judge_path: str | None = None
+) -> dict[str, float]:
+    """Flatten lm-eval + RAGAS + judge result JSONs into the gate's MLflow metrics.
 
     The inverse of ``gate_inputs_from_metrics``: each lm-eval task
     contributes ``<task>/<acc-key>`` (first key found, file-mode
-    precedence), each RAGAS metric contributes ``ragas/<metric>`` — so a
-    round trip through MLflow yields exactly the file-mode gate inputs.
+    precedence), each RAGAS metric contributes ``ragas/<metric>``, each
+    judge score contributes ``judge/<metric>`` — so a round trip through
+    MLflow yields exactly the file-mode gate inputs.
     lm-eval's ``<key>,none`` aggregation suffix is stripped (MLflow metric
     names may not contain a comma — the server rejects log-batch requests
     carrying one); the read side matches the bare key after the last ``/``,
@@ -67,6 +72,10 @@ def gate_metrics_from_files(lm_eval_path: str, ragas_path: str) -> dict[str, flo
     metrics.update(
         {f"ragas/{name}": value for name, value in load_ragas_scores(ragas_path).items()}
     )
+    if judge_path:
+        metrics.update(
+            {f"judge/{name}": value for name, value in load_judge_scores(judge_path).items()}
+        )
     return metrics
 
 
@@ -74,12 +83,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lm-eval", required=True, help="lm-eval results JSON path (tuned leg)")
     parser.add_argument("--ragas", required=True, help="RAGAS scores JSON path")
+    parser.add_argument(
+        "--judge",
+        default=None,
+        help="Judge results JSON path (judge leg; the in-cluster job always passes it)",
+    )
     parser.add_argument("--experiment", required=True, help="platform-MLflow experiment name")
     parser.add_argument("--run-name", default=None, help="Optional MLflow run name")
     args = parser.parse_args(argv)
 
     try:
-        metrics = gate_metrics_from_files(args.lm_eval, args.ragas)
+        metrics = gate_metrics_from_files(args.lm_eval, args.ragas, args.judge)
         with MlflowEvalsClient.from_env() as client:
             run_id = client.log_finished_run(args.experiment, metrics, run_name=args.run_name)
     # json.JSONDecodeError is a ValueError; missing/unreadable files are

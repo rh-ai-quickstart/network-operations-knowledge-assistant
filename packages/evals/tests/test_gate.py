@@ -7,6 +7,15 @@ from evals import gate
 from evals.composite import RAGAS_METRICS
 from evals.mlflow_results import MlflowEvalsClient
 
+PASSING_JUDGE = {"judge/correctness": 0.9, "judge/refusal": 0.95, "judge/contrast": 0.8}
+
+
+@pytest.fixture(autouse=True)
+def clean_threshold_env(monkeypatch):
+    """Gate tests must not inherit the operator's threshold overrides."""
+    for name in ("EVAL_JUDGE_CORRECTNESS_THRESHOLD", "EVAL_JUDGE_REFUSAL_THRESHOLD"):
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture
 def result_files(tmp_path):
@@ -16,6 +25,28 @@ def result_files(tmp_path):
     ragas.write_text(json.dumps({name: 0.8 for name in RAGAS_METRICS}))
     report = tmp_path / "gate.json"
     return lm_eval, ragas, report
+
+
+def judge_file(tmp_path, correctness=0.9, refusal=0.95, contrast=0.8):
+    path = tmp_path / "judge.json"
+    path.write_text(
+        json.dumps({"correctness": correctness, "refusal": refusal, "contrast": contrast})
+    )
+    return path
+
+
+def fake_mlflow_client(metrics):
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def latest_run_metrics(self, experiment_name, run_name=None):
+            return metrics
+
+    return FakeClient
 
 
 def test_file_mode_passes(result_files, capsys):
@@ -29,6 +60,122 @@ def test_file_mode_passes(result_files, capsys):
     assert json.loads(capsys.readouterr().out)["passed"] is True
 
 
+def test_file_mode_with_judge_passes(result_files, tmp_path):
+    lm_eval, ragas, report = result_files
+    code = gate.main(
+        [
+            "--lm-eval",
+            str(lm_eval),
+            "--ragas",
+            str(ragas),
+            "--judge",
+            str(judge_file(tmp_path)),
+            "--output",
+            str(report),
+        ]
+    )
+    body = json.loads(report.read_text())
+    assert code == 0
+    assert body["passed"] is True
+    assert body["judge"]["correctness"] == pytest.approx(0.9)
+    assert body["judge"]["refusal"] == pytest.approx(0.95)
+    assert body["judge"]["thresholds"] == {"correctness": 0.75, "refusal": 0.90}
+
+
+def test_file_mode_with_judge_fails_on_low_refusal(result_files, tmp_path):
+    lm_eval, ragas, report = result_files
+    code = gate.main(
+        [
+            "--lm-eval",
+            str(lm_eval),
+            "--ragas",
+            str(ragas),
+            # Composite is 0.8 (passing); refusal 0.5 drags only the judge gate.
+            "--judge",
+            str(judge_file(tmp_path, refusal=0.5)),
+            "--output",
+            str(report),
+        ]
+    )
+    body = json.loads(report.read_text())
+    assert code == 1
+    assert body["passed"] is False
+    assert body["composite"] == pytest.approx(0.8)  # composite itself still passes
+
+
+def test_file_mode_with_judge_fails_on_low_correctness(result_files, tmp_path):
+    lm_eval, ragas, report = result_files
+    code = gate.main(
+        [
+            "--lm-eval",
+            str(lm_eval),
+            "--ragas",
+            str(ragas),
+            "--judge",
+            str(judge_file(tmp_path, correctness=0.6)),
+            "--output",
+            str(report),
+        ]
+    )
+    assert code == 1
+    assert json.loads(report.read_text())["passed"] is False
+
+
+def test_file_mode_threshold_env_overrides(result_files, tmp_path, monkeypatch):
+    lm_eval, ragas, report = result_files
+    monkeypatch.setenv("EVAL_JUDGE_CORRECTNESS_THRESHOLD", "0.95")
+    monkeypatch.setenv("EVAL_JUDGE_REFUSAL_THRESHOLD", "0.99")
+    code = gate.main(
+        [
+            "--lm-eval",
+            str(lm_eval),
+            "--ragas",
+            str(ragas),
+            "--judge",
+            str(judge_file(tmp_path, correctness=0.9, refusal=0.95)),
+            "--output",
+            str(report),
+        ]
+    )
+    body = json.loads(report.read_text())
+    assert code == 1  # 0.9/0.95 below the raised thresholds
+    assert body["judge"]["thresholds"] == {"correctness": 0.95, "refusal": 0.99}
+
+
+def test_file_mode_invalid_threshold_env_errors(result_files, tmp_path, monkeypatch, capsys):
+    lm_eval, ragas, _ = result_files
+    monkeypatch.setenv("EVAL_JUDGE_CORRECTNESS_THRESHOLD", "1.5")
+    code = gate.main(
+        [
+            "--lm-eval",
+            str(lm_eval),
+            "--ragas",
+            str(ragas),
+            "--judge",
+            str(judge_file(tmp_path)),
+        ]
+    )
+    assert code == 1
+    assert "must be between 0.0 and 1.0" in capsys.readouterr().err
+
+
+def test_file_mode_non_numeric_threshold_env_errors(result_files, tmp_path, monkeypatch, capsys):
+    lm_eval, ragas, _ = result_files
+    monkeypatch.setenv("EVAL_JUDGE_REFUSAL_THRESHOLD", "high")
+    code = gate.main(
+        [
+            "--lm-eval",
+            str(lm_eval),
+            "--ragas",
+            str(ragas),
+            "--judge",
+            str(judge_file(tmp_path)),
+        ]
+    )
+    assert code == 1
+    assert "must be a number" in capsys.readouterr().err
+
+
 def test_file_mode_requires_ragas_with_lm_eval(result_files):
     lm_eval, _, _ = result_files
     with pytest.raises(SystemExit):
@@ -37,20 +184,13 @@ def test_file_mode_requires_ragas_with_lm_eval(result_files):
 
 def test_experiment_mode_reads_latest_mlflow_run(result_files, monkeypatch):
     _, _, report = result_files
-
-    class FakeClient:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc_info):
-            return None
-
-        def latest_run_metrics(self, experiment_name, run_name=None):
-            assert experiment_name == "noka-evals"
-            assert run_name is None
-            return {"acc": 0.6, **{name: 0.8 for name in RAGAS_METRICS}}
-
-    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client(
+            {"acc": 0.6, **{name: 0.8 for name in RAGAS_METRICS}, **PASSING_JUDGE}
+        )(),
+    )
     code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
     body = json.loads(report.read_text())
     assert code == 0
@@ -64,19 +204,13 @@ def test_experiment_mode_pins_run_name(result_files, monkeypatch):
     # evals-<runId>), never the experiment's latest FINISHED run.
     _, _, report = result_files
 
-    class FakeClient:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc_info):
-            return None
-
+    class PinnedClient(fake_mlflow_client({})):
         def latest_run_metrics(self, experiment_name, run_name=None):
             assert experiment_name == "noka-evals"
             assert run_name == "evals-20261201095900"
-            return {"acc": 0.6, **{name: 0.8 for name in RAGAS_METRICS}}
+            return {"acc": 0.6, **{name: 0.8 for name in RAGAS_METRICS}, **PASSING_JUDGE}
 
-    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
+    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: PinnedClient())
     code = gate.main(
         [
             "--experiment",
@@ -95,21 +229,53 @@ def test_experiment_mode_pins_run_name(result_files, monkeypatch):
 
 def test_experiment_mode_fails_below_threshold(result_files, monkeypatch):
     _, _, report = result_files
-
-    class FakeClient:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc_info):
-            return None
-
-        def latest_run_metrics(self, experiment_name, run_name=None):
-            return {"acc": 0.0, **{name: 0.0 for name in RAGAS_METRICS}}
-
-    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client(
+            {"acc": 0.0, **{name: 0.0 for name in RAGAS_METRICS}, **PASSING_JUDGE}
+        )(),
+    )
     code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
     assert code == 1
     assert json.loads(report.read_text())["passed"] is False
+
+
+def test_experiment_mode_fails_on_low_judge_scores(result_files, monkeypatch):
+    _, _, report = result_files
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client(
+            {
+                "acc": 0.8,
+                **{name: 0.8 for name in RAGAS_METRICS},
+                "judge/correctness": 0.5,
+                "judge/refusal": 0.95,
+            }
+        )(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    assert json.loads(report.read_text())["passed"] is False
+
+
+def test_experiment_mode_without_judge_metrics_errors(result_files, monkeypatch, capsys):
+    # Fail-closed: a run without judge metrics predates the judge leg and
+    # must not gate as if it had passed it.
+    _, _, report = result_files
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client(
+            {"acc": 0.8, **{name: 0.8 for name in RAGAS_METRICS}}
+        )(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr and "judge" in stderr
+    assert "Traceback" not in stderr
 
 
 def test_experiment_mode_mlflow_errors_print_error_not_a_traceback(
@@ -181,6 +347,11 @@ def test_experiment_mode_rejects_ragas_flag(result_files):
     _, ragas, _ = result_files
     with pytest.raises(SystemExit):
         gate.main(["--experiment", "noka-evals", "--ragas", str(ragas)])
+
+
+def test_experiment_mode_rejects_judge_flag(result_files, tmp_path):
+    with pytest.raises(SystemExit):
+        gate.main(["--experiment", "noka-evals", "--judge", str(judge_file(tmp_path))])
 
 
 def test_file_mode_rejects_run_name_flag(result_files):

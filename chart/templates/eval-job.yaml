@@ -93,12 +93,25 @@ spec:
               echo "== RAGAS (RAG quality) =="
               evals-ragas \
                 --bff-url "$BFF_URL" \
-                --questions /app/ragas/noc_questions.jsonl \
+                --questions /app/fixtures/noc_questions.jsonl \
                 --output eval-results/ragas.json
+              echo "== Judge (correctness + refusal + contrast) =="
+              # Third eval leg (APPENG-7122): grades BFF answers against
+              # ground truths (correctness), checks off-topic refusals,
+              # and tracks over-refusal contrast. The judge endpoint
+              # defaults to the deployed model server (self-judging) via
+              # EVAL_MODEL_* when EVAL_JUDGE_* are unset.
+              evals-judge \
+                --bff-url "$BFF_URL" \
+                --questions /app/fixtures/noc_questions.jsonl \
+                --off-topic /app/fixtures/off_topic_questions.jsonl \
+                --contrast /app/fixtures/contrast_questions.jsonl \
+                --output eval-results/judge.json
               echo "== Log gating metrics to MLflow =="
               evals-mlflow-log \
                 --lm-eval eval-results/lm-eval-tuned/results.json \
                 --ragas eval-results/ragas.json \
+                --judge eval-results/judge.json \
                 --experiment "$MLFLOW_EXPERIMENT" \
                 --run-name "evals-{{ .Values.evals.job.runId }}"
               echo "== Promotion gate (deployed configuration) =="
@@ -145,6 +158,25 @@ spec:
             # runner goes through the UI route's proxy instead).
             - name: BFF_URL
               value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "bff")) | quote }}
+            # Judge leg (APPENG-7122): an empty url/model means
+            # self-judging — the judge falls back to the model server
+            # resolved above (EVAL_MODEL_API_URL / EVAL_MODEL_NAME). Set
+            # evals.job.judge.url/.model to point the judge at a
+            # different OpenAI-compatible endpoint.
+            - name: EVAL_JUDGE_URL
+              value: {{ .Values.evals.job.judge.url | quote }}
+            - name: EVAL_JUDGE_MODEL
+              value: {{ .Values.evals.job.judge.model | quote }}
+            # Gate thresholds, chart-configurable (evals.job.judge.*
+            # in values.yaml) and per-deployment overridable via HELM_SET.
+            {{- with .Values.evals.job.judge.correctnessThreshold }}
+            - name: EVAL_JUDGE_CORRECTNESS_THRESHOLD
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.evals.job.judge.refusalThreshold }}
+            - name: EVAL_JUDGE_REFUSAL_THRESHOLD
+              value: {{ . | quote }}
+            {{- end }}
             # Per-read-gap timeout for the BFF stream in pairs.py; see
             # evals.job.requestTimeoutSeconds in values.yaml.
             - name: REQUEST_TIMEOUT_SECONDS

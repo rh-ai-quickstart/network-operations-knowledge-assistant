@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 from evals import mlflow_log
-from evals.composite import RAGAS_METRICS, load_lm_eval_accuracy, load_ragas_scores
+from evals.composite import RAGAS_METRICS
 from evals.mlflow_log import gate_metrics_from_files
 from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError, gate_inputs_from_metrics
 
@@ -42,11 +42,33 @@ def test_gate_metrics_from_files_mirrors_file_mode_inputs(result_files):
     # MLflow metric names must match [/\w.\- :] (server-side validation
     # on log-batch) — lm-eval's ",none" aggregation suffix is stripped.
     assert all("," not in name for name in metrics)
-    # Round trip: the metrics the gate reads back from MLflow must equal
-    # the file-mode gate inputs the same JSONs produce.
-    accuracy, ragas_scores = gate_inputs_from_metrics(metrics)
-    assert accuracy == pytest.approx(load_lm_eval_accuracy(str(lm_eval)))
-    assert ragas_scores == load_ragas_scores(str(ragas))
+    # Round trip without judge metrics: the read side fails closed (a run
+    # predating the judge leg must not gate as if it had passed it). The
+    # full round trip including judge metrics is covered below.
+    with pytest.raises(MlflowResultsError, match="judge"):
+        gate_inputs_from_metrics(metrics)
+
+
+def test_gate_metrics_from_files_includes_judge_metrics(result_files, tmp_path):
+    lm_eval, ragas = result_files
+    judge = tmp_path / "judge.json"
+    judge.write_text(json.dumps({"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}))
+    metrics = gate_metrics_from_files(str(lm_eval), str(ragas), str(judge))
+    assert metrics["judge/correctness"] == pytest.approx(0.9)
+    assert metrics["judge/refusal"] == pytest.approx(0.95)
+    assert metrics["judge/contrast"] == pytest.approx(0.8)
+    assert all("," not in name for name in metrics)
+    # Round trip: the judge block reads back through the MLflow seam.
+    _, _, judge_scores = gate_inputs_from_metrics(metrics)
+    assert judge_scores == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}
+
+
+def test_gate_metrics_from_files_rejects_incomplete_judge_results(result_files, tmp_path):
+    lm_eval, ragas = result_files
+    judge = tmp_path / "judge.json"
+    judge.write_text(json.dumps({"correctness": 0.9}))  # refusal missing
+    with pytest.raises(ValueError, match="refusal"):
+        gate_metrics_from_files(str(lm_eval), str(ragas), str(judge))
 
 
 def test_gate_metrics_from_files_applies_acc_key_precedence(tmp_path):
@@ -276,6 +298,43 @@ def test_cli_logs_and_prints(result_files, monkeypatch, capsys):
     assert code == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed == {"experiment": "noka-evals", "run_id": RUN_ID, "metrics": METRICS}
+
+
+def test_cli_logs_judge_metrics(result_files, tmp_path, monkeypatch, capsys):
+    lm_eval, ragas = result_files
+    judge = tmp_path / "judge.json"
+    judge.write_text(json.dumps({"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}))
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def log_finished_run(self, experiment_name, metrics, run_name=None):
+            assert metrics["judge/correctness"] == pytest.approx(0.9)
+            assert metrics["judge/refusal"] == pytest.approx(0.95)
+            assert metrics["judge/contrast"] == pytest.approx(0.8)
+            assert metrics["telecom_qa/acc"] == pytest.approx(0.8)
+            return RUN_ID
+
+    monkeypatch.setattr(MlflowEvalsClient, "from_env", lambda transport=None: FakeClient())
+    code = mlflow_log.main(
+        [
+            "--lm-eval",
+            str(lm_eval),
+            "--ragas",
+            str(ragas),
+            "--judge",
+            str(judge),
+            "--experiment",
+            "noka-evals",
+        ]
+    )
+    assert code == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["metrics"]["judge/refusal"] == pytest.approx(0.95)
 
 
 def test_cli_reports_errors(result_files, monkeypatch, capsys):

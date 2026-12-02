@@ -9,6 +9,7 @@ dependencies = [
 
 [project.scripts]
 evals-gate = "evals.gate:main"
+evals-judge = "evals.judge:main"
 evals-ragas = "evals.ragas_runner:main"
 evals-mlflow-log = "evals.mlflow_log:main"
 

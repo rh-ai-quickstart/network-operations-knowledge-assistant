@@ -310,28 +310,34 @@ def test_ssl_context_defaults_to_builtin_verification():
     assert mlflow_results._ssl_context(None) is True
 
 
+JUDGE_METRICS = {"judge/correctness": 0.9, "judge/refusal": 0.95, "judge/contrast": 0.8}
+
+
 def test_gate_inputs_from_metrics_strips_prefixes():
-    accuracy, ragas = gate_inputs_from_metrics(
+    accuracy, ragas, judge = gate_inputs_from_metrics(
         {
             "telecom_qa/acc,none": 0.4,
             "oranbench_qa/acc,none": 0.6,
             "ragas/faithfulness": 0.8,
             "ragas/answer_relevancy": 0.6,
+            **JUDGE_METRICS,
         }
     )
     # Two lm-eval tasks reporting acc,none are averaged.
     assert accuracy == pytest.approx(0.5)
     assert ragas == {"faithfulness": 0.8, "answer_relevancy": 0.6}
+    assert judge == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}
 
 
 def test_gate_inputs_from_metrics_merges_acc_key_families():
     # File-mode semantics: a mixed run averages every task's accuracy,
     # regardless of which lm-eval key family each task reports.
-    accuracy, _ = gate_inputs_from_metrics(
+    accuracy, _, _ = gate_inputs_from_metrics(
         {
             "telecom_qa/acc,none": 0.4,
             "oranbench_qa/acc": 0.6,
             **{name: 1.0 for name in RAGAS_METRICS},
+            **JUDGE_METRICS,
         }
     )
     assert accuracy == pytest.approx(0.5)
@@ -339,19 +345,20 @@ def test_gate_inputs_from_metrics_merges_acc_key_families():
 
 def test_gate_inputs_from_metrics_applies_key_precedence_per_task():
     # Within one task, acc,none wins over acc (file-mode key precedence).
-    accuracy, _ = gate_inputs_from_metrics(
+    accuracy, _, _ = gate_inputs_from_metrics(
         {
             "telecom_qa/acc,none": 0.8,
             "telecom_qa/acc": 0.0,
             **{name: 1.0 for name in RAGAS_METRICS},
+            **JUDGE_METRICS,
         }
     )
     assert accuracy == pytest.approx(0.8)
 
 
 def test_gate_inputs_from_metrics_accepts_bare_names():
-    accuracy, ragas = gate_inputs_from_metrics(
-        {"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}}
+    accuracy, ragas, _ = gate_inputs_from_metrics(
+        {"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}, **JUDGE_METRICS}
     )
     assert accuracy == pytest.approx(0.7)
     assert ragas == {name: 1.0 for name in RAGAS_METRICS}
@@ -364,22 +371,79 @@ def test_gate_inputs_from_metrics_rejects_conflicting_ragas_duplicates():
                 "acc": 0.7,
                 "ragas/faithfulness": 0.8,
                 "eval/faithfulness": 0.5,
+                **JUDGE_METRICS,
             }
         )
 
 
 def test_gate_inputs_from_metrics_accepts_agreeing_ragas_duplicates():
-    accuracy, ragas = gate_inputs_from_metrics(
-        {"acc": 0.7, "ragas/faithfulness": 0.8, "faithfulness": 0.8}
+    accuracy, ragas, _ = gate_inputs_from_metrics(
+        {"acc": 0.7, "ragas/faithfulness": 0.8, "faithfulness": 0.8, **JUDGE_METRICS}
     )
     assert ragas == {"faithfulness": 0.8}
 
 
 def test_gate_inputs_from_metrics_requires_accuracy():
     with pytest.raises(MlflowResultsError, match="no MCQ accuracy"):
-        gate_inputs_from_metrics({name: 1.0 for name in RAGAS_METRICS})
+        gate_inputs_from_metrics({**{name: 1.0 for name in RAGAS_METRICS}, **JUDGE_METRICS})
 
 
 def test_gate_inputs_from_metrics_requires_ragas():
     with pytest.raises(MlflowResultsError, match="no RAGAS scores"):
-        gate_inputs_from_metrics({"acc": 1.0})
+        gate_inputs_from_metrics({"acc": 1.0, **JUDGE_METRICS})
+
+
+def test_gate_inputs_from_metrics_requires_judge_scores():
+    # Fail-closed: a run without judge metrics predates the judge leg
+    # (or its judge step failed) and must not gate as if it had passed.
+    with pytest.raises(MlflowResultsError, match="judge"):
+        gate_inputs_from_metrics({"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}})
+
+
+def test_gate_inputs_from_metrics_requires_both_gating_judge_metrics():
+    with pytest.raises(MlflowResultsError, match="judge"):
+        gate_inputs_from_metrics(
+            {
+                "acc": 0.7,
+                **{name: 1.0 for name in RAGAS_METRICS},
+                "judge/correctness": 0.9,
+                "judge/contrast": 0.8,
+            }
+        )
+
+
+def test_gate_inputs_from_metrics_judge_contrast_is_optional():
+    _, _, judge = gate_inputs_from_metrics(
+        {
+            "acc": 0.7,
+            **{name: 1.0 for name in RAGAS_METRICS},
+            "judge/correctness": 0.9,
+            "judge/refusal": 0.95,
+        }
+    )
+    assert judge == {"correctness": 0.9, "refusal": 0.95}
+
+
+def test_gate_inputs_from_metrics_rejects_conflicting_judge_duplicates():
+    with pytest.raises(MlflowResultsError, match="conflicting values for judge metric"):
+        gate_inputs_from_metrics(
+            {
+                "acc": 0.7,
+                **{name: 1.0 for name in RAGAS_METRICS},
+                "judge/correctness": 0.9,
+                "correctness": 0.5,
+            }
+        )
+
+
+def test_gate_inputs_from_metrics_accepts_agreeing_judge_duplicates():
+    _, _, judge = gate_inputs_from_metrics(
+        {
+            "acc": 0.7,
+            **{name: 1.0 for name in RAGAS_METRICS},
+            "judge/correctness": 0.9,
+            "correctness": 0.9,
+            "judge/refusal": 0.95,
+        }
+    )
+    assert judge["correctness"] == 0.9

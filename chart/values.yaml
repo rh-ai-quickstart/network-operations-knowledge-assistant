@@ -437,8 +437,9 @@ evals:
     experimentName: noka-evals
     # -- Wall-clock budget (seconds) for one eval run; a wedged leg is
     # killed here so the Job flips to Failed. Keep make's EVAL_JOB_WAIT
-    # above this (it is 125m).
-    activeDeadlineSeconds: 7200
+    # above this (it is 185m). The judge leg (110 BFF chats + 110 judge
+    # calls) roughly doubles the run vs MCQ+RAGAS alone.
+    activeDeadlineSeconds: 10800
     # -- httpx per-read-gap timeout (seconds) for the eval runner's BFF
     # stream calls (REQUEST_TIMEOUT_SECONDS env in the Job). The BFF emits
     # SSE keepalive pings every 15s during model generation gaps, so reads
@@ -446,6 +447,19 @@ evals:
     # is a safety ceiling over a fully silent stream, not the expected
     # chat duration.
     requestTimeoutSeconds: "900"
+    # -- Judge leg (APPENG-7122): LLM-as-judge correctness + refusal +
+    # contrast grading. url/model empty = self-judging (the judge falls
+    # back to the deployed model server's endpoint); set them to point
+    # the judge at any other OpenAI-compatible chat-completions endpoint.
+    judge:
+      url: ""
+      model: ""
+      # -- Gate thresholds for the judge metrics. Initial guesses
+      # pending the calibration run (APPENG-7122 acceptance criterion);
+      # tune per deployment via HELM_SET. The same packaged defaults
+      # (evals.composite) apply to local file-mode gate runs without env.
+      correctnessThreshold: "0.75"
+      refusalThreshold: "0.9"
     resources:
       requests:
         cpu: 500m

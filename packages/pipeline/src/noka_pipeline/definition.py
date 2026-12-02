@@ -182,7 +182,7 @@ BASE_URL="$MODEL_URL" MODEL_NAME="$MODEL_NAME" \
 echo "== RAGAS (RAG quality, tuned checkpoint) =="
 evals-ragas \
   --bff-url "$1" \
-  --questions /app/ragas/noc_questions.jsonl \
+  --questions /app/fixtures/noc_questions.jsonl \
   --output eval-results/ragas.json
 echo "== Log gating metrics to MLflow =="
 evals-mlflow-log \

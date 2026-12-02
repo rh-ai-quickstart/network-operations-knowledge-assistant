@@ -27,7 +27,7 @@ from pathlib import Path
 
 import httpx
 
-from evals.composite import LM_EVAL_ACC_KEYS, RAGAS_METRICS
+from evals.composite import JUDGE_GATING_METRICS, LM_EVAL_ACC_KEYS, RAGAS_METRICS
 
 SA_TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 MLFLOW_STATIC_PREFIX = "/mlflow"
@@ -301,7 +301,9 @@ def _metrics_by_name(run: dict) -> dict[str, float]:
         raise MlflowResultsError(f"malformed metric entry in MLflow run: {error!r}") from error
 
 
-def gate_inputs_from_metrics(metrics: dict[str, float]) -> tuple[float, dict[str, float]]:
+def gate_inputs_from_metrics(
+    metrics: dict[str, float],
+) -> tuple[float, dict[str, float], dict[str, float]]:
     """Split a flat MLflow metric dict into composite-gate inputs.
 
     Metric names may carry a task/provider prefix (EvalHub jobs log
@@ -313,10 +315,16 @@ def gate_inputs_from_metrics(metrics: dict[str, float]) -> tuple[float, dict[str
     (``acc,none`` then ``acc``) applies per task — and the per-task values
     are averaged, so a run mixing both key families counts every task.
     RAGAS metrics with the same bare name from several sources must agree.
+
+    Judge metrics (``judge/correctness``, ``judge/refusal``) are required:
+    a run without them predates the judge leg and must not silently gate
+    as if it had passed it. ``judge/contrast`` is carried through when
+    present (report-only) — its absence is not an error.
     """
     accuracy = _mcq_accuracy(metrics)
     ragas_scores = _ragas_scores(metrics)
-    return accuracy, ragas_scores
+    judge_scores = _judge_scores(metrics)
+    return accuracy, ragas_scores, judge_scores
 
 
 def _mcq_accuracy(metrics: dict[str, float]) -> float:
@@ -353,6 +361,35 @@ def _ragas_scores(metrics: dict[str, float]) -> dict[str, float]:
     if not scores:
         raise MlflowResultsError(
             f"metrics contain no RAGAS scores (looked for {RAGAS_METRICS}): {sorted(metrics)}"
+        )
+    return scores
+
+
+def _judge_scores(metrics: dict[str, float]) -> dict[str, float]:
+    """Gating judge scores by bare metric name; missing gating metrics are an error.
+
+    Same bare-name matching and conflicting-duplicate rules as the RAGAS
+    reader, but fail-closed on missing gating metrics: a run lacking
+    ``judge/correctness`` or ``judge/refusal`` was logged by a pre-judge
+    (or broken) eval job and must not gate as a pass.
+    """
+    scores: dict[str, float] = {}
+    for name, value in metrics.items():
+        bare_name = name.rpartition("/")[2]
+        if bare_name not in JUDGE_GATING_METRICS and bare_name != "contrast":
+            continue
+        if bare_name in scores and scores[bare_name] != value:
+            raise MlflowResultsError(
+                f"conflicting values for judge metric {bare_name!r}: "
+                f"{scores[bare_name]} and {value} (from {name!r})"
+            )
+        scores[bare_name] = value
+    missing = [name for name in JUDGE_GATING_METRICS if name not in scores]
+    if missing:
+        raise MlflowResultsError(
+            f"metrics contain no judge scores for {missing} — the run predates the "
+            "judge leg or the judge step failed (looked for judge/<metric>): "
+            f"{sorted(metrics)}"
         )
     return scores
 

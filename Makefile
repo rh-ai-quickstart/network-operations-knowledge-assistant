@@ -63,7 +63,7 @@ GUARDRAILS_SMOKE_TIMEOUT ?= 30
 # terminal condition (Complete or Failed). Keep above the Job's
 # evals.job.activeDeadlineSeconds so a wedged leg flips the Job to Failed
 # (its deadline fires first) and the wait reports it, not a timeout.
-EVAL_JOB_WAIT ?= 125m
+EVAL_JOB_WAIT ?= 185m
 # DSPA name (chart values pipelines.name) — the run-pod service account
 # and the ds-pipeline Route are named after it.
 PIPELINES_NAME ?= noka-pipelines

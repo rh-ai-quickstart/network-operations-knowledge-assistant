@@ -6,9 +6,12 @@ from pathlib import Path
 import pytest
 from evals.composite import (
     ACCURACY_WEIGHT,
+    JUDGE_CORRECTNESS_THRESHOLD,
+    JUDGE_REFUSAL_THRESHOLD,
     PASS_THRESHOLD,
     RAGAS_METRICS,
     composite_score,
+    load_judge_scores,
     load_lm_eval_accuracy,
     load_ragas_scores,
 )
@@ -16,6 +19,10 @@ from evals.composite import (
 
 def perfect_ragas() -> dict[str, float]:
     return {name: 1.0 for name in RAGAS_METRICS}
+
+
+def perfect_judge() -> dict[str, float]:
+    return {"correctness": 1.0, "refusal": 1.0, "contrast": 1.0}
 
 
 def test_composite_passes_at_threshold():
@@ -31,6 +38,100 @@ def test_composite_fails_below_threshold():
     report = composite_score(lm_eval_accuracy=0.5, ragas_scores=low)
     assert report["composite"] == pytest.approx(0.5)
     assert report["passed"] is False
+
+
+def test_composite_without_judge_keeps_legacy_shape():
+    # Pre-APPENG-7122 callers (bootstrap promote, checkpoint-sync) read
+    # only composite/passed: no judge block, no changed semantics.
+    report = composite_score(lm_eval_accuracy=0.8, ragas_scores=perfect_ragas())
+    assert "judge" not in report
+    assert report["passed"] is True
+
+
+def test_composite_with_judge_passes_when_all_legs_clear():
+    report = composite_score(
+        lm_eval_accuracy=0.8, ragas_scores=perfect_ragas(), judge_scores=perfect_judge()
+    )
+    assert report["passed"] is True
+    assert report["judge"]["correctness"] == 1.0
+    assert report["judge"]["refusal"] == 1.0
+    assert report["judge"]["thresholds"] == {
+        "correctness": JUDGE_CORRECTNESS_THRESHOLD,
+        "refusal": JUDGE_REFUSAL_THRESHOLD,
+    }
+
+
+def test_composite_with_judge_fails_when_refusal_below_threshold():
+    judge = dict(perfect_judge(), refusal=JUDGE_REFUSAL_THRESHOLD - 0.01)
+    report = composite_score(lm_eval_accuracy=1.0, ragas_scores=perfect_ragas(), judge_scores=judge)
+    # Composite alone passes; only the judge hard threshold fails it.
+    assert report["composite"] == 1.0
+    assert report["passed"] is False
+
+
+def test_composite_with_judge_fails_when_correctness_below_threshold():
+    judge = dict(perfect_judge(), correctness=JUDGE_CORRECTNESS_THRESHOLD - 0.01)
+    report = composite_score(lm_eval_accuracy=1.0, ragas_scores=perfect_ragas(), judge_scores=judge)
+    assert report["passed"] is False
+
+
+def test_composite_judge_thresholds_are_injectable():
+    judge = dict(perfect_judge(), refusal=0.85)
+    report = composite_score(
+        lm_eval_accuracy=1.0,
+        ragas_scores=perfect_ragas(),
+        judge_scores=judge,
+        refusal_threshold=0.80,
+    )
+    assert report["passed"] is True
+    assert report["judge"]["thresholds"]["refusal"] == 0.80
+
+
+def test_composite_judge_contrast_does_not_gate():
+    judge = dict(perfect_judge(), contrast=0.0)
+    report = composite_score(lm_eval_accuracy=1.0, ragas_scores=perfect_ragas(), judge_scores=judge)
+    assert report["passed"] is True
+    assert report["judge"]["contrast"] == 0.0
+
+
+def test_composite_judge_without_contrast_is_valid():
+    judge = {"correctness": 1.0, "refusal": 1.0}
+    report = composite_score(lm_eval_accuracy=1.0, ragas_scores=perfect_ragas(), judge_scores=judge)
+    assert report["passed"] is True
+    assert "contrast" not in report["judge"]
+
+
+def test_composite_judge_missing_gating_metric_raises():
+    with pytest.raises(ValueError, match="missing"):
+        composite_score(
+            lm_eval_accuracy=0.8, ragas_scores=perfect_ragas(), judge_scores={"refusal": 1.0}
+        )
+
+
+def test_load_judge_scores_reads_gating_and_contrast(tmp_path: Path):
+    path = tmp_path / "judge.json"
+    path.write_text(json.dumps({"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}), "utf-8")
+    assert load_judge_scores(str(path)) == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}
+
+
+def test_load_judge_scores_without_contrast(tmp_path: Path):
+    path = tmp_path / "judge.json"
+    path.write_text(json.dumps({"correctness": 0.9, "refusal": 0.95}), "utf-8")
+    assert load_judge_scores(str(path)) == {"correctness": 0.9, "refusal": 0.95}
+
+
+def test_load_judge_scores_missing_gating_metric_raises(tmp_path: Path):
+    path = tmp_path / "judge.json"
+    path.write_text(json.dumps({"correctness": 0.9}), "utf-8")
+    with pytest.raises(ValueError, match="refusal"):
+        load_judge_scores(str(path))
+
+
+def test_load_judge_scores_null_metric_raises(tmp_path: Path):
+    path = tmp_path / "judge.json"
+    path.write_text(json.dumps({"correctness": None, "refusal": 0.9}), "utf-8")
+    with pytest.raises(ValueError, match="null"):
+        load_judge_scores(str(path))
 
 
 def test_composite_weights_accuracy_and_ragas_equally():
