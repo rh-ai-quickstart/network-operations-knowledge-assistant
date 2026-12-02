@@ -112,6 +112,13 @@ def parse_check_response(payload: dict) -> dict:
     status = payload.get("status")
     if not isinstance(status, str) or not status:
         raise ValueError("response missing status")
+    rail = payload.get("rail")
+    if rail is not None and not isinstance(rail, str):
+        # A truthy non-string rail (e.g. a list) would make the dict
+        # construction below raise TypeError, which is NOT a ValueError —
+        # it would escape the fail-closed wrapping in check_text() and
+        # surface as a 500 / truncated SSE stream instead.
+        raise ValueError("response rail is not a string")
     flagged = status == BLOCKED_STATUS
-    categories = {payload.get("rail") or "unnamed rail": True} if flagged else {}
+    categories = {rail or "unnamed rail": True} if flagged else {}
     return {"flagged": flagged, "categories": categories}

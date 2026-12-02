@@ -328,6 +328,64 @@ def test_chat_fails_closed_when_guardrails_dies_after_canary():
 
 
 @respx.mock
+def test_chat_fails_closed_when_guardrails_returns_non_string_rail():
+    # APPENG-7113: the canary passes, but the message check answers a
+    # blocked verdict with an unhashable rail (e.g. a list). The old code
+    # raised TypeError from the categories dict construction — not a
+    # ValueError, so it escaped the GuardrailsUnavailableError wrapping
+    # and truncated the SSE stream after the session event with no done
+    # event. The non-string rail must ride the same fail-closed fallback.
+    from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
+
+    def respond(request):
+        text = json.loads(request.content)["messages"][0]["content"]
+        if text == HEALTH_CANARY_TEXT:
+            return Response(200, json={"status": "passed"})
+        return Response(200, json={"status": "blocked", "rail": ["detect_sensitive_data"]})
+
+    respx.post(GUARDRAILS_CHECK_URL).mock(side_effect=respond)
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text="data: [DONE]\n\n"))
+    with _client_with_guardrails() as client:
+        response = client.post("/api/chat", json={"message": "IMSI is 123456789012345"})
+
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "unavailable" in deltas[0]["text"].lower()
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["deps"] == {"status": "degraded", "unavailable": ["guardrails"]}
+    # Nothing was proxied to OGX while moderation could not be enforced.
+    assert route.calls.call_count == 0
+
+
+@respx.mock
+def test_chat_blocked_reply_reports_other_deps_down():
+    # A blocked message with a second dependency down: _blocked passes the
+    # checks through, so the done event must report the model degraded
+    # (not claim all-healthy) while still answering with the blocked reply.
+    from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
+
+    def respond(request):
+        text = json.loads(request.content)["messages"][0]["content"]
+        status = "passed" if text == HEALTH_CANARY_TEXT else "blocked"
+        return Response(200, json={"status": status, "rail": "detect_sensitive_data"})
+
+    respx.post(GUARDRAILS_CHECK_URL).mock(side_effect=respond)
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text="data: [DONE]\n\n"))
+    with _client_with_guardrails() as client:
+        client.app.state.settings.ogx_model = ""
+        response = client.post("/api/chat", json={"message": "IMSI is 123456789012345"})
+
+    events = parse_sse(response.text)
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "blocked" in deltas[0]["text"].lower()
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["deps"] == {"status": "degraded", "unavailable": ["model"]}
+    # The blocked reply short-circuits before any OGX call.
+    assert route.calls.call_count == 0
+
+
+@respx.mock
 def test_chat_omits_guardrails_flag_when_disabled(client):
     body = "\n".join(
         [
@@ -350,3 +408,53 @@ def test_parse_check_response_requires_status():
 
     with pytest.raises(ValueError):
         parse_check_response({"results": []})
+
+
+def test_parse_check_response_rejects_non_string_rail():
+    # APPENG-7113: a non-string rail must raise ValueError (which
+    # check_text wraps into GuardrailsUnavailableError), never reach the
+    # categories dict construction where an unhashable value would raise
+    # a TypeError that escapes the fail-closed envelope.
+    import pytest
+    from noka_bff.services.guardrails_client import parse_check_response
+
+    with pytest.raises(ValueError, match="rail is not a string"):
+        parse_check_response({"status": "blocked", "rail": ["detect_sensitive_data"]})
+
+    with pytest.raises(ValueError, match="rail is not a string"):
+        parse_check_response({"status": "passed", "rail": {"name": "x"}})
+
+
+def test_parse_check_response_accepts_string_rail_and_missing_rail():
+    from noka_bff.services.guardrails_client import parse_check_response
+
+    verdict = parse_check_response({"status": "blocked", "rail": "detect_sensitive_data"})
+    assert verdict == {"flagged": True, "categories": {"detect_sensitive_data": True}}
+
+    verdict = parse_check_response({"status": "blocked"})
+    assert verdict == {"flagged": True, "categories": {"unnamed rail": True}}
+
+    verdict = parse_check_response({"status": "passed", "rail": "detect_sensitive_data"})
+    assert verdict == {"flagged": False, "categories": {}}
+
+
+@respx.mock
+async def test_healthy_canary_pass_returns_true_with_empty_reason():
+    # Pin the (True, "") half of the healthy() return contract: callers
+    # surface the reason string in status details, so a healthy probe
+    # must keep it empty rather than None or a stray message.
+    from types import SimpleNamespace
+
+    from noka_bff.services.guardrails_client import GuardrailsClient
+
+    settings = SimpleNamespace(
+        guardrails_config_id="noka-test",
+        guardrails_base_url="http://guardrails-test:8000",
+        status_timeout_seconds=5.0,
+    )
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "passed"}))
+    guardrails = GuardrailsClient(settings)
+    try:
+        assert await guardrails.healthy() == (True, "")
+    finally:
+        await guardrails.aclose()

@@ -219,6 +219,30 @@ def test_status_reports_guardrails_down_on_invalid_payload(client):
 
 
 @respx.mock
+def test_status_reports_guardrails_down_on_non_string_rail(client):
+    # APPENG-7113: a blocked verdict whose rail is unhashable (e.g. a
+    # list) used to raise TypeError from the categories dict construction
+    # — not a ValueError, so it escaped the fail-closed wrapping in
+    # check_text() and turned /api/status into a 500 via asyncio.gather.
+    # The rail must be type-validated into the same "invalid payload →
+    # down entry" envelope.
+    client.app.state.settings.guardrails_enabled = True
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.post("http://guardrails:8000/v1/checks").mock(
+        return_value=Response(200, json={"status": "blocked", "rail": ["detect_sensitive_data"]})
+    )
+
+    body = client.get("/api/status").json()
+
+    guardrails = service_entry(body, "guardrails")
+    assert guardrails["status"] == "down"
+    assert "invalid" in guardrails["detail"]
+    assert "guardrails" in body["unavailable"]
+
+
+@respx.mock
 def test_status_vector_store_down_when_not_seeded(client):
     client.app.state.settings.ogx_vector_store_id = ""
     respx.get("http://ogx-test:8321/v1/vector_stores").mock(
