@@ -3,11 +3,14 @@
 ``make pipeline-run`` resolves the DSPA api-server Route and an oc token
 and calls this module: it connects to the Data Science Pipelines API
 (the DSPO-created ``ds-pipeline-<pipelines.name>`` Route), finds the
-compiled ``noka-fine-tuning`` pipeline, and submits a run. The run
-itself executes in the cluster under the DSPA's own service account
-(``pipeline-runner-<pipelines.name>``); this module only submits and
-reports — progress is the OpenShift AI pipeline-run UI and the run's
-pods.
+compiled pipeline, and submits a run. The pipeline's name comes from the
+same chart values the compile baked the manifest from
+(``pipelines.pipelineName`` — read from chart/values.yaml here, so the
+trigger and the manifest cannot disagree; ``--pipeline-name`` overrides
+for ad-hoc use). The run itself executes in the cluster under the DSPA's
+own service account (``pipeline-runner-<pipelines.name>``); this module
+only submits and reports — progress is the OpenShift AI pipeline-run UI
+and the run's pods.
 
 The token needs pipeline RBAC in the target namespace (the DSPA runs
 with apiServer.enableOauth, so every request is authorized against the
@@ -20,7 +23,8 @@ from datetime import UTC, datetime
 
 from kfp.client import Client
 
-from noka_pipeline.definition import PIPELINE_DISPLAY_NAME, PIPELINE_NAME
+from noka_pipeline.compile import DEFAULT_VALUES, load_values, pipeline_name_from_values
+from noka_pipeline.definition import PIPELINE_DISPLAY_NAME
 
 
 def trigger(host: str, token: str, namespace: str, params: dict, run_name: str) -> dict:
@@ -90,9 +94,19 @@ def main(argv: list[str] | None = None) -> int:
         help="pipeline parameter override (repeatable): epochs=5,"
         " effective-batch-size=16, learning-rate=5e-5, unfreeze-rank-ratio=0.3",
     )
+    parser.add_argument(
+        "--pipeline-name",
+        default=None,
+        help="run-name prefix and compiled pipeline name (default: chart"
+        " values pipelines.pipelineName, read from chart/values.yaml — the"
+        " same source the manifest was compiled from). The submission"
+        " itself looks the pipeline up by its display name, which stays"
+        " constant regardless of this value.",
+    )
     args = parser.parse_args(argv)
 
-    run_name = f"{PIPELINE_NAME}-{datetime.now(UTC):%Y%m%d-%H%M%S}"
+    pipeline_name = args.pipeline_name or pipeline_name_from_values(load_values([DEFAULT_VALUES]))
+    run_name = f"{pipeline_name}-{datetime.now(UTC):%Y%m%d-%H%M%S}"
     result = trigger(
         host=args.host,
         token=args.token,

@@ -38,6 +38,7 @@ from noka_pipeline.definition import (
     PIPELINE_NAME,
     PipelineConfig,
     PipelineImages,
+    StepTimeouts,
     build_fine_tuning_pipeline,
 )
 
@@ -100,6 +101,28 @@ def _without_download_dir(vllm_args: list[str]) -> list[str]:
     return filtered
 
 
+def pipeline_name_from_values(values: dict) -> str:
+    """The pipeline's name (chart value ``pipelines.pipelineName``),
+    falling back to the packaged default. Shared by compile and trigger
+    so the two can never disagree on which pipeline to build/find."""
+    return (values.get("pipelines") or {}).get("pipelineName") or PIPELINE_NAME
+
+
+def _step_timeouts(pipelines_values: dict) -> StepTimeouts:
+    """Per-step wall-clock caps from ``pipelines.timeouts`` chart values,
+    each defaulting to the packaged constant when the key is absent
+    (synthetic/minimal values files need not carry the block)."""
+    raw = pipelines_values.get("timeouts") or {}
+    defaults = StepTimeouts()
+    return StepTimeouts(
+        sdg=int(raw.get("sdgSeconds", defaults.sdg)),
+        train=int(raw.get("trainSeconds", defaults.train)),
+        evals=int(raw.get("evalsSeconds", defaults.evals)),
+        endpoints=int(raw.get("endpointsSeconds", defaults.endpoints)),
+        promote=int(raw.get("promoteSeconds", defaults.promote)),
+    )
+
+
 def config_from_values(values: dict) -> PipelineConfig:
     """Build the compile-time config from (merged) chart values."""
     registry = values["global"]["imageRegistry"]
@@ -122,6 +145,11 @@ def config_from_values(values: dict) -> PipelineConfig:
     judge_model = ragas_judge.get("model", "")
     if bool(judge_url) != bool(judge_model):
         raise SystemExit("set both pipelines.ragasJudge.url and pipelines.ragasJudge.model")
+    pipelines_values = values.get("pipelines") or {}
+    # Judge gate thresholds: same values the eval Job honors
+    # (evals.job.judge.*); empty strings mean "use the gate's packaged
+    # defaults", so they map to None (the env stays unset).
+    judge_values = (values.get("evals", {}).get("job", {}) or {}).get("judge") or {}
 
     return PipelineConfig(
         images=PipelineImages(
@@ -151,6 +179,14 @@ def config_from_values(values: dict) -> PipelineConfig:
         ragas_judge_model=judge_model,
         vector_store_name=values["bff"]["ogxVectorStoreName"],
         hf_token_secret=hf_token_secret,
+        name=pipeline_name_from_values(values),
+        step_timeouts=_step_timeouts(pipelines_values),
+        endpoints_wait_seconds=float(
+            pipelines_values.get("evalEndpointsWaitSeconds")
+            or PipelineConfig.endpoints_wait_seconds
+        ),
+        judge_correctness_threshold=judge_values.get("correctnessThreshold") or None,
+        judge_refusal_threshold=judge_values.get("refusalThreshold") or None,
     )
 
 
@@ -172,16 +208,16 @@ def compile_pipeline(config: PipelineConfig, values: dict, output: Path) -> None
     The CRs carry ``NAMESPACE_PLACEHOLDER`` as their namespace: the chart
     substitutes the Helm release namespace at render time, so the
     checked-in manifest is namespace-agnostic."""
-    version_name = f"{PIPELINE_NAME}-{values['global']['imageTag']}"
+    version_name = f"{config.name}-{values['global']['imageTag']}"
     pipeline = build_fine_tuning_pipeline(config)
     Compiler().compile(
         pipeline,
         package_path=str(output),
-        pipeline_name=PIPELINE_NAME,
+        pipeline_name=config.name,
         pipeline_display_name=PIPELINE_DISPLAY_NAME,
         pipeline_parameters=pipeline_parameters(values),
         kubernetes_manifest_options=KubernetesManifestOptions(
-            pipeline_name=PIPELINE_NAME,
+            pipeline_name=config.name,
             pipeline_display_name=PIPELINE_DISPLAY_NAME,
             pipeline_version_name=version_name,
             pipeline_version_display_name=version_name,
@@ -219,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
     config = config_from_values(values)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     compile_pipeline(config, values, args.output)
-    print(f"compiled {PIPELINE_NAME} -> {args.output}")
+    print(f"compiled {config.name} -> {args.output}")
     return 0
 
 

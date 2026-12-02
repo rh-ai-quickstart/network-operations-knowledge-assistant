@@ -23,7 +23,7 @@ from noka_pipeline.compile import (
     load_values,
     pipeline_parameters,
 )
-from noka_pipeline.definition import PIPELINE_NAME
+from noka_pipeline.definition import PIPELINE_NAME, StepTimeouts
 
 
 @pytest.fixture
@@ -115,6 +115,70 @@ def test_config_from_real_chart_values(values):
     # carries the placeholder and the chart substitutes the release
     # namespace at render time.
     assert config.mlflow_workspace == NAMESPACE_PLACEHOLDER
+    # The pipeline's own identity, step deadlines, and gate thresholds
+    # are values-driven (pipelines.*, evals.job.judge.*).
+    assert config.name == "noka-fine-tuning"
+    assert config.step_timeouts == StepTimeouts()
+    assert config.endpoints_wait_seconds == 1800.0
+    assert config.judge_correctness_threshold == "0.75"
+    assert config.judge_refusal_threshold == "0.9"
+
+
+def test_config_follows_pipelines_knob_overrides():
+    """pipelines.pipelineName/timeouts/evalEndpointsWaitSeconds and the
+    judge thresholds are per-deployment knobs — a values override flows
+    into the config that gets baked."""
+    values = minimal_values(
+        pipelines={
+            "pipelineName": "acme-fine-tuning",
+            "timeouts": {
+                "sdgSeconds": 60,
+                "trainSeconds": 120,
+                "evalsSeconds": 180,
+                "endpointsSeconds": 240,
+                "promoteSeconds": 300,
+            },
+            "evalEndpointsWaitSeconds": "900",
+        },
+        evals={"job": {"judge": {"correctnessThreshold": "0.6", "refusalThreshold": ""}}},
+    )
+
+    config = config_from_values(values)
+
+    assert config.name == "acme-fine-tuning"
+    assert config.step_timeouts == StepTimeouts(
+        sdg=60, train=120, evals=180, endpoints=240, promote=300
+    )
+    assert config.endpoints_wait_seconds == 900.0
+    assert config.judge_correctness_threshold == "0.6"
+    # An empty threshold means "gate packaged default" — the env stays
+    # unset, same emptiness semantics as the eval Job's template.
+    assert config.judge_refusal_threshold is None
+
+
+def test_config_defaults_pipelines_knobs_when_values_omit_them():
+    """Minimal values files (no pipelines/judge blocks) compile with the
+    packaged defaults — the knobs are overlays, not prerequisites."""
+    config = config_from_values(minimal_values())
+
+    assert config.name == PIPELINE_NAME
+    assert config.step_timeouts == StepTimeouts()
+    assert config.endpoints_wait_seconds == 1800.0
+    assert config.judge_correctness_threshold is None
+    assert config.judge_refusal_threshold is None
+
+
+def test_makefile_pipelines_name_matches_chart_values(values):
+    """The Makefile's PIPELINES_NAME default mirrors chart values
+    pipelines.name (the ds-pipeline Route it resolves is named after
+    it). Deriving it in make would need a YAML read on every
+    invocation; this pin catches the drift instead."""
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    expected = f"PIPELINES_NAME ?= {values['pipelines']['name']}"
+    assert expected in makefile, (
+        f"Makefile PIPELINES_NAME default drifted from chart values "
+        f"pipelines.name ({values['pipelines']['name']!r})"
+    )
 
 
 def test_config_follows_a_custom_base_model():
@@ -202,6 +266,22 @@ def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
     assert "sentence-transformers/org/test-embed" in compiled
     assert "http://independent-judge/v1" in compiled
     assert "judge-model" in compiled
+
+
+def test_compile_pipeline_bakes_a_custom_pipeline_name(tmp_path: Path):
+    """pipelines.pipelineName flows end to end: the Pipeline, the
+    PipelineVersion, and the version's pipelineName reference all carry
+    the value, so the trigger (which reads the same value) finds it."""
+    values = minimal_values(pipelines={"pipelineName": "acme-fine-tuning"})
+    config = config_from_values(values)
+    output = tmp_path / "manifest.yaml"
+
+    compile_pipeline(config, values, output=output)
+
+    pipeline_doc, version_doc = yaml.safe_load_all(output.read_text(encoding="utf-8"))
+    assert pipeline_doc["metadata"]["name"] == "acme-fine-tuning"
+    assert version_doc["metadata"]["name"] == "acme-fine-tuning-test"
+    assert version_doc["spec"]["pipelineName"] == "acme-fine-tuning"
 
 
 def test_chart_template_substitutes_the_namespace_placeholder():

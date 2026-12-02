@@ -29,6 +29,9 @@ base model, teacher, serving shape, MLflow endpoints) is baked from
 chart values at COMPILE time — changing it regenerates the manifest
 (``make pipelines-compile``); how hard one run trains (epochs, batch
 size, learning rate, unfreeze ratio) is a per-run pipeline parameter.
+The pipeline's own name, the per-step wall-clock caps, and the gate
+thresholds are chart values too (``pipelines.*``, ``evals.job.judge.*``)
+— see the knob audit in this package's README.
 
 Run-scoped steps read the KFP run label through the Kubernetes Downward
 API. The kubelet expands it in command and args, including the eval step's
@@ -72,14 +75,27 @@ HF_TOKEN_SECRET = "hf-token"
 MLFLOW_CA_CONFIG_MAP = "noka-pipeline-service-ca"
 MLFLOW_CA_MOUNT_PATH = "/etc/mlflow-ca"
 
-# Step wall-clock caps (the launcher kills the pod here, failing the
-# step, instead of letting a wedged leg run forever). Mirrors the chart's
-# Job deadlines: sdg 4h (incl. the teacher wait), training 12h.
-SDG_TIMEOUT_SECONDS = 14400
-TRAIN_TIMEOUT_SECONDS = 43200
-EVALS_TIMEOUT_SECONDS = 14400
-ENDPOINTS_TIMEOUT_SECONDS = 7200
-PROMOTE_TIMEOUT_SECONDS = 1800
+# Gate-contract env names (packages/evals/src/evals/gate.py reads them;
+# no cross-package import — the pipeline image is not an evals dep).
+JUDGE_REQUIRED_ENV = "EVAL_JUDGE_REQUIRED"
+JUDGE_CORRECTNESS_THRESHOLD_ENV = "EVAL_JUDGE_CORRECTNESS_THRESHOLD"
+JUDGE_REFUSAL_THRESHOLD_ENV = "EVAL_JUDGE_REFUSAL_THRESHOLD"
+
+
+@dataclass(frozen=True)
+class StepTimeouts:
+    """Step wall-clock caps in seconds (the launcher kills the pod here,
+    failing the step, instead of letting a wedged leg run forever).
+    Defaults mirror the chart's Job deadlines: sdg 4h (incl. the teacher
+    wait), training 12h; per-deployment overrides come from the
+    ``pipelines.timeouts`` chart values via compile.py."""
+
+    sdg: int = 14400
+    train: int = 43200
+    evals: int = 14400
+    endpoints: int = 7200
+    promote: int = 1800
+
 
 # S4 client literals (the chart's noka.s4Env shape).
 S4_ENDPOINT = "http://s4:7480"
@@ -109,6 +125,8 @@ class PipelineConfig:
     model brings its own args — ``--tool-call-parser openai`` is
     gpt-oss-only). ``hf_token_secret`` names the mounted HF token Secret
     when the chart created one (values serving.hfToken), else None.
+    ``name``/``step_timeouts`` carry the chart's ``pipelines.*`` values;
+    the judge thresholds mirror ``evals.job.judge.*``.
     """
 
     images: PipelineImages
@@ -133,6 +151,16 @@ class PipelineConfig:
     gpu_tolerations: list[dict] | None = None
     endpoints_wait_seconds: float = 1800.0
     hf_token_secret: str | None = None
+    # The pipeline's own name (chart value pipelines.pipelineName; the
+    # constant is the packaged default). Baked into the manifest at
+    # compile time — renaming regenerates with `make pipelines-compile`.
+    name: str = PIPELINE_NAME
+    step_timeouts: StepTimeouts = StepTimeouts()
+    # Judge gate thresholds (chart values evals.job.judge.*). None/empty
+    # leaves them unset so the gate applies its packaged defaults — same
+    # emptiness semantics as the eval Job's template.
+    judge_correctness_threshold: str | None = None
+    judge_refusal_threshold: str | None = None
 
     def checkpoint_s3_uri(self) -> str:
         """Raw S4 prefix the TrainJob uploads to (bootstrap's sanitized
@@ -333,7 +361,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
         )
 
     @dsl.pipeline(
-        name=PIPELINE_NAME,
+        name=config.name,
         display_name=PIPELINE_DISPLAY_NAME,
         description=(
             "SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + "
@@ -369,7 +397,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                 )
             _s4_env(sdg_task, config.bucket)
             sdg_task.set_caching_options(False)
-            set_timeout(sdg_task, SDG_TIMEOUT_SECONDS)
+            set_timeout(sdg_task, config.step_timeouts.sdg)
 
             train_task = osft_train(
                 epochs=epochs,
@@ -379,13 +407,13 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             )
             train_task.set_caching_options(False)
             set_image_pull_policy(train_task, "Always")
-            set_timeout(train_task, TRAIN_TIMEOUT_SECONDS)
+            set_timeout(train_task, config.step_timeouts.train)
             train_task.after(sdg_task)
 
             up_task = eval_endpoints_up()
             up_task.set_caching_options(False)
             set_image_pull_policy(up_task, "Always")
-            set_timeout(up_task, ENDPOINTS_TIMEOUT_SECONDS)
+            set_timeout(up_task, config.step_timeouts.endpoints)
             up_task.after(train_task)
 
             evals_task = evals()
@@ -403,11 +431,28 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                 evals_task.set_env_variable("EVAL_EMBEDDING_MODEL", config.embedding_model)
             evals_task.set_env_variable("LM_EVAL_CMD", "lm_eval")
             evals_task.set_env_variable("HF_HOME", "/app/hf-cache")
+            # The judge leg is eval-Job-only so far (APPENG-7122 wired it
+            # into chart/templates/eval-job.yaml, not this pipeline): the
+            # step runs MCQ + RAGAS, so tell the gate their absence is
+            # expected and the run gates composite-only. Drop this when
+            # the judge leg lands in the pipeline.
+            evals_task.set_env_variable(JUDGE_REQUIRED_ENV, "false")
+            # Judge thresholds from chart values (evals.job.judge.*) —
+            # the same knobs the eval Job honors; inert until the judge
+            # leg runs here, wired now so the knob is honored end to end.
+            if config.judge_correctness_threshold:
+                evals_task.set_env_variable(
+                    JUDGE_CORRECTNESS_THRESHOLD_ENV, config.judge_correctness_threshold
+                )
+            if config.judge_refusal_threshold:
+                evals_task.set_env_variable(
+                    JUDGE_REFUSAL_THRESHOLD_ENV, config.judge_refusal_threshold
+                )
             _mlflow_env(evals_task, config)
             _hf_token(evals_task, config)
             evals_task.set_caching_options(False)
             set_image_pull_policy(evals_task, "Always")
-            set_timeout(evals_task, EVALS_TIMEOUT_SECONDS)
+            set_timeout(evals_task, config.step_timeouts.evals)
             evals_task.after(up_task)
 
             promote_task = promote(gate_report=evals_task.outputs["gate_report"])
@@ -415,7 +460,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             _mlflow_env(promote_task, config)
             promote_task.set_caching_options(False)
             set_image_pull_policy(promote_task, "Always")
-            set_timeout(promote_task, PROMOTE_TIMEOUT_SECONDS)
+            set_timeout(promote_task, config.step_timeouts.promote)
 
         for task in (train_task, up_task, evals_task, promote_task, teardown):
             use_field_path_as_env(task, RUN_ID_ENV, RUN_ID_FIELD)

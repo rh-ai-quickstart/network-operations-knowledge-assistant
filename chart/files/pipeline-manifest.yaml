@@ -233,6 +233,12 @@ spec:
               value: lm_eval
             - name: HF_HOME
               value: /app/hf-cache
+            - name: EVAL_JUDGE_REQUIRED
+              value: 'false'
+            - name: EVAL_JUDGE_CORRECTNESS_THRESHOLD
+              value: '0.75'
+            - name: EVAL_JUDGE_REFUSAL_THRESHOLD
+              value: '0.9'
             - name: MLFLOW_TRACKING_URI
               value: https://mlflow.redhat-ods-applications.svc:8443
             - name: MLFLOW_WORKSPACE

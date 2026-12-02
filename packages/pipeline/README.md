@@ -38,6 +38,41 @@ namespace. How hard one run trains is a **per-run pipeline parameter**:
 `epochs`, `effective_batch_size`, `learning_rate`,
 `unfreeze_rank_ratio` (defaults from the chart's `osft` block).
 
+## Knob audit (APPENG-7127)
+
+Every knob of the fine-tuning chain, and where it lives. "Helm value"
+means honored end to end: values → `config_from_values` → compiled
+manifest → chart render (a change needs `make pipelines-compile` and a
+redeploy, per the compile-time split above). "Per-run parameter" means
+settable on `make pipeline-run PIPELINE_PARAMS=...` with no recompile.
+
+| Knob | Where | Status |
+|------|-------|--------|
+| Step images (bootstrap/evals/bff/trainer/vllm) | `global.imageRegistry`, `global.imageTag`, `*.image`, `sdg.teacher.image` | Helm value |
+| Base model + serving shape (vLLM args/resources/tolerations) | `osft.baseModel` → `serving.modelId` + `llm-service.models` | Helm value |
+| Training hyperparameters (epochs, batch size, LR, unfreeze ratio) | pipeline parameters, defaults from `osft.*` | Per-run parameter |
+| S3 bucket / train-data key / raw checkpoint prefix | `bootstrap.bucket`, `osft.trainDataS3Key`, `osft.checkpointS3Prefix` | Helm value |
+| Pipeline artifact S3 prefix | `pipelines.artifactBasePath` (consumed by the DSPA, not baked) | Helm value |
+| SDG teacher URL/model, teacher wait | `sdg.teacherUrl`, `sdg.teacherModel`, `sdg.waitSeconds` | Helm value |
+| MLflow tracking URL / experiment | `mlflow.trackingUrl`, `evals.job.experimentName` | Helm value |
+| MLflow workspace (namespace) | release namespace, substituted at render time | Deploy-time (the placeholder pattern) |
+| HF token Secret | `serving.hfToken` | Helm value |
+| Vector store name | `bff.ogxVectorStoreName` | Helm value |
+| Eval-endpoints readiness wait | `pipelines.evalEndpointsWaitSeconds` | Helm value (promoted by APPENG-7127) |
+| Step wall-clock caps (sdg/train/evals/endpoints/promote) | `pipelines.timeouts.*Seconds` | Helm value (promoted by APPENG-7127) |
+| Pipeline's own name | `pipelines.pipelineName` (compile bakes it; `make pipeline-run` resolves the same value) | Helm value (promoted by APPENG-7127) |
+| Judge gate thresholds | `evals.job.judge.correctnessThreshold` / `.refusalThreshold` | Helm value (wired into the pipeline evals step by APPENG-7127) |
+| `noka-tuned-llm` bridge Service URL | constant in `definition.py` + `bootstrap.eval_endpoints` | Intentionally constant: an internal contract between two chart-owned components; both sides rename together or not at all |
+| `s4-credentials` / `hf-token` / `openshift-service-ca.crt` object names | constants in `definition.py` | Intentionally constant: chart-rendered object names (internal contract) |
+| S4 endpoint/transport (`http://s4:7480`, insecure) | constants in `definition.py` + `noka.s4Env` helper | Intentionally constant chart-wide literal (the S4 subchart's `fullnameOverride`); promoting it is a whole-chart change, not fine-tuning-specific |
+| Run-scoped names (per-run BFF, checkpoint `pipeline-<runId>`) | kfp launcher placeholders in args | Run-time by construction (launcher substitutes `{{$.pipeline_job_uuid}}`) |
+| `PIPELINES_NAME` / `NAMESPACE` / `HELM_RELEASE` (Makefile) | `?=` defaults in the Makefile | Make-level: `PIPELINES_NAME` mirrors `pipelines.name` and is pinned to it by `test_compile.py` (deriving it in make would need a YAML read on every invocation); `NAMESPACE`/`HELM_RELEASE` are deploy inputs with no chart counterpart |
+
+Known remaining gap: the judge leg (APPENG-7122) runs in the eval Job
+but not in this pipeline — the evals step runs MCQ + RAGAS and sets
+`EVAL_JUDGE_REQUIRED=false` so its runs gate composite-only. The judge
+threshold values above are wired but inert until that leg lands here.
+
 ## Make targets
 
 ```sh

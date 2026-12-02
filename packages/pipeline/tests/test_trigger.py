@@ -9,6 +9,7 @@ class StubClient:
     """Records the submission; stands in for kfp.Client."""
 
     submitted: dict = {}
+    looked_up: str = ""
     pipeline_id = "existing-pipeline-id"
 
     def __init__(self, host, existing_token, verify_ssl):
@@ -17,6 +18,7 @@ class StubClient:
     def get_pipeline_id(self, name, *, namespace):
         assert name == trigger_module.PIPELINE_DISPLAY_NAME
         assert namespace == "noka"
+        StubClient.looked_up = name
         return self.pipeline_id
 
     def run_pipeline(self, **kwargs):
@@ -28,6 +30,7 @@ class StubClient:
 @pytest.fixture
 def stub_client(monkeypatch):
     StubClient.submitted = {}
+    StubClient.looked_up = ""
     monkeypatch.setattr(trigger_module, "Client", StubClient)
 
 
@@ -58,6 +61,38 @@ def test_trigger_submits_the_run(stub_client):
     assert StubClient.submitted["job_name"] == "noka-fine-tuning-20261201"
     assert StubClient.submitted["params"] == {"epochs": 5}
     assert "namespace" not in StubClient.submitted
+
+
+def test_main_resolves_the_pipeline_name_from_chart_values(stub_client):
+    """main() defaults the run name to chart values
+    pipelines.pipelineName — the same source the manifest was compiled
+    from — and looks the pipeline up by its (constant) display name."""
+    argv = [
+        "--host",
+        "https://ds-pipeline.example",
+        "--token",
+        "token",
+        "--namespace",
+        "noka",
+    ]
+    assert trigger_module.main(argv) == 0
+    assert StubClient.looked_up == trigger_module.PIPELINE_DISPLAY_NAME
+    assert StubClient.submitted["job_name"].startswith("noka-fine-tuning-")
+
+
+def test_main_pipeline_name_flag_overrides_the_values(stub_client):
+    argv = [
+        "--host",
+        "https://ds-pipeline.example",
+        "--token",
+        "token",
+        "--namespace",
+        "noka",
+        "--pipeline-name",
+        "acme-fine-tuning",
+    ]
+    assert trigger_module.main(argv) == 0
+    assert StubClient.submitted["job_name"].startswith("acme-fine-tuning-")
 
 
 def test_trigger_passes_none_when_no_params(stub_client):
