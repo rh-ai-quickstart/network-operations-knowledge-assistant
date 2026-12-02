@@ -304,7 +304,8 @@ def _metrics_by_name(run: dict) -> dict[str, float]:
 def gate_inputs_from_metrics(
     metrics: dict[str, float],
     require_judge: bool = True,
-) -> tuple[float, dict[str, float], dict[str, float] | None]:
+    require_composite: bool = True,
+) -> tuple[float | None, dict[str, float], dict[str, float] | None]:
     """Split a flat MLflow metric dict into composite-gate inputs.
 
     Metric names may carry a task/provider prefix (EvalHub jobs log
@@ -325,14 +326,20 @@ def gate_inputs_from_metrics(
     (``judge_scores`` is None); partially present gating metrics still
     error. ``judge/contrast`` is carried through when present
     (report-only) — its absence is not an error.
+
+    Composite-leg metrics (MCQ accuracy, RAGAS) are likewise required by
+    default. With ``require_composite=False`` (the chart's mcq/ragas
+    toggles — a judge-only smoke run) absent legs read back as ``None`` /
+    ``{}`` so the caller can gate judge-only; what is present is still
+    read and conflicting duplicates still error.
     """
-    accuracy = _mcq_accuracy(metrics)
-    ragas_scores = _ragas_scores(metrics)
+    accuracy = _mcq_accuracy(metrics, required=require_composite)
+    ragas_scores = _ragas_scores(metrics, required=require_composite)
     judge_scores = _judge_scores(metrics, required=require_judge)
     return accuracy, ragas_scores, judge_scores
 
 
-def _mcq_accuracy(metrics: dict[str, float]) -> float:
+def _mcq_accuracy(metrics: dict[str, float], required: bool = True) -> float | None:
     """Mean MCQ accuracy across tasks, one accuracy per task."""
     per_task: dict[str, tuple[int, float]] = {}
     for name, value in metrics.items():
@@ -344,13 +351,15 @@ def _mcq_accuracy(metrics: dict[str, float]) -> float:
         if current is None or rank < current[0]:
             per_task[task] = (rank, value)
     if not per_task:
+        if not required:
+            return None
         raise MlflowResultsError(
             f"metrics contain no MCQ accuracy (looked for {LM_EVAL_ACC_KEYS}): {sorted(metrics)}"
         )
     return sum(value for _, value in per_task.values()) / len(per_task)
 
 
-def _ragas_scores(metrics: dict[str, float]) -> dict[str, float]:
+def _ragas_scores(metrics: dict[str, float], required: bool = True) -> dict[str, float]:
     """RAGAS scores by bare metric name; conflicting duplicates are an error."""
     scores: dict[str, float] = {}
     for name, value in metrics.items():
@@ -363,7 +372,7 @@ def _ragas_scores(metrics: dict[str, float]) -> dict[str, float]:
                 f"{scores[bare_name]} and {value} (from {name!r})"
             )
         scores[bare_name] = value
-    if not scores:
+    if not scores and required:
         raise MlflowResultsError(
             f"metrics contain no RAGAS scores (looked for {RAGAS_METRICS}): {sorted(metrics)}"
         )

@@ -32,7 +32,9 @@ LM_EVAL_AGGREGATION_SUFFIX = ",none"
 
 
 def gate_metrics_from_files(
-    lm_eval_path: str, ragas_path: str, judge_path: str | None = None
+    lm_eval_path: str | None,
+    ragas_path: str | None,
+    judge_path: str | None = None,
 ) -> dict[str, float]:
     """Flatten lm-eval + RAGAS + judge result JSONs into the gate's MLflow metrics.
 
@@ -45,33 +47,43 @@ def gate_metrics_from_files(
     names may not contain a comma — the server rejects log-batch requests
     carrying one); the read side matches the bare key after the last ``/``,
     so ``telecom_qa/acc`` still reads back.
+
+    Each leg's file is optional (None = that leg did not run — the
+    in-cluster job passes only the files of enabled legs, e.g. a
+    judge-only run); at least one file is required.
     """
-    with open(lm_eval_path, encoding="utf-8") as handle:
-        results = json.load(handle)
-    task_results = results.get("results", {}) if isinstance(results, dict) else None
-    if not isinstance(task_results, dict):
-        # A non-object results JSON (e.g. a bare list) would otherwise die
-        # in AttributeError — outside the CLI's ERROR + exit-1 contract.
-        raise ValueError("lm-eval results JSON must be an object with a 'results' object")
+    if lm_eval_path is None and ragas_path is None and judge_path is None:
+        raise ValueError("at least one results file is required (none of the eval legs ran?)")
     metrics: dict[str, float] = {}
-    for task, task_metrics in task_results.items():
-        for key in LM_EVAL_ACC_KEYS:
-            if key in task_metrics:
-                value = task_metrics[key]
-                if value is None:
-                    # Names the task and key: with TypeError in main's
-                    # tuple this would otherwise surface as an opaque
-                    # float() error the operator cannot act on.
-                    raise ValueError(f"lm-eval metric {task}/{key} is null — no score was produced")
-                metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = float(value)
-                break
-        else:
-            raise ValueError(f"no accuracy metric found in task results: {task_metrics}")
-    if not metrics:
-        raise ValueError("lm-eval results contain no tasks")
-    metrics.update(
-        {f"ragas/{name}": value for name, value in load_ragas_scores(ragas_path).items()}
-    )
+    if lm_eval_path is not None:
+        with open(lm_eval_path, encoding="utf-8") as handle:
+            results = json.load(handle)
+        task_results = results.get("results", {}) if isinstance(results, dict) else None
+        if not isinstance(task_results, dict):
+            # A non-object results JSON (e.g. a bare list) would otherwise die
+            # in AttributeError — outside the CLI's ERROR + exit-1 contract.
+            raise ValueError("lm-eval results JSON must be an object with a 'results' object")
+        for task, task_metrics in task_results.items():
+            for key in LM_EVAL_ACC_KEYS:
+                if key in task_metrics:
+                    value = task_metrics[key]
+                    if value is None:
+                        # Names the task and key: with TypeError in main's
+                        # tuple this would otherwise surface as an opaque
+                        # float() error the operator cannot act on.
+                        raise ValueError(
+                            f"lm-eval metric {task}/{key} is null — no score was produced"
+                        )
+                    metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = float(value)
+                    break
+            else:
+                raise ValueError(f"no accuracy metric found in task results: {task_metrics}")
+        if not metrics:
+            raise ValueError("lm-eval results contain no tasks")
+    if ragas_path is not None:
+        metrics.update(
+            {f"ragas/{name}": value for name, value in load_ragas_scores(ragas_path).items()}
+        )
     if judge_path:
         metrics.update(
             {f"judge/{name}": value for name, value in load_judge_scores(judge_path).items()}
@@ -81,8 +93,16 @@ def gate_metrics_from_files(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lm-eval", required=True, help="lm-eval results JSON path (tuned leg)")
-    parser.add_argument("--ragas", required=True, help="RAGAS scores JSON path")
+    parser.add_argument(
+        "--lm-eval",
+        default=None,
+        help="lm-eval results JSON path (tuned leg; omit when the MCQ leg is disabled)",
+    )
+    parser.add_argument(
+        "--ragas",
+        default=None,
+        help="RAGAS scores JSON path (omit when the RAGAS leg is disabled)",
+    )
     parser.add_argument(
         "--judge",
         default=None,

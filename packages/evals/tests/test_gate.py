@@ -17,6 +17,7 @@ def clean_threshold_env(monkeypatch):
         "EVAL_JUDGE_CORRECTNESS_THRESHOLD",
         "EVAL_JUDGE_REFUSAL_THRESHOLD",
         "EVAL_JUDGE_REQUIRED",
+        "EVAL_COMPOSITE_REQUIRED",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -186,6 +187,40 @@ def test_file_mode_requires_ragas_with_lm_eval(result_files):
         gate.main(["--lm-eval", str(lm_eval)])
 
 
+def test_file_mode_requires_lm_eval_with_ragas(result_files):
+    _, ragas, _ = result_files
+    with pytest.raises(SystemExit):
+        gate.main(["--ragas", str(ragas)])
+
+
+def test_file_mode_requires_at_least_one_input(result_files):
+    with pytest.raises(SystemExit):
+        gate.main([])
+
+
+def test_file_mode_judge_only_passes(result_files, tmp_path):
+    # Judge-only gate (composite legs skipped): --judge alone, the same
+    # verdict a judge-only in-cluster run gets.
+    _, _, report = result_files
+    code = gate.main(["--judge", str(judge_file(tmp_path)), "--output", str(report)])
+    body = json.loads(report.read_text())
+    assert code == 0
+    assert body["passed"] is True
+    assert body["gate_mode"] == "judge-only"
+    assert "composite" not in body
+
+
+def test_file_mode_judge_only_fails_on_low_refusal(result_files, tmp_path):
+    _, _, report = result_files
+    code = gate.main(
+        ["--judge", str(judge_file(tmp_path, refusal=0.5)), "--output", str(report)]
+    )
+    body = json.loads(report.read_text())
+    assert code == 1
+    assert body["passed"] is False
+    assert body["judge"]["refusal"] == pytest.approx(0.5)
+
+
 def test_experiment_mode_reads_latest_mlflow_run(result_files, monkeypatch):
     _, _, report = result_files
     monkeypatch.setattr(
@@ -300,6 +335,77 @@ def test_experiment_mode_judge_not_required_gates_composite_only(result_files, m
     assert code == 0
     assert body["passed"] is True
     assert "judge" not in body  # legacy composite-only report shape
+
+
+def test_experiment_mode_judge_only_run_gates_on_judge_thresholds(result_files, monkeypatch):
+    # The eval Job's composite legs off (judge-only smoke run): it sets
+    # EVAL_COMPOSITE_REQUIRED=false, so its own run gates on the judge
+    # thresholds alone instead of fail-closing on the missing MCQ/RAGAS
+    # metrics.
+    _, _, report = result_files
+    monkeypatch.setenv("EVAL_COMPOSITE_REQUIRED", "false")
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client(PASSING_JUDGE)(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    body = json.loads(report.read_text())
+    assert code == 0
+    assert body["passed"] is True
+    assert body["gate_mode"] == "judge-only"
+    assert "composite" not in body
+
+
+def test_experiment_mode_judge_only_ignores_partial_composite_metrics(result_files, monkeypatch):
+    # One composite leg ran (MCQ), the other skipped: a partial composite
+    # is not a verdict — the judge thresholds alone gate.
+    _, _, report = result_files
+    monkeypatch.setenv("EVAL_COMPOSITE_REQUIRED", "false")
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client({"acc": 0.8, **PASSING_JUDGE})(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    body = json.loads(report.read_text())
+    assert code == 0
+    assert body["gate_mode"] == "judge-only"
+    assert "composite" not in body
+
+
+def test_experiment_mode_composite_required_missing_ragas_errors(result_files, monkeypatch, capsys):
+    # Fail-closed default: a run missing composite-leg metrics (here
+    # RAGAS) is broken, not judge-only — only the Job's explicit
+    # EVAL_COMPOSITE_REQUIRED=false relaxes that.
+    _, _, report = result_files
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client({"acc": 0.8, **PASSING_JUDGE})(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr and "RAGAS" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_experiment_mode_no_gate_inputs_fails_closed(result_files, monkeypatch, capsys):
+    # Both required envs overridden false and the run carries nothing to
+    # score: a gate with no inputs must not pass by silence.
+    _, _, report = result_files
+    monkeypatch.setenv("EVAL_JUDGE_REQUIRED", "false")
+    monkeypatch.setenv("EVAL_COMPOSITE_REQUIRED", "false")
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client({})(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: no gate inputs" in stderr
 
 
 def test_experiment_mode_mlflow_errors_print_error_not_a_traceback(

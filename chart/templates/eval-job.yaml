@@ -5,6 +5,9 @@
 {{- if not .Values.evals.job.runId }}
 {{- fail "evals.job.runId must be set when evals.job.enabled=true (it names the Job, so every run needs a fresh id — make evals-in-cluster bumps it)" }}
 {{- end }}
+{{- if and (not (and .Values.evals.job.mcq.enabled .Values.evals.job.ragas.enabled)) (not .Values.evals.job.judge.enabled) }}
+{{- fail "evals.job: the composite gate needs both mcq.enabled and ragas.enabled; with either disabled, judge.enabled must be true (judge-only gating — a run gating on nothing would pass by silence)" }}
+{{- end }}
 # In-cluster eval runner (APPENG-7099): the lm-eval and RAGAS legs run
 # here against in-cluster endpoints — the model-server Service and the
 # BFF Service directly, no CI port-forward. The Job then logs the gating
@@ -87,14 +90,18 @@ spec:
               )
               sys.exit(1)
               '
+              {{- if .Values.evals.job.mcq.enabled }}
               echo "== lm-eval (telecom MCQ) =="
               BASE_URL="$MODEL_URL" MODEL_NAME="$MODEL_NAME" \
                 OUTPUT_DIR=eval-results/lm-eval-tuned ./run_lm_eval.sh
+              {{- end }}
+              {{- if .Values.evals.job.ragas.enabled }}
               echo "== RAGAS (RAG quality) =="
               evals-ragas \
                 --bff-url "$BFF_URL" \
                 --questions /app/fixtures/noc_questions.jsonl \
                 --output eval-results/ragas.json
+              {{- end }}
               {{- if .Values.evals.job.judge.enabled }}
               echo "== Judge (correctness + refusal + contrast) =="
               # Third eval leg (APPENG-7122): grades BFF answers against
@@ -111,8 +118,12 @@ spec:
               {{- end }}
               echo "== Log gating metrics to MLflow =="
               evals-mlflow-log \
+                {{- if .Values.evals.job.mcq.enabled }}
                 --lm-eval eval-results/lm-eval-tuned/results.json \
+                {{- end }}
+                {{- if .Values.evals.job.ragas.enabled }}
                 --ragas eval-results/ragas.json \
+                {{- end }}
                 {{- if .Values.evals.job.judge.enabled }}
                 --judge eval-results/judge.json \
                 {{- end }}
@@ -201,6 +212,13 @@ spec:
             - name: EVAL_JUDGE_REQUIRED
               value: "false"
             {{- end }}
+            # Composite legs: both MCQ and RAGAS must run for the
+            # composite gate. When either is skipped the run gates
+            # judge-only, and this env tells the gate that the absent
+            # MCQ/RAGAS metrics are expected (without it, the gate
+            # fail-closes on any run lacking them).
+            - name: EVAL_COMPOSITE_REQUIRED
+              value: {{ ternary "true" "false" (and .Values.evals.job.mcq.enabled .Values.evals.job.ragas.enabled) | quote }}
             # Per-read-gap timeout for the BFF stream in pairs.py; see
             # evals.job.requestTimeoutSeconds in values.yaml.
             - name: REQUEST_TIMEOUT_SECONDS

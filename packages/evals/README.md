@@ -126,7 +126,9 @@ without it the verdict falls back to the composite-only gate for local
 use; the in-cluster Job always passes it, and the MLflow mode below
 **requires** judge metrics (a run without them predates the judge leg and
 must not gate as a pass — unless `EVAL_JUDGE_REQUIRED=false`, which the
-Job sets itself when the judge toggle is off).
+Job sets itself when the judge toggle is off). Passing only `--judge`
+(no `--lm-eval`/`--ragas`) is the judge-only verdict — the same gate a
+judge-only in-cluster run gets.
 
 ### In-cluster mode (the nightly path)
 
@@ -135,6 +137,9 @@ make evals-in-cluster            # triggers the Job and waits for it
 make evals-in-cluster EVAL_JUDGE_ENABLED=false   # composite-only gate
 make evals-in-cluster EVAL_JUDGE_URL=https://judge.example.com/v1 \
                      EVAL_JUDGE_MODEL=qwen3-32b EVAL_JUDGE_API_KEY=...
+make evals-in-cluster EVAL_MCQ_ENABLED=false EVAL_RAGAS_ENABLED=false \
+                     EVAL_JUDGE_URL=... EVAL_JUDGE_MODEL=... EVAL_JUDGE_API_KEY=...
+                                 # judge-only smoke run (external judge)
 ```
 
 `EVAL_JUDGE_ENABLED=false` (chart value `evals.job.judge.enabled=false`)
@@ -146,6 +151,20 @@ time. `EVAL_JUDGE_URL` / `EVAL_JUDGE_MODEL` / `EVAL_JUDGE_API_KEY`
 (chart `evals.job.judge.url` / `.model` / `.apiKey`) point the judge at
 an external endpoint instead of self-judging; the script always pins
 all four values so a previous run's overrides cannot stick via
+`--reuse-values`.
+
+`EVAL_MCQ_ENABLED=false` / `EVAL_RAGAS_ENABLED=false` (chart
+`evals.job.mcq.enabled` / `ragas.enabled`) skip a composite leg. With
+either off there is no composite to gate on, so the run gates
+**judge-only** — the verdict is the judge thresholds alone, the report
+carries no composite (and promote-checkpoint refuses it: a smoke run
+must never promote), and the Job sets `EVAL_COMPOSITE_REQUIRED=false`
+so the gate does not fail-close on the absent MCQ/RAGAS metrics. Both
+off plus an external judge is the fast way to smoke-test the judge leg
+(~110 chats + 110 judge calls, no MCQ/RAGAS). The chart refuses to
+render with a composite leg off *and* the judge off — nothing would
+gate. The script pins these toggles like the judge ones, so a
+judge-only run cannot leak into the next full run via
 `--reuse-values`.
 
 The Job is rendered by `chart/templates/eval-job.yaml` (values

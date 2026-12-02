@@ -23,6 +23,12 @@ disabled (chart value evals.job.judge.enabled=false) so its own runs gate
 composite-only. Both thresholds are overridable via
 EVAL_JUDGE_CORRECTNESS_THRESHOLD / EVAL_JUDGE_REFUSAL_THRESHOLD (e.g.
 per-deployment .env HELM_SET overrides).
+
+Judge-only runs (chart evals.job.mcq.enabled / ragas.enabled off — a
+judge-leg smoke test) set EVAL_COMPOSITE_REQUIRED=false: the verdict is
+the judge thresholds alone and the report carries no composite (and so
+never promotes a checkpoint). In file mode the same gate is
+``evals-gate --judge results.json`` without the composite files.
 """
 
 import argparse
@@ -34,6 +40,7 @@ from evals.composite import (
     JUDGE_CORRECTNESS_THRESHOLD,
     JUDGE_REFUSAL_THRESHOLD,
     composite_score,
+    judge_only_score,
     load_judge_scores,
     load_lm_eval_accuracy,
     load_ragas_scores,
@@ -43,12 +50,13 @@ from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError, gate_inp
 CORRECTNESS_THRESHOLD_ENV = "EVAL_JUDGE_CORRECTNESS_THRESHOLD"
 REFUSAL_THRESHOLD_ENV = "EVAL_JUDGE_REFUSAL_THRESHOLD"
 JUDGE_REQUIRED_ENV = "EVAL_JUDGE_REQUIRED"
+COMPOSITE_REQUIRED_ENV = "EVAL_COMPOSITE_REQUIRED"
 FALSY_ENV_VALUES = ("false", "0", "no")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument(
         "--lm-eval",
         help="lm-eval results JSON path (file mode; requires --ragas)",
@@ -96,15 +104,22 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if args.run_name:
             parser.error("--run-name applies to MLflow mode only; not valid with --lm-eval")
-        if not args.ragas:
-            parser.error("--lm-eval requires --ragas (or use --experiment)")
+        if args.lm_eval and not args.ragas:
+            parser.error("--lm-eval requires --ragas (the composite needs both legs)")
+        if args.ragas and not args.lm_eval:
+            parser.error("--ragas requires --lm-eval (the composite needs both legs)")
+        if not (args.lm_eval or args.judge):
+            parser.error(
+                "file mode needs --lm-eval + --ragas (composite gate) and/or --judge "
+                "(judge-only gate), or use --experiment"
+            )
         try:
             correctness_threshold, refusal_threshold = _thresholds_from_env()
         except ValueError as error:
             print(f"ERROR: {error}", file=sys.stderr)
             return 1
-        accuracy = load_lm_eval_accuracy(args.lm_eval)
-        ragas_scores = load_ragas_scores(args.ragas)
+        accuracy = load_lm_eval_accuracy(args.lm_eval) if args.lm_eval else None
+        ragas_scores = load_ragas_scores(args.ragas) if args.ragas else {}
         # File mode keeps --judge optional so a local composite-only check
         # stays possible; the in-cluster job always passes it.
         judge_scores = load_judge_scores(args.judge) if args.judge else None
@@ -113,13 +128,32 @@ def main(argv: list[str] | None = None) -> int:
     if thresholds_error:
         print(f"ERROR: {thresholds_error}", file=sys.stderr)
         return 1
-    report = composite_score(
-        lm_eval_accuracy=accuracy,
-        ragas_scores=ragas_scores,
-        judge_scores=judge_scores,
-        correctness_threshold=correctness_threshold,
-        refusal_threshold=refusal_threshold,
-    )
+    if accuracy is not None and ragas_scores:
+        report = composite_score(
+            lm_eval_accuracy=accuracy,
+            ragas_scores=ragas_scores,
+            judge_scores=judge_scores,
+            correctness_threshold=correctness_threshold,
+            refusal_threshold=refusal_threshold,
+        )
+    elif judge_scores is not None:
+        # Judge-only verdict: the composite legs did not run (chart
+        # evals.job.mcq/ragas disabled → the Job sets
+        # EVAL_COMPOSITE_REQUIRED=false; file mode reaches here via
+        # `evals-gate --judge ...` alone). Partial composite inputs
+        # (one leg ran) are not a verdict — the composite needs both.
+        report = judge_only_score(
+            judge_scores,
+            correctness_threshold=correctness_threshold,
+            refusal_threshold=refusal_threshold,
+        )
+    else:
+        # Fail-closed backstop: MLflow mode raises earlier when required
+        # metrics are missing, and file mode's argparse guards land here
+        # only with both required envs overridden false — a run that
+        # gates on nothing must not pass by silence.
+        print("ERROR: no gate inputs — no composite metrics and no judge metrics", file=sys.stderr)
+        return 1
     if args.experiment:
         source = f"{args.experiment}/{args.run_name}" if args.run_name else args.experiment
     else:
@@ -169,10 +203,14 @@ def _thresholds_error(correctness_threshold: float, refusal_threshold: float) ->
 
 def _mlflow_inputs(
     experiment: str, run_name: str | None
-) -> tuple[float, dict[str, float], dict[str, float] | None]:
+) -> tuple[float | None, dict[str, float], dict[str, float] | None]:
     with MlflowEvalsClient.from_env() as client:
         metrics = client.latest_run_metrics(experiment, run_name=run_name)
-    return gate_inputs_from_metrics(metrics, require_judge=_judge_required())
+    return gate_inputs_from_metrics(
+        metrics,
+        require_judge=_judge_required(),
+        require_composite=_composite_required(),
+    )
 
 
 def _judge_required() -> bool:
@@ -182,6 +220,17 @@ def _judge_required() -> bool:
     off, so its own composite-only runs gate instead of fail-closing.
     """
     return os.environ.get(JUDGE_REQUIRED_ENV, "").lower() not in FALSY_ENV_VALUES
+
+
+def _composite_required() -> bool:
+    """Whether MLflow-mode runs must carry composite-leg metrics (default: yes).
+
+    The eval Job sets EVAL_COMPOSITE_REQUIRED=false when either composite
+    leg is skipped (chart evals.job.mcq.enabled / ragas.enabled), so its
+    own judge-only runs gate on the judge thresholds instead of
+    fail-closing on the absent MCQ/RAGAS metrics.
+    """
+    return os.environ.get(COMPOSITE_REQUIRED_ENV, "").lower() not in FALSY_ENV_VALUES
 
 
 if __name__ == "__main__":

@@ -61,6 +61,44 @@ def composite_score(
     }
     if judge_scores is None:
         return report
+    judge_block, judge_passed = _judge_block(judge_scores, correctness_threshold, refusal_threshold)
+    report["judge"] = judge_block
+    report["passed"] = report["passed"] and judge_passed
+    return report
+
+
+def judge_only_score(
+    judge_scores: dict[str, float],
+    correctness_threshold: float = JUDGE_CORRECTNESS_THRESHOLD,
+    refusal_threshold: float = JUDGE_REFUSAL_THRESHOLD,
+) -> dict:
+    """Judge-only gate report: the composite legs did not run.
+
+    ``evals.job.mcq.enabled`` / ``evals.job.ragas.enabled`` off (a
+    judge-leg smoke test) leaves no composite to compute, so the verdict
+    is the judge thresholds alone. The report deliberately carries no
+    ``composite`` key: promote-checkpoint treats that as a refused
+    promotion — correct for a smoke run, which must never promote.
+    """
+    judge_block, judge_passed = _judge_block(judge_scores, correctness_threshold, refusal_threshold)
+    return {
+        "metrics": {
+            f"judge_{name}": judge_scores[name]
+            for name in (*JUDGE_GATING_METRICS, "contrast")
+            if name in judge_scores
+        },
+        "judge": judge_block,
+        "gate_mode": "judge-only",
+        "passed": judge_passed,
+    }
+
+
+def _judge_block(
+    judge_scores: dict[str, float],
+    correctness_threshold: float,
+    refusal_threshold: float,
+) -> tuple[dict, bool]:
+    """Judge metrics + thresholds report block, and its pass verdict."""
     thresholds = {"correctness": correctness_threshold, "refusal": refusal_threshold}
     missing = [name for name in JUDGE_GATING_METRICS if name not in judge_scores]
     if missing:
@@ -71,11 +109,8 @@ def composite_score(
     # Contrast is optional on read: report it when present, never gate on it.
     if "contrast" in judge_scores:
         judge_block["contrast"] = judge_scores["contrast"]
-    report["judge"] = judge_block
-    report["passed"] = report["passed"] and all(
-        judge_scores[name] >= thresholds[name] for name in JUDGE_GATING_METRICS
-    )
-    return report
+    passed = all(judge_scores[name] >= thresholds[name] for name in JUDGE_GATING_METRICS)
+    return judge_block, passed
 
 
 def load_lm_eval_accuracy(results_path: str) -> float:

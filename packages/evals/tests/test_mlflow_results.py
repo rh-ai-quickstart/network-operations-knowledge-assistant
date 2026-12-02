@@ -393,6 +393,29 @@ def test_gate_inputs_from_metrics_requires_ragas():
         gate_inputs_from_metrics({"acc": 1.0, **JUDGE_METRICS})
 
 
+def test_gate_inputs_composite_not_required_reads_missing_legs_as_empty():
+    # Judge-only run (the Job's mcq/ragas toggles off → it sets
+    # EVAL_COMPOSITE_REQUIRED=false): absent composite metrics read back
+    # as None/{} so the caller gates judge-only.
+    accuracy, ragas, judge = gate_inputs_from_metrics(
+        JUDGE_METRICS, require_composite=False
+    )
+    assert accuracy is None
+    assert ragas == {}
+    assert judge == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}
+
+
+def test_gate_inputs_composite_not_required_still_reads_partial_legs():
+    # One composite leg ran: its metrics still read through (conflicting
+    # duplicates still error) — the caller decides a partial composite
+    # is not a verdict.
+    accuracy, ragas, _ = gate_inputs_from_metrics(
+        {"acc": 0.8, **JUDGE_METRICS}, require_composite=False
+    )
+    assert accuracy == 0.8
+    assert ragas == {}
+
+
 def test_gate_inputs_from_metrics_requires_judge_scores():
     # Fail-closed: a run without judge metrics predates the judge leg
     # (or its judge step failed) and must not gate as if it had passed.

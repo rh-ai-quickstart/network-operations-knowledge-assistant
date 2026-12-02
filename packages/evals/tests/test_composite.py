@@ -11,6 +11,7 @@ from evals.composite import (
     PASS_THRESHOLD,
     RAGAS_METRICS,
     composite_score,
+    judge_only_score,
     load_judge_scores,
     load_lm_eval_accuracy,
     load_ragas_scores,
@@ -106,6 +107,51 @@ def test_composite_judge_missing_gating_metric_raises():
         composite_score(
             lm_eval_accuracy=0.8, ragas_scores=perfect_ragas(), judge_scores={"refusal": 1.0}
         )
+
+
+def test_judge_only_passes_when_thresholds_clear():
+    # Judge-only verdict (composite legs skipped): the judge thresholds
+    # alone decide, and the report never carries a composite —
+    # promote-checkpoint must refuse it (a smoke run must not promote).
+    report = judge_only_score(perfect_judge())
+    assert report["passed"] is True
+    assert "composite" not in report
+    assert report["gate_mode"] == "judge-only"
+    assert report["judge"]["correctness"] == 1.0
+    assert report["metrics"] == {
+        "judge_correctness": 1.0,
+        "judge_refusal": 1.0,
+        "judge_contrast": 1.0,
+    }
+
+
+def test_judge_only_fails_when_correctness_below_threshold():
+    judge = dict(perfect_judge(), correctness=JUDGE_CORRECTNESS_THRESHOLD - 0.01)
+    assert judge_only_score(judge)["passed"] is False
+
+
+def test_judge_only_fails_when_refusal_below_threshold():
+    judge = dict(perfect_judge(), refusal=JUDGE_REFUSAL_THRESHOLD - 0.01)
+    assert judge_only_score(judge)["passed"] is False
+
+
+def test_judge_only_thresholds_are_injectable():
+    judge = dict(perfect_judge(), refusal=0.85)
+    report = judge_only_score(judge, refusal_threshold=0.80)
+    assert report["passed"] is True
+    assert report["judge"]["thresholds"]["refusal"] == 0.80
+
+
+def test_judge_only_contrast_does_not_gate():
+    judge = dict(perfect_judge(), contrast=0.0)
+    report = judge_only_score(judge)
+    assert report["passed"] is True
+    assert report["judge"]["contrast"] == 0.0
+
+
+def test_judge_only_missing_gating_metric_raises():
+    with pytest.raises(ValueError, match="missing"):
+        judge_only_score({"correctness": 1.0})
 
 
 def test_load_judge_scores_reads_gating_and_contrast(tmp_path: Path):

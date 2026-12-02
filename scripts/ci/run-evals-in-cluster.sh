@@ -13,6 +13,9 @@
 #   - NAMESPACE (required), HELM_RELEASE (default: noka)
 #   - EVAL_JOB_WAIT (default: 125m; accepted suffixes s/m/h, bare = seconds)
 #     — max wall-clock wait for the Job
+#   - EVAL_MCQ_ENABLED / EVAL_RAGAS_ENABLED (default: true) — false skips
+#     that composite leg; with either off the run gates judge-only (the
+#     judge leg must stay enabled). Both off = judge-only smoke run.
 #   - EVAL_JUDGE_ENABLED (default: true) — false skips the judge leg;
 #     the run gates composite-only and takes roughly half the time
 #   - EVAL_JUDGE_URL / EVAL_JUDGE_MODEL / EVAL_JUDGE_API_KEY
@@ -99,19 +102,28 @@ hf_token_flags=()
 if [ -n "${HF_TOKEN:-}" ]; then
 	hf_token_flags=(--set "serving.hfToken=$HF_TOKEN")
 fi
-# Judge toggle: always pin it explicitly — the upgrade uses
+# Leg toggles: always pin them explicitly — the upgrade uses
 # --reuse-values, so a disable from a previous run would otherwise
-# stick. Anything but an explicit "false" runs the judge leg (the
-# chart's own default).
-judge_enabled=true
-if [ "${EVAL_JUDGE_ENABLED:-true}" = "false" ]; then
-	judge_enabled=false
-fi
+# stick. Anything but an explicit "false" runs the leg (the chart's own
+# default). The chart refuses to render when a composite leg is off but
+# the judge leg is too (nothing would gate).
+leg_enabled() { # explicit "false" -> false, anything else (incl. unset) -> true
+	if [ "$1" = "false" ]; then
+		echo false
+	else
+		echo true
+	fi
+}
+mcq_enabled=$(leg_enabled "${EVAL_MCQ_ENABLED:-true}")
+ragas_enabled=$(leg_enabled "${EVAL_RAGAS_ENABLED:-true}")
+judge_enabled=$(leg_enabled "${EVAL_JUDGE_ENABLED:-true}")
 # Judge endpoint overrides: same always-pinned treatment (a URL set
 # once must not stick to later runs), and --set-string so values with
 # dots/colons (URLs) or secret characters (API keys) reach helm
 # verbatim. The API key travels through --set exactly like HF_TOKEN.
 judge_flags=(
+	--set "evals.job.mcq.enabled=$mcq_enabled"
+	--set "evals.job.ragas.enabled=$ragas_enabled"
 	--set "evals.job.judge.enabled=$judge_enabled"
 	--set-string "evals.job.judge.url=${EVAL_JUDGE_URL:-}"
 	--set-string "evals.job.judge.model=${EVAL_JUDGE_MODEL:-}"

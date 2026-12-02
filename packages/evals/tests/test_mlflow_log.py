@@ -63,6 +63,27 @@ def test_gate_metrics_from_files_includes_judge_metrics(result_files, tmp_path):
     assert judge_scores == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}
 
 
+def test_gate_metrics_from_files_judge_only(tmp_path):
+    # A judge-only in-cluster run passes only the judge file (the MCQ and
+    # RAGAS legs are disabled): the logged run carries judge metrics only.
+    judge = tmp_path / "judge.json"
+    judge.write_text(json.dumps({"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}))
+    metrics = gate_metrics_from_files(None, None, str(judge))
+    assert metrics == {"judge/correctness": 0.9, "judge/refusal": 0.95, "judge/contrast": 0.8}
+    # Round trip in the judge-only mode the gate uses for such runs.
+    accuracy, ragas, judge_scores = gate_inputs_from_metrics(
+        metrics, require_composite=False
+    )
+    assert accuracy is None
+    assert ragas == {}
+    assert judge_scores == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}
+
+
+def test_gate_metrics_from_files_requires_at_least_one_file():
+    with pytest.raises(ValueError, match="at least one results file"):
+        gate_metrics_from_files(None, None)
+
+
 def test_gate_metrics_from_files_rejects_incomplete_judge_results(result_files, tmp_path):
     lm_eval, ragas = result_files
     judge = tmp_path / "judge.json"

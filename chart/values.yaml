@@ -447,6 +447,18 @@ evals:
     # is a safety ceiling over a fully silent stream, not the expected
     # chat duration.
     requestTimeoutSeconds: "900"
+    # -- Composite-leg toggles for the eval Job. Both on (default) = the
+    # full composite gate. Turning either off means no composite can be
+    # computed, so the run gates judge-only (the judge leg must then stay
+    # enabled — the chart refuses to render otherwise). Both off +
+    # judge on = a fast judge-leg smoke run (make evals-in-cluster
+    # EVAL_MCQ_ENABLED=false EVAL_RAGAS_ENABLED=false).
+    mcq:
+      # -- Run the telecom MCQ (lm-eval) leg in the eval Job.
+      enabled: true
+    ragas:
+      # -- Run the RAGAS (RAG quality) leg in the eval Job.
+      enabled: true
     # -- Judge leg (APPENG-7122): LLM-as-judge correctness + refusal +
     # contrast grading. url/model empty = self-judging (the judge falls
     # back to the deployed model server's endpoint); set them to point
