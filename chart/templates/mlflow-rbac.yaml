@@ -32,6 +32,28 @@ subjects:
     name: {{ .Values.mlflow.serviceAccount }}
     namespace: {{ .Release.Namespace }}
 ---
+# Experiment READS: mlflow-operator-mlflow-edit grants only
+# create/update/delete on mlflow.kubeflow.org experiments — the eval
+# job's first MLflow call is experiments/get-by-name (a GET), which the
+# server authorizes via SelfSubjectAccessReview and rejects with 403
+# PERMISSION_DENIED (verified against the live service). The
+# platform-managed view ClusterRole supplies exactly get/list on
+# experiments (plus datasets/registeredmodels reads).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Values.mlflow.serviceAccount }}-view
+  labels:
+    app: {{ .Values.mlflow.serviceAccount }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-view
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.mlflow.serviceAccount }}
+    namespace: {{ .Release.Namespace }}
+---
 # Registry READS: the platform MLflow permission-filters its (GET-only)
 # search endpoints per identity, and mlflow-operator-mlflow-edit grants
 # no read verbs on registeredmodels — without this Role those endpoints
