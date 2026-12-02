@@ -7,13 +7,20 @@ pair-building is testable without the heavy ragas dependency.
 """
 
 import json
+import os
 
 import httpx
 
 CHAT_ENDPOINT = "/api/chat"
 RETRIEVE_ENDPOINT = "/api/retrieve"
 SSE_DATA_PREFIX = "data: "
-REQUEST_TIMEOUT_SECONDS = 120.0
+# Default httpx timeout (seconds) for the BFF stream when the
+# REQUEST_TIMEOUT_SECONDS env is unset; the in-cluster eval Job sets that
+# env from .Values.evals.job.requestTimeoutSeconds. httpx applies this as
+# a per-read gap: the BFF's SSE keepalive pings (15s) keep reads flowing
+# while a CPU-served model thinks for minutes, so this is a safety
+# ceiling over a fully silent stream, not the expected chat duration.
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 900.0
 
 
 class BffClient:
@@ -21,7 +28,8 @@ class BffClient:
 
     def __init__(self, base_url: str, transport: httpx.BaseTransport | None = None) -> None:
         self._base_url = base_url.rstrip("/")
-        self._client = httpx.Client(timeout=REQUEST_TIMEOUT_SECONDS, transport=transport)
+        timeout = float(os.environ.get("REQUEST_TIMEOUT_SECONDS", DEFAULT_REQUEST_TIMEOUT_SECONDS))
+        self._client = httpx.Client(timeout=timeout, transport=transport)
 
     def chat(self, message: str) -> dict:
         """Stream one chat completion; returns {"answer", "citations", "deps"}."""

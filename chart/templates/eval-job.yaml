@@ -146,6 +146,10 @@ spec:
             # runner goes through the UI route's proxy instead).
             - name: BFF_URL
               value: http://bff:8000
+            # Per-read-gap timeout for the BFF stream in pairs.py; see
+            # evals.job.requestTimeoutSeconds in values.yaml.
+            - name: REQUEST_TIMEOUT_SECONDS
+              value: {{ .Values.evals.job.requestTimeoutSeconds | quote }}
             # The baked image has lm_eval on PATH (no uv at runtime).
             - name: LM_EVAL_CMD
               value: lm_eval

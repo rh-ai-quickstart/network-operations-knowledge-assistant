@@ -68,6 +68,18 @@ def test_retrieve_returns_context_strings():
     assert bff.retrieve("query") == ["runbook text"]
 
 
+def test_request_timeout_env_overrides_default(monkeypatch):
+    monkeypatch.setenv("REQUEST_TIMEOUT_SECONDS", "5")
+    bff = make_bff(events=[], chunks=[])
+    assert bff._client.timeout == httpx.Timeout(5.0)
+
+
+def test_request_timeout_defaults_when_env_unset(monkeypatch):
+    monkeypatch.delenv("REQUEST_TIMEOUT_SECONDS", raising=False)
+    bff = make_bff(events=[], chunks=[])
+    assert bff._client.timeout == httpx.Timeout(900.0)
+
+
 def test_build_eval_pairs_maps_fixture_fields():
     bff = make_bff(
         events=[{"type": "delta", "text": "answer text"}],

@@ -391,6 +391,13 @@ evals:
     # killed here so the Job flips to Failed. Keep make's EVAL_JOB_WAIT
     # above this (it is 125m).
     activeDeadlineSeconds: 7200
+    # -- httpx per-read-gap timeout (seconds) for the eval runner's BFF
+    # stream calls (REQUEST_TIMEOUT_SECONDS env in the Job). The BFF emits
+    # SSE keepalive pings every 15s during model generation gaps, so reads
+    # keep flowing even while a CPU-served model thinks for minutes; 900s
+    # is a safety ceiling over a fully silent stream, not the expected
+    # chat duration.
+    requestTimeoutSeconds: "900"
     resources:
       requests:
         cpu: 500m
