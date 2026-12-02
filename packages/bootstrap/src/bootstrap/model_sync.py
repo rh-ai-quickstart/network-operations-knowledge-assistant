@@ -1,12 +1,20 @@
 """Stage the served model into S4 and the platform MLflow registry.
 
-Runs as a post-install/post-upgrade hook on the GPU path. Deliberately
-decoupled from the model-cache PVC: that volume is RWO with zone-level
-node affinity (EBS CSI WaitForFirstConsumer), so a separate pod mounting
-it can be scheduled onto a node the volume is not attached to and block
-forever on Multi-Attach. Instead the snapshot is fetched from
-HuggingFace into scratch space (the predictor does the same into the
-PVC, in parallel) and uploaded to S4.
+Runs as a post-install/post-upgrade hook in two modes:
+
+- HF snapshot mode (the llm-service paths, cpu/gpu, driven by
+  MODEL_ID): the full HuggingFace repo snapshot. Deliberately
+  decoupled from the model-cache PVC: that volume is RWO with
+  zone-level node affinity (EBS CSI WaitForFirstConsumer), so a
+  separate pod mounting it can be scheduled onto a node the volume is
+  not attached to and block forever on Multi-Attach. Instead the
+  snapshot is fetched from HuggingFace into scratch space (the
+  predictor does the same into the PVC, in parallel) and uploaded to
+  S4.
+- single-file mode (the cpu-dev path, driven by MODEL_URL): the one
+  GGUF the llama-server path serves, downloaded over plain HTTP (a
+  GGUF repo holds every quant — snapshot_download would pull 100+ GB).
+  See sync_single_file_model.
 
 The S4 copy is the durable fallback and the source recorded in the
 platform MLflow model registry. The PVC remains the serving source on
@@ -17,8 +25,10 @@ manual (see README).
 import logging
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
-from bootstrap.mlflow_registry import register_model_version
+from bootstrap.artifacts import download_url
+from bootstrap.mlflow_registry import register_model_version, resolve_model_version
 from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
 
 logger = logging.getLogger(__name__)
@@ -47,15 +57,29 @@ def sync_model(
     model_id: str | None = None,
     scratch_dir: str | Path | None = None,
     downloader=None,
+    model_url: str | None = None,
+    version_resolver=None,
+    url_downloader=None,
 ) -> dict[str, str]:
-    """Mirror the model snapshot into S4 once and register it in MLflow.
+    """Mirror the model into S4 once and register it in MLflow.
 
-    Skips the HuggingFace download entirely when S4 already holds a
-    complete copy (completion marker present). Returns
-    ``{s3_url: snapshot_dir}``.
+    MODEL_URL (or the model_url argument) selects single-file mode —
+    the cpu-dev GGUF path (sync_single_file_model); without it the
+    HuggingFace snapshot path runs (MODEL_ID). The snapshot path skips
+    the download entirely when S4 already holds a complete copy
+    (completion marker present). Returns ``{s3_url: local_path}``.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
+    if model_url or os.environ.get("MODEL_URL"):
+        return sync_single_file_model(
+            settings=settings,
+            client=client,
+            model_url=model_url,
+            scratch_dir=scratch_dir,
+            version_resolver=version_resolver,
+            url_downloader=url_downloader,
+        )
     model_id = model_id or os.environ.get("MODEL_ID", DEFAULT_MODEL_ID)
     scratch_dir = Path(scratch_dir or os.environ.get("MODEL_SCRATCH_DIR", DEFAULT_SCRATCH_DIR))
     if downloader is None:
@@ -74,8 +98,71 @@ def sync_model(
         raise ModelSyncError(f"downloader returned no snapshot directory: {snapshot_dir}")
     uploaded = upload_snapshot(client, settings.bucket, prefix, snapshot_dir)
     logger.info("model sync complete: %d files at %s", len(uploaded), s3_url)
-    _register_mlflow(model_id, s3_url)
+    _register_mlflow(_snapshot_registry_name(model_id), s3_url)
     return {s3_url: str(snapshot_dir)}
+
+
+def sync_single_file_model(
+    settings: S4Settings | None = None,
+    client=None,
+    model_url: str | None = None,
+    scratch_dir: str | Path | None = None,
+    version_resolver=None,
+    url_downloader=None,
+) -> dict[str, str]:
+    """Stage the single served file (cpu-dev GGUF) into S4 and MLflow.
+
+    The cpu-dev path serves one GGUF behind an HTTP URL
+    (serving.cpu.modelUrl), not an HF repo, so it is fetched with a
+    plain HTTP download (bearer HF_TOKEN when set — the same contract
+    as the llama-server entrypoint) instead of snapshot_download. The
+    file uploads under ``s3://<bucket>/models/<name>/`` with the
+    completion marker and registers as a version of the MLflow model
+    ``<name>`` (MLFLOW_MODEL_NAME; the chart derives it from
+    serving.cpu.modelRegistry.modelName). The registry is consulted
+    first: a version already staged by another hook (the bootstrap
+    fetch-artifacts self-stage, which runs at a lower hook weight)
+    means there is nothing to do, so the two stagers never duplicate
+    work. A run that died between upload and register finds the S4
+    marker and only registers.
+    """
+    settings = settings or S4Settings.from_env()
+    client = client or s4_client(settings)
+    model_url = model_url or os.environ.get("MODEL_URL", "")
+    if not model_url:
+        raise ModelSyncError("single-file model sync requires MODEL_URL")
+    scratch_dir = Path(scratch_dir or os.environ.get("MODEL_SCRATCH_DIR", DEFAULT_SCRATCH_DIR))
+    version_resolver = version_resolver or resolve_model_version
+    url_downloader = url_downloader or download_url
+
+    name = _single_file_registry_name(model_url)
+    if _mlflow_configured():
+        version = version_resolver(name)
+        if version is not None:
+            logger.info(
+                "MLflow model %s already registered (version %s); nothing to do",
+                name,
+                version["version"],
+            )
+            return {version["source"]: "(already registered)"}
+
+    file_name = Path(urlparse(model_url).path).name
+    prefix = model_s3_prefix(name)
+    ensure_bucket(client, settings.bucket)
+    stage_dir = scratch_dir / name
+    destination = stage_dir / file_name
+    if not _s4_has_model(client, settings.bucket, prefix):
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            url_downloader(model_url, destination, os.environ.get("HF_TOKEN", ""))
+        except Exception as error:  # noqa: BLE001 - surfaced as a sync failure
+            raise ModelSyncError(f"download of {model_url} failed: {error}") from error
+        if not destination.is_file():
+            raise ModelSyncError(f"download produced no file at {destination}")
+        upload_snapshot(client, settings.bucket, prefix, stage_dir)
+    source = f"s3://{settings.bucket}/{prefix}/{file_name}"
+    _register_mlflow(name, source)
+    return {source: str(destination)}
 
 
 def model_s3_prefix(model_id: str) -> str:
@@ -142,11 +229,28 @@ def _s4_has_model(client, bucket: str, prefix: str) -> bool:
     return f"{prefix}/{COMPLETE_MARKER}" in {entry["Key"] for entry in listed}
 
 
-def _register_mlflow(model_id: str, source: str) -> None:
+def _snapshot_registry_name(model_id: str) -> str:
+    """Registration name for the snapshot path: MLFLOW_MODEL_NAME or the
+    model id's short name."""
+    return os.environ.get("MLFLOW_MODEL_NAME") or model_id.split("/")[-1]
+
+
+def _single_file_registry_name(model_url: str) -> str:
+    """Registration name for single-file mode: MLFLOW_MODEL_NAME (the
+    chart derives it from serving.cpu.modelRegistry.modelName) or, for
+    direct CLI use, the downloaded file's name."""
+    return os.environ.get("MLFLOW_MODEL_NAME") or Path(urlparse(model_url).path).stem
+
+
+def _mlflow_configured() -> bool:
+    """True when the platform MLflow connection env is set."""
+    return bool(os.environ.get("MLFLOW_TRACKING_URI") and os.environ.get("MLFLOW_WORKSPACE"))
+
+
+def _register_mlflow(name: str, source: str) -> None:
     """Register the S4 copy in the platform MLflow (no-op when unset)."""
-    if not (os.environ.get("MLFLOW_TRACKING_URI") and os.environ.get("MLFLOW_WORKSPACE")):
+    if not _mlflow_configured():
         logger.info("MLflow registration skipped (MLFLOW_TRACKING_URI/MLFLOW_WORKSPACE unset)")
         return
-    name = os.environ.get("MLFLOW_MODEL_NAME", model_id.split("/")[-1])
     version = register_model_version(name=name, source=source)
     logger.info("registered MLflow model %s version %s -> %s", name, version, source)

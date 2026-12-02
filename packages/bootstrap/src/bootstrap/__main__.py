@@ -16,7 +16,10 @@ Commands:
     run-sdg              run the SDG knowledge-tuning flows against the
                          vLLM teacher and write sdg/sdg_output.jsonl to S4
                          (VLLM_API_BASE / SDG_WAIT_SECONDS env knobs)
-    sync-model           mirror the model-cache PVC snapshot into S4 (GPU path)
+    sync-model           mirror the served model into S4 + the MLflow
+                         registry: the HF snapshot of MODEL_ID (llm-service
+                         paths) or, when MODEL_URL is set, the single GGUF
+                         it points at (cpu-dev path)
     fetch-checkpoint URI DIR
                          materialize a raw-prefix checkpoint from S4 into
                          DIR (the pipeline eval endpoint's initContainer;

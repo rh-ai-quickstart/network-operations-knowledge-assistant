@@ -83,7 +83,11 @@ serving:
     # s3:// source replaces the hardcoded S4 key, so deploys reuse the
     # staged model with no re-download. A fresh cluster with an empty
     # registry self-stages once from modelUrl (download, S4 upload,
-    # register). Set false for the plain S4/modelUrl path (CI does).
+    # register) — and the model-sync hook (templates/model-sync.yaml,
+    # APPENG-7114) stages the same GGUF under this name when that
+    # best-effort self-stage is swallowed, so registration is guaranteed
+    # rather than hoped for. Set false for the plain S4/modelUrl path
+    # (CI does).
     modelRegistry:
       enabled: true
       # -- Registered-model name for the cpu-dev-path GGUF. Empty =
@@ -413,7 +417,8 @@ mlflow:
     create: true
   # -- Registered-model name for the served LLM snapshot staged by the
   # model-sync hook; the version's source is s3://<bucket>/models/<id>.
-  # Empty = derived from serving.modelId's short name.
+  # Empty = derived from serving.modelId's short name. (The cpu-dev path
+  # registers under serving.cpu.modelRegistry.modelName instead.)
   modelName: ""
 
 # ─── In-cluster evals ───────────────────────────────────────────

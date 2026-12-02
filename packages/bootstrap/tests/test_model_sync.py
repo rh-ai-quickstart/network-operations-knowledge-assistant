@@ -3,13 +3,19 @@
 from pathlib import Path
 
 from bootstrap import model_sync
-from bootstrap.model_sync import ModelSyncError, download_snapshot, sync_model
+from bootstrap.model_sync import (
+    ModelSyncError,
+    download_snapshot,
+    sync_model,
+    sync_single_file_model,
+)
 from bootstrap.s4 import S4Settings
 
 from tests.fake_s3 import FakeS3Client
 
 BUCKET = "test-bucket"
 MODEL_ID = "openai/gpt-oss-20b"
+GGUF_URL = "https://example.com/mirror/gemma-2-2b-it-q4_k_m.gguf"
 
 
 def make_settings() -> S4Settings:
@@ -47,6 +53,24 @@ def make_downloader(tmp_path: Path, calls: list[str]):
     return download
 
 
+def make_url_downloader(calls: list[tuple[str, str]]):
+    """Fake single-file downloader: writes the GGUF bytes to destination."""
+
+    def download(url: str, destination: Path, token: str = "") -> None:
+        calls.append((url, str(destination), token))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"gguf-bytes")
+
+    return download
+
+
+def set_mlflow_env(monkeypatch, name: str = "gemma-2-2b-gguf") -> None:
+    """Env the chart sets on the model-sync Job: registry name + connection."""
+    monkeypatch.setenv("MLFLOW_MODEL_NAME", name)
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.test")
+    monkeypatch.setenv("MLFLOW_WORKSPACE", "test-ns")
+
+
 def test_sync_downloads_uploads_and_registers(tmp_path, monkeypatch):
     client = FakeS3Client()
     client.buckets.add(BUCKET)
@@ -70,7 +94,7 @@ def test_sync_downloads_uploads_and_registers(tmp_path, monkeypatch):
         "models/openai/gpt-oss-20b/config.json",
     }
     assert client.objects[(BUCKET, "models/openai/gpt-oss-20b/_complete")] == b""
-    assert registrations == [(MODEL_ID, f"s3://{BUCKET}/models/openai/gpt-oss-20b")]
+    assert registrations == [("gpt-oss-20b", f"s3://{BUCKET}/models/openai/gpt-oss-20b")]
     expected_snapshot = str(tmp_path / "models--openai--gpt-oss-20b" / "snapshots" / "abc123")
     assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": expected_snapshot}
 
@@ -178,3 +202,154 @@ def test_sync_raises_when_downloader_returns_missing_snapshot(tmp_path, monkeypa
         assert "no snapshot directory" in str(error)
     else:
         raise AssertionError("expected ModelSyncError")
+
+
+def test_single_file_stages_uploads_and_registers(tmp_path, monkeypatch):
+    """Single-file mode: one GGUF under models/<name>/ + marker, registered
+    with the object (not the prefix) as the version source."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch)
+    downloads: list[tuple[str, str, str]] = []
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    results = sync_single_file_model(
+        settings=make_settings(),
+        client=client,
+        model_url=GGUF_URL,
+        scratch_dir=tmp_path,
+        version_resolver=lambda name: None,
+        url_downloader=make_url_downloader(downloads),
+    )
+
+    assert downloads == [
+        (GGUF_URL, str(tmp_path / "gemma-2-2b-gguf" / "gemma-2-2b-it-q4_k_m.gguf"), "")
+    ]
+    uploaded_keys = {key for _bucket, key in client.upload_calls}
+    assert uploaded_keys == {"models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"}
+    assert client.objects[(BUCKET, "models/gemma-2-2b-gguf/_complete")] == b""
+    source = f"s3://{BUCKET}/models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"
+    assert registrations == [("gemma-2-2b-gguf", source)]
+    assert results == {source: str(tmp_path / "gemma-2-2b-gguf" / "gemma-2-2b-it-q4_k_m.gguf")}
+
+
+def test_single_file_skips_when_already_registered(tmp_path, monkeypatch):
+    """A version staged by the bootstrap self-stage (lower hook weight)
+    makes this hook a no-op — no download, no upload, no new version."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch)
+    registered_version = {
+        "version": "3",
+        "source": f"s3://{BUCKET}/models/gemma-2-2b.gguf",
+    }
+    resolve_calls: list[str] = []
+    downloads: list[tuple[str, str, str]] = []
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    def resolver(name: str) -> dict:
+        resolve_calls.append(name)
+        return registered_version
+
+    results = sync_single_file_model(
+        settings=make_settings(),
+        client=client,
+        model_url=GGUF_URL,
+        scratch_dir=tmp_path,
+        version_resolver=resolver,
+        url_downloader=make_url_downloader(downloads),
+    )
+
+    assert resolve_calls == ["gemma-2-2b-gguf"]
+    assert downloads == []
+    assert client.upload_calls == []
+    assert registrations == []
+    assert results == {registered_version["source"]: "(already registered)"}
+
+
+def test_single_file_registers_without_redownload_after_partial_run(tmp_path, monkeypatch):
+    """A run that died between upload and register finds the S4 completion
+    marker and only registers — the fetch-artifacts job resolves the
+    registry, so a staged-but-unregistered copy would strand the GGUF."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    client._put(BUCKET, "models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf", b"staged copy")
+    client._put(BUCKET, "models/gemma-2-2b-gguf/_complete", b"")
+    set_mlflow_env(monkeypatch)
+    downloads: list[tuple[str, str, str]] = []
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    sync_single_file_model(
+        settings=make_settings(),
+        client=client,
+        model_url=GGUF_URL,
+        scratch_dir=tmp_path,
+        version_resolver=lambda name: None,
+        url_downloader=make_url_downloader(downloads),
+    )
+
+    assert downloads == []
+    assert client.upload_calls == []
+    source = f"s3://{BUCKET}/models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"
+    assert registrations == [("gemma-2-2b-gguf", source)]
+
+
+def test_single_file_wraps_download_failure(tmp_path, monkeypatch):
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch)
+    monkeypatch.setattr(model_sync, "_register_mlflow", lambda name, source: None)
+
+    def failing_downloader(url: str, destination: Path, token: str = "") -> None:
+        raise OSError("connection reset")
+
+    try:
+        sync_single_file_model(
+            settings=make_settings(),
+            client=client,
+            model_url=GGUF_URL,
+            scratch_dir=tmp_path,
+            version_resolver=lambda name: None,
+            url_downloader=failing_downloader,
+        )
+    except ModelSyncError as error:
+        assert "connection reset" in str(error)
+    else:
+        raise AssertionError("expected ModelSyncError")
+
+
+def test_sync_model_dispatches_to_single_file_on_model_url(tmp_path, monkeypatch):
+    """MODEL_URL switches sync-model to single-file mode: no HF snapshot
+    download runs even with MODEL_ID set."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch)
+    monkeypatch.setenv("MODEL_URL", GGUF_URL)
+    snapshot_downloads: list[str] = []
+    url_downloads: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(model_sync, "_register_mlflow", lambda name, source: None)
+
+    results = sync_model(
+        settings=make_settings(),
+        client=client,
+        scratch_dir=tmp_path,
+        downloader=make_downloader(tmp_path, snapshot_downloads),
+        version_resolver=lambda name: None,
+        url_downloader=make_url_downloader(url_downloads),
+    )
+
+    assert snapshot_downloads == []
+    assert len(url_downloads) == 1
+    uploaded_keys = {key for _bucket, key in client.upload_calls}
+    assert uploaded_keys == {"models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"}
+    source = f"s3://{BUCKET}/models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"
+    assert results == {source: str(tmp_path / "gemma-2-2b-gguf" / "gemma-2-2b-it-q4_k_m.gguf")}

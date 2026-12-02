@@ -7,7 +7,8 @@
 #   - No OpenShift Routes (Kind has no Route CRD) — tests run in-cluster
 #     via `helm test`.
 #   - No MLflow RBAC (no RHOAI platform MLflow on Kind; the model-sync
-#     hook is llm-service-path-only and never renders here).
+#     hook needs mlflow + the GGUF model registry, so it never renders
+#     here — CI keeps the plain modelUrl download path).
 #   - A small public instruct GGUF (~470MB) instead of gpt-oss-20b
 #     (~13GB): GitHub runners have 16GB RAM and limited disk. Chat
 #     quality is not asserted in CI — the E2E checks wiring: deploy,

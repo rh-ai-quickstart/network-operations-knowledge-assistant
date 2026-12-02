@@ -1,13 +1,21 @@
-{{- if index .Values "llm-service" "enabled" }}
-{{- /* Model staging hook (llm-service path, i.e. cpu and gpu): mirror the served model into S4
-       once — s3://<bucket>/models/<model-id> — and register it in the
-       platform MLflow registry. Deliberately does NOT mount the
-       model-cache PVC: that volume is RWO with zone-level node affinity
-       (EBS CSI WaitForFirstConsumer), so a separate pod mounting it can
-       be scheduled onto a node the volume is not attached to and block
-       forever on Multi-Attach. Instead the snapshot is fetched from
-       HuggingFace into scratch space and uploaded from there; the S4
-       completion marker makes the whole hook idempotent. */}}
+{{- if include "noka.modelSync" . }}
+{{- $llmService := index .Values "llm-service" "enabled" }}
+{{- /* Model staging hook (APPENG-7114: every serving path, not just
+       llm-service): mirror the served model into S4 once and register
+       it in the platform MLflow registry. Two branches share the Job:
+       the llm-service paths (cpu/gpu) stage the full HF snapshot of
+       serving.modelId; the cpu-dev path (registry mode) stages the one
+       GGUF behind serving.cpu.modelUrl. Deliberately does NOT mount
+       the model-cache PVC on any branch: that volume is RWO with
+       zone-level node affinity (EBS CSI WaitForFirstConsumer), so a
+       separate pod mounting it can be scheduled onto a node the
+       volume is not attached to and block forever on Multi-Attach.
+       Instead the model is fetched into scratch space and uploaded
+       from there; the S4 completion marker makes the whole hook
+       idempotent. On cpu-dev the bootstrap fetch-artifacts self-stage
+       (hook weight 0) usually wins the race — this hook's registry
+       check then makes it a no-op, and it only stages when that
+       best-effort path was swallowed (its failures are `|| echo`d). */}}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -37,10 +45,19 @@ spec:
           imagePullPolicy: Always
           command: ["python", "-m", "bootstrap", "sync-model"]
           env:
+            {{- if $llmService }}
             - name: MODEL_ID
               # serving.modelId is the source of truth; the llm-service
               # models entry (key = short name) must match it.
               value: {{ .Values.serving.modelId | quote }}
+            {{- else }}
+            # cpu-dev branch: MODEL_URL switches sync-model to single-file
+            # mode — plain HTTP download of the one GGUF the llama-server
+            # path serves (a GGUF repo holds every quant; an HF snapshot
+            # download would pull 100+ GB into the scratch limit).
+            - name: MODEL_URL
+              value: {{ .Values.serving.cpu.modelUrl | quote }}
+            {{- end }}
             - name: MODEL_SCRATCH_DIR
               value: /scratch
             {{- include "noka.s4Env" . | nindent 12 }}
@@ -56,13 +73,16 @@ spec:
                   name: hf-token
                   key: HF_TOKEN
             {{- end }}
+            {{- if $llmService }}
             # huggingface_hub pulls in hf-xet, whose chunk cache lands in
             # $HOME/.cache (writable layer) on top of the snapshot in
             # /scratch — double-counted against the ephemeral-storage
             # limit (observed evictions at >20Gi for a 12.8GiB model).
-            # Plain HTTP downloads keep all bytes inside /scratch.
+            # Plain HTTP downloads keep all bytes inside /scratch. (The
+            # cpu-dev branch never imports huggingface_hub.)
             - name: HF_HUB_DISABLE_XET
               value: "1"
+            {{- end }}
             {{- if .Values.mlflow.enabled }}
             # Platform MLflow registration (see packages/bootstrap
             # mlflow_registry.py for the protocol notes).
@@ -71,7 +91,14 @@ spec:
             - name: MLFLOW_WORKSPACE
               value: {{ .Release.Namespace | quote }}
             - name: MLFLOW_MODEL_NAME
+              {{- if $llmService }}
               value: {{ .Values.mlflow.modelName | default (include "noka.modelName" .) | quote }}
+              {{- else }}
+              # Same derivation the bootstrap fetch-artifacts job uses, so
+              # both stagers register under one name and the registry
+              # check dedupes them.
+              value: {{ .Values.serving.cpu.modelRegistry.modelName | default (printf "%s-gguf" (include "noka.modelName" .)) | quote }}
+              {{- end }}
             {{- /* The serving CA is loaded per-connection by
                    mlflow_registry (see packages/bootstrap). Deliberately
                    NOT SSL_CERT_FILE: that env var replaces the CA bundle
@@ -80,10 +107,10 @@ spec:
               value: /etc/mlflow-ca/service-ca.crt
             {{- end }}
           volumeMounts:
-            {{- /* Writable scratch for the ~13GB HF snapshot: the container
-                   runs as a non-root UID (restricted SCC) and cannot create
-                   /scratch itself. Counts against the ephemeral-storage
-                   limit above. */}}
+            {{- /* Writable scratch for the model (~13GB HF snapshot or the
+                   cpu-dev GGUF): the container runs as a non-root UID
+                   (restricted SCC) and cannot create /scratch itself.
+                   Counts against the ephemeral-storage limit below. */}}
             - name: scratch
               mountPath: /scratch
             {{- if .Values.mlflow.enabled }}
@@ -98,7 +125,8 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
-              # ~13GB snapshot lands in scratch before the S4 upload.
+              # ~13GB snapshot (or the smaller cpu-dev GGUF) lands in
+              # scratch before the S4 upload.
               ephemeral-storage: 20Gi
       volumes:
         # scratch is mounted unconditionally above — the volumes block

@@ -62,6 +62,18 @@ true
 {{- base .Values.serving.modelId -}}
 {{- end -}}
 
+{{/* True when the model-sync hook has a served model to stage (APPENG-7114):
+      the llm-service paths (cpu/gpu — serving.modelId is always served) or
+      the cpu-dev path with a registry-resolved GGUF plus the
+      serving.cpu.modelUrl it is staged from. A cpu-dev deploy without
+      modelUrl has nothing to stage (the GGUF must already be in the
+      registry/S4). Emits "true" or empty. */}}
+{{- define "noka.modelSync" -}}
+{{- if or (index .Values "llm-service" "enabled") (and (include "noka.cpuModelRegistry" .) .Values.serving.cpu.modelUrl) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{/* Predictor Service the real serving paths (cpu/gpu) expose: the
       llm-service subchart names it <model-key>-vllm, where the map key
       is the model's short name (noka.modelName). */}}
