@@ -114,6 +114,10 @@ spec:
                 --questions /app/fixtures/noc_questions.jsonl \
                 --off-topic /app/fixtures/off_topic_questions.jsonl \
                 --contrast /app/fixtures/contrast_questions.jsonl \
+                --sample-questions {{ .Values.evals.job.judge.sample.questions }} \
+                --sample-off-topic {{ .Values.evals.job.judge.sample.offTopic }} \
+                --sample-contrast {{ .Values.evals.job.judge.sample.contrast }} \
+                --sample-seed {{ .Values.evals.job.judge.sample.seed }} \
                 --output eval-results/judge.json
               {{- end }}
               echo "== Log gating metrics to MLflow =="

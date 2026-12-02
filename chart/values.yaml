@@ -472,6 +472,15 @@ evals:
       # EVAL_JUDGE_ENABLED=false). Leave true for gating runs — refusal
       # and correctness thresholds only exist with the leg on.
       enabled: true
+      # -- Smoke-run subset: randomly sample N questions per fixture set
+      # (0 = judge every fixture, the gating default). Sampled with a
+      # fixed seed, so reruns judge the same subset. Wired from
+      # make evals-in-cluster via the EVAL_JUDGE_SAMPLE_* env vars.
+      sample:
+        questions: 0
+        offTopic: 0
+        contrast: 0
+        seed: 0
       url: ""
       model: ""
       # -- Bearer token for the judge endpoint (evals.job.judge.url).

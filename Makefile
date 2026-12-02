@@ -85,6 +85,15 @@ EVAL_JUDGE_ENABLED ?= true
 EVAL_JUDGE_URL ?=
 EVAL_JUDGE_MODEL ?=
 EVAL_JUDGE_API_KEY ?=
+# -- Judge smoke-run subset (chart values evals.job.judge.sample.*):
+# randomly sample N questions per judge fixture set, seeded so reruns
+# judge the same subset. 0 = judge every fixture (the gating default).
+# Example: 15 correctness / 10 off-topic / 10 contrast cuts the judge
+# leg's wall-clock roughly in half without disabling it.
+EVAL_JUDGE_SAMPLE_QUESTIONS ?= 0
+EVAL_JUDGE_SAMPLE_OFF_TOPIC ?= 0
+EVAL_JUDGE_SAMPLE_CONTRAST ?= 0
+EVAL_JUDGE_SAMPLE_SEED ?= 0
 # DSPA name (chart values pipelines.name) — the run-pod service account
 # and the ds-pipeline Route are named after it.
 PIPELINES_NAME ?= noka-pipelines
@@ -467,7 +476,7 @@ test-short-e2e:
 ## logic lives in a bash script (Makefile recipes run under /bin/sh; the
 ## poll loop's transient-error handling needs bash).
 evals-in-cluster: helm-dep
-	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) EVAL_MCQ_ENABLED=$(EVAL_MCQ_ENABLED) EVAL_RAGAS_ENABLED=$(EVAL_RAGAS_ENABLED) EVAL_JUDGE_ENABLED=$(EVAL_JUDGE_ENABLED) EVAL_JUDGE_URL=$(EVAL_JUDGE_URL) EVAL_JUDGE_MODEL=$(EVAL_JUDGE_MODEL) EVAL_JUDGE_API_KEY=$(EVAL_JUDGE_API_KEY) bash scripts/ci/run-evals-in-cluster.sh
+	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) EVAL_MCQ_ENABLED=$(EVAL_MCQ_ENABLED) EVAL_RAGAS_ENABLED=$(EVAL_RAGAS_ENABLED) EVAL_JUDGE_ENABLED=$(EVAL_JUDGE_ENABLED) EVAL_JUDGE_URL=$(EVAL_JUDGE_URL) EVAL_JUDGE_MODEL=$(EVAL_JUDGE_MODEL) EVAL_JUDGE_API_KEY=$(EVAL_JUDGE_API_KEY) EVAL_JUDGE_SAMPLE_QUESTIONS=$(EVAL_JUDGE_SAMPLE_QUESTIONS) EVAL_JUDGE_SAMPLE_OFF_TOPIC=$(EVAL_JUDGE_SAMPLE_OFF_TOPIC) EVAL_JUDGE_SAMPLE_CONTRAST=$(EVAL_JUDGE_SAMPLE_CONTRAST) EVAL_JUDGE_SAMPLE_SEED=$(EVAL_JUDGE_SAMPLE_SEED) bash scripts/ci/run-evals-in-cluster.sh
 
 # Fine-tuning pipeline (APPENG-7105). The chart renders the compiled
 # Pipeline/PipelineVersion CRs from chart/files/pipeline-manifest.yaml —

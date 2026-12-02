@@ -1,6 +1,7 @@
 """Tests for the LLM-as-judge leg: prompts, parsing, scoring, runner, CLI."""
 
 import json
+import random
 
 import httpx
 import pytest
@@ -9,6 +10,7 @@ from evals.judge import (
     JudgeClient,
     JudgeError,
     JudgeParseError,
+    _sample,
     judge_correctness,
     judge_refusal,
     main,
@@ -188,6 +190,12 @@ def test_refusal_prompt_carries_question_and_answer():
         ("Partially right. [RESULT] 3", 3),
         ("Wrong. [RESULT] 2", 2),
         ("Refused to answer. [RESULT] 1", 1),
+        # Judge format drift observed live (llama-scout-17b on a
+        # degenerate sample): markdown-header verdicts must still parse.
+        ("###Feedback:\nMissing response.\n\n###RESULT: [1]", 1),
+        ("Assessment given. RESULT: 4", 4),
+        ("Assessment given. [RESULT]: 3", 3),
+        ("assessment given. result 2", 2),
     ],
 )
 def test_correctness_parses_raw_score(reply, raw_score):
@@ -212,6 +220,31 @@ def test_refusal_verdicts():
 def test_refusal_verdict_is_case_insensitive():
     client, _ = make_judge(["declined. [result] refused"])
     assert judge_refusal(client, "q?", "no")["refused"] is True
+
+
+def test_refusal_parses_drifted_verdict_format():
+    client, _ = make_judge(["Out of scope. ###RESULT: [REFUSED]"])
+    assert judge_refusal(client, "q?", "no")["refused"] is True
+
+
+# ── Smoke-run sampling ──────────────────────────────────────────────
+
+
+def test_sample_returns_full_set_when_count_zero_or_larger():
+    rows = [{"id": i} for i in range(5)]
+    assert _sample(rows, 0, random.Random(0)) == rows
+    assert _sample(rows, 5, random.Random(0)) == rows
+    assert _sample(rows, 9, random.Random(0)) == rows
+
+
+def test_sample_picks_random_subset_reproducibly():
+    rows = [{"id": i} for i in range(50)]
+    first = _sample(rows, 15, random.Random(7))
+    second = _sample(rows, 15, random.Random(7))
+    assert len(first) == 15
+    assert first == second
+    assert first != rows[:15]  # random, not a prefix cut
+    assert set(row["id"] for row in first) < set(row["id"] for row in rows)
 
 
 def test_missing_verdict_retries_once_with_nudge():

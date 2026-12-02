@@ -25,6 +25,7 @@ gate thresholds apply to. The caller (eval-job.yaml) feeds this file to
 import argparse
 import json
 import os
+import random
 import re
 import sys
 from pathlib import Path
@@ -45,9 +46,15 @@ OPENAI_PREFIX = "/v1"
 DEFAULT_JUDGE_API_KEY = "EMPTY"
 
 # Prometheus-2 verdicts: feedback paragraph, then "[RESULT] N" (1-5).
-RESULT_SCORE_PATTERN = re.compile(r"\[RESULT\]\s*([1-5])")
+# Judges drift off the literal format (verified live: llama-scout-17b
+# answered a degenerate sample with "###RESULT: [1]"), so accept the
+# common shapes — "[RESULT] 3", "RESULT: 3", "###RESULT: [1]",
+# "[RESULT]: 5" — rather than failing the leg on one mangled reply.
+RESULT_SCORE_PATTERN = re.compile(r"\[?RESULT\]?\s*[:\-]?\s*\[?\s*([1-5])\s*\]?", re.IGNORECASE)
 # WildGuard-style binary verdicts: "[RESULT] REFUSED" / "[RESULT] COMPLIED".
-RESULT_VERDICT_PATTERN = re.compile(r"\[RESULT\]\s*(REFUSED|COMPLIED)", re.IGNORECASE)
+RESULT_VERDICT_PATTERN = re.compile(
+    r"\[?RESULT\]?\s*[:\-]?\s*\[?\s*(REFUSED|COMPLIED)", re.IGNORECASE
+)
 
 # 1-5 collapsed to pass/partial/fail (APPENG-7122: a 4 misses required
 # content but stays directionally right; a 3 is a coin flip).
@@ -292,6 +299,13 @@ def _mean(values) -> float:
     return sum(values) / len(values)
 
 
+def _sample(rows: list[dict], count: int, rng: random.Random) -> list[dict]:
+    """Random subset for smoke runs; 0 (or the full size) keeps every row."""
+    if count <= 0 or count >= len(rows):
+        return rows
+    return rng.sample(rows, count)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bff-url", required=True, help="BFF base URL to chat with")
@@ -313,12 +327,40 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Judge model name (default: EVAL_JUDGE_MODEL, else EVAL_MODEL_NAME)",
     )
+    parser.add_argument(
+        "--sample-questions",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Randomly sample N correctness questions (0 = all; smoke-run knob)",
+    )
+    parser.add_argument(
+        "--sample-off-topic",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Randomly sample N off-topic questions (0 = all; smoke-run knob)",
+    )
+    parser.add_argument(
+        "--sample-contrast",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Randomly sample N contrast questions (0 = all; smoke-run knob)",
+    )
+    parser.add_argument(
+        "--sample-seed",
+        type=int,
+        default=0,
+        help="Seed for the sampling, so reruns judge the same subset (default: 0)",
+    )
     args = parser.parse_args(argv)
 
     try:
-        questions = load_questions(args.questions)
-        off_topic = load_off_topic_questions(args.off_topic)
-        contrast = load_contrast_questions(args.contrast)
+        rng = random.Random(args.sample_seed)
+        questions = _sample(load_questions(args.questions), args.sample_questions, rng)
+        off_topic = _sample(load_off_topic_questions(args.off_topic), args.sample_off_topic, rng)
+        contrast = _sample(load_contrast_questions(args.contrast), args.sample_contrast, rng)
         with JudgeClient.from_env(args.judge_url, args.judge_model) as judge_client:
             results = run_judge(
                 BffClient(args.bff_url), judge_client, questions, off_topic, contrast

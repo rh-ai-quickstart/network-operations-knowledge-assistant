@@ -21,6 +21,11 @@
 #   - EVAL_JUDGE_URL / EVAL_JUDGE_MODEL / EVAL_JUDGE_API_KEY
 #     (default: empty) — judge endpoint overrides; empty = self-judging
 #     (the deployed model server) with no bearer token
+#   - EVAL_JUDGE_SAMPLE_QUESTIONS / EVAL_JUDGE_SAMPLE_OFF_TOPIC /
+#     EVAL_JUDGE_SAMPLE_CONTRAST / EVAL_JUDGE_SAMPLE_SEED (default: 0) —
+#     randomly sample N questions per judge fixture set (0 = all, the
+#     gating default); seeded so reruns judge the same subset. Smoke-run
+#     knob to cut the judge leg's wall-clock without disabling it.
 #
 # The wait is a poll loop, not `oc wait` + `wait -n`: oc wait exits
 # immediately on a transient API/connection error instead of retrying
@@ -125,6 +130,10 @@ judge_flags=(
 	--set "evals.job.mcq.enabled=$mcq_enabled"
 	--set "evals.job.ragas.enabled=$ragas_enabled"
 	--set "evals.job.judge.enabled=$judge_enabled"
+	--set "evals.job.judge.sample.questions=${EVAL_JUDGE_SAMPLE_QUESTIONS:-0}"
+	--set "evals.job.judge.sample.offTopic=${EVAL_JUDGE_SAMPLE_OFF_TOPIC:-0}"
+	--set "evals.job.judge.sample.contrast=${EVAL_JUDGE_SAMPLE_CONTRAST:-0}"
+	--set "evals.job.judge.sample.seed=${EVAL_JUDGE_SAMPLE_SEED:-0}"
 	--set-string "evals.job.judge.url=${EVAL_JUDGE_URL:-}"
 	--set-string "evals.job.judge.model=${EVAL_JUDGE_MODEL:-}"
 	--set-string "evals.job.judge.apiKey=${EVAL_JUDGE_API_KEY:-}"
