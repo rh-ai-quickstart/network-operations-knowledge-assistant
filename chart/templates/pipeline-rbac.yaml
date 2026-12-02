@@ -102,6 +102,22 @@ subjects:
     name: pipeline-runner-{{ .Values.pipelines.name }}
     namespace: {{ .Release.Namespace }}
 ---
+# Platform-MLflow reads for experiment lookup and the gate.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-runner-{{ .Values.pipelines.name }}-mlflow-view
+  labels:
+    app: {{ .Values.pipelines.name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-view
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+---
 # Registry READS: same permission-filtered-search caveat as the
 # mlflow-client Role in templates/mlflow-rbac.yaml — without read verbs
 # on registeredmodels the search endpoints return empty lists and

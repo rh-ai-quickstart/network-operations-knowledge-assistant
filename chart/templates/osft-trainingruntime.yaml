@@ -31,6 +31,15 @@ spec:
             spec:
               template:
                 spec:
+                  # GPU-node tolerations (osft.tolerations): the trainer
+                  # spec is flat, so pod-level scheduling concerns live
+                  # here in the runtime both TrainJob paths share —
+                  # without them the trainer pod cannot schedule onto
+                  # NoSchedule-tainted GPU nodes.
+                  {{- with .Values.osft.tolerations }}
+                  tolerations:
+                    {{- toYaml . | nindent 20 }}
+                  {{- end }}
                   containers:
                     - name: node
                       # Placeholder image: the TrainJob's spec.trainer.image

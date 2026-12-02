@@ -67,6 +67,19 @@ DEFAULT_TEACHER_MODEL = "openai/gpt-oss-120b"
 # LiteLLM provider prefix that routes the flows' LLM blocks to an
 # OpenAI-compatible api_base (sdg_hub docs use the same format).
 LITELLM_HOSTED_VLLM_PREFIX = "hosted_vllm/"
+# Per-request LiteLLM timeout. LiteLLM's default is 120s, which a busy
+# teacher blows through easily: vLLM runs ~256 requests concurrently and
+# queues the rest, and requests deep in the queue legitimately wait
+# minutes while the GPU works through them — the default makes sdg_hub
+# fail blocks (6 retries, all timed out) against a perfectly healthy
+# teacher. The teacher's own step timeout is 4h; 10min per request is
+# far below that and above any realistic queue wait.
+LITELLM_TIMEOUT_ENV = "SDG_LITELLM_TIMEOUT"
+DEFAULT_LITELLM_TIMEOUT = 600
+MAX_COMPLETIONS_PER_PROMPT_ENV = "SDG_MAX_COMPLETIONS_PER_PROMPT"
+# Completion-token floor for LLM blocks (see _raise_reasoning_budget):
+# reasoning teachers need headroom for the hidden reasoning channel.
+MIN_LLM_COMPLETION_TOKENS = 2048
 # In-context-learning example broadcast over every seed row for the three
 # flows that require icl_* columns (all but key_facts): icl_document is a
 # representative excerpt from this corpus's domain (NOC runbooks) and the
@@ -332,6 +345,25 @@ def _litellm_model_string() -> str:
     return LITELLM_HOSTED_VLLM_PREFIX + os.environ.get(TEACHER_MODEL_ENV, DEFAULT_TEACHER_MODEL)
 
 
+def _configure_completion_budget(flow, max_completions: int) -> None:
+    """Floor every LLM block's max_tokens for reasoning teachers.
+
+    sdg_hub's flows are tuned for non-reasoning teachers: the short-answer
+    blocks (question lists) request as few as 256 completion tokens. A
+    gpt-oss teacher spends the completion budget on its hidden reasoning
+    channel first — at 256 the model hits finish_reason=length with
+    content=None, the [QUESTION]-tag parser finds no tags, and the next
+    block dies with EmptyDatasetError. Measured need for those blocks on
+    gpt-oss-20b: ~900 tokens, so 2048 is the floor.
+    """
+    for block in flow.blocks:
+        max_tokens = getattr(block, "max_tokens", None)
+        if max_tokens is not None and max_tokens < MIN_LLM_COMPLETION_TOKENS:
+            block.max_tokens = MIN_LLM_COMPLETION_TOKENS
+        if max_completions and getattr(block, "n", 0) > max_completions:
+            block.n = max_completions
+
+
 def _run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
     """Run every knowledge-infusion flow over the seed rows via SDG Hub."""
     from datasets import Dataset
@@ -339,11 +371,20 @@ def _run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
 
     model = _litellm_model_string()
     api_base = str(teacher.base_url)
+    max_completions = int(os.environ.get(MAX_COMPLETIONS_PER_PROMPT_ENV, "0"))
+    if max_completions < 0:
+        raise SdgError(f"{MAX_COMPLETIONS_PER_PROMPT_ENV} must be zero or a positive integer")
     seed_dataset = Dataset.from_list([{**row, **ICL_EXAMPLE} for row in seed_rows])
     generated: dict[str, list[dict]] = {}
     for flow_name in FLOW_NAMES:
         flow = Flow.from_yaml(_flow_yaml_path(flow_name))
-        flow.set_model_config(model=model, api_base=api_base, api_key="EMPTY")
+        _configure_completion_budget(flow, max_completions)
+        flow.set_model_config(
+            model=model,
+            api_base=api_base,
+            api_key="EMPTY",
+            timeout=int(os.environ.get(LITELLM_TIMEOUT_ENV, DEFAULT_LITELLM_TIMEOUT)),
+        )
         result = flow.generate(seed_dataset)
         generated[flow_name] = result.to_list()
         logger.info("%s: %d rows", flow_name, len(generated[flow_name]))

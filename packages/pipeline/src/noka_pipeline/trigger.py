@@ -20,26 +20,34 @@ from datetime import UTC, datetime
 
 from kfp.client import Client
 
-from noka_pipeline.definition import PIPELINE_NAME
+from noka_pipeline.definition import PIPELINE_DISPLAY_NAME, PIPELINE_NAME
 
 
 def trigger(host: str, token: str, namespace: str, params: dict, run_name: str) -> dict:
     """Submit one run; returns the run's id and resource references."""
     client = Client(host=host, existing_token=token, verify_ssl=False)
-    pipeline_id = client.get_pipeline_id(PIPELINE_NAME)
+    # get_pipeline_id filters on the pipeline's DISPLAY name (not the CR
+    # name) and, without namespace=, only searches SHARED pipelines — the
+    # chart's Pipeline CR is namespaced, so the namespace must be passed
+    # or the lookup silently misses it.
+    pipeline_id = client.get_pipeline_id(PIPELINE_DISPLAY_NAME, namespace=namespace)
     if not pipeline_id:
         raise SystemExit(
-            f"pipeline {PIPELINE_NAME!r} not found on {host} — is the chart"
-            " deployed with pipelines.enabled (chart/templates/pipeline.yaml"
-            " applies the compiled PipelineVersion)?"
+            f"pipeline {PIPELINE_DISPLAY_NAME!r} not found in namespace"
+            f" {namespace!r} on {host} — is the chart deployed with"
+            " pipelines.enabled (chart/templates/pipeline.yaml applies the"
+            " compiled PipelineVersion)?"
         )
+    # No namespace on the create call: the DSPA's KFP backend predates
+    # Run.namespace (400 "unknown field"), and the run's execution
+    # namespace is the DSPA's own regardless — the field only picks the
+    # default experiment, which the shared Default serves fine.
     run = client.run_pipeline(
         pipeline_id=pipeline_id,
         job_name=run_name,
         params=params or None,
-        namespace=namespace,
     )
-    return {"run_id": run.id, "run_name": run.name}
+    return {"run_id": run.run_id, "run_name": run.display_name}
 
 
 def parse_params(param_args: list[str]) -> dict:

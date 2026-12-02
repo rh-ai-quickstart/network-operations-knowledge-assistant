@@ -26,8 +26,9 @@ logger = logging.getLogger(__name__)
 
 TRAINING_RUNTIME_NAME = "osft-trainer"
 # Training Operator JobCondition types (trainer.kubeflow.org/v1alpha1);
-# the launcher stops at the first terminal one.
-TERMINAL_CONDITIONS = ("Succeeded", "Failed")
+# "Complete" is reported by the Trainer on dev02.
+SUCCESS_CONDITIONS = ("Complete", "Succeeded")
+TERMINAL_CONDITIONS = (*SUCCESS_CONDITIONS, "Failed")
 DEFAULT_POLL_INTERVAL_SECONDS = 30.0
 
 
@@ -120,14 +121,14 @@ def build_trainjob_manifest(
 
 
 def terminal_condition(trainjob: dict) -> tuple[str, str] | None:
-    """(type, status) of the first terminal JobCondition, or None.
+    """(type, status) of the first true terminal JobCondition, or None.
 
     Conditions carry a reason string in ``message``; only the Succeeded /
     Failed types with status True end the wait.
     """
     for condition in (trainjob.get("status") or {}).get("conditions") or []:
-        if condition.get("type") in TERMINAL_CONDITIONS:
-            return condition.get("type"), condition.get("status", "")
+        if condition.get("type") in TERMINAL_CONDITIONS and condition.get("status") == "True":
+            return condition["type"], condition["status"]
     return None
 
 
@@ -155,7 +156,7 @@ def launch_trainjob(
         condition = terminal_condition(trainjob)
         if condition is not None:
             condition_type, status = condition
-            if condition_type == "Succeeded" and status == "True":
+            if condition_type in SUCCESS_CONDITIONS:
                 logger.info("TrainJob %s succeeded", name)
                 return trainjob
             raise TrainJobError(f"TrainJob {name} terminal condition: {condition_type}={status}")

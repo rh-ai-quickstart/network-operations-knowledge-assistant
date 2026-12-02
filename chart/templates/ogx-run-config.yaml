@@ -162,6 +162,12 @@ data:
         model_id: {{ .Values.serving.modelId }}
         provider_id: noka-llm
         model_type: llm
+      {{- if .Values.pipelines.enabled }}
+      - metadata: {}
+        model_id: {{ .Values.osft.baseModel | default .Values.serving.modelId | quote }}
+        provider_id: noka-llm-tuned
+        model_type: llm
+      {{- end }}
       vector_dbs: []
       datasets: []
       scoring_fns: []

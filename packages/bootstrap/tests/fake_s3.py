@@ -92,7 +92,7 @@ class FakeS3Client:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "CopyObject")
         self._put(Bucket, Key, source)
 
-    def download_file(self, Bucket: str, Key: str, Filename: str) -> None:  # noqa: N803
+    def download_file(self, Bucket: str, Key: str, Filename: str, Config=None) -> None:  # noqa: N803
         self.download_calls.append((Bucket, Key))
         content = self.objects.get((Bucket, Key))
         if content is None:

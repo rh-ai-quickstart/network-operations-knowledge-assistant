@@ -39,6 +39,7 @@ import sys
 from evals.composite import (
     JUDGE_CORRECTNESS_THRESHOLD,
     JUDGE_REFUSAL_THRESHOLD,
+    PASS_THRESHOLD,
     composite_score,
     judge_only_score,
     load_judge_scores,
@@ -51,6 +52,7 @@ CORRECTNESS_THRESHOLD_ENV = "EVAL_JUDGE_CORRECTNESS_THRESHOLD"
 REFUSAL_THRESHOLD_ENV = "EVAL_JUDGE_REFUSAL_THRESHOLD"
 JUDGE_REQUIRED_ENV = "EVAL_JUDGE_REQUIRED"
 COMPOSITE_REQUIRED_ENV = "EVAL_COMPOSITE_REQUIRED"
+COMPOSITE_THRESHOLD_ENV = "EVAL_COMPOSITE_THRESHOLD"
 FALSY_ENV_VALUES = ("false", "0", "no")
 
 
@@ -80,7 +82,15 @@ def main(argv: list[str] | None = None) -> int:
         "gate falls back to the composite-only verdict)",
     )
     parser.add_argument("--output", default=None, help="Optional report JSON path")
+    parser.add_argument(
+        "--composite-threshold",
+        type=float,
+        default=os.environ.get(COMPOSITE_THRESHOLD_ENV, PASS_THRESHOLD),
+        help="Minimum composite score (defaults to 0.70)",
+    )
     args = parser.parse_args(argv)
+    if not 0 <= args.composite_threshold <= 1:
+        parser.error("--composite-threshold must be between 0 and 1")
 
     if args.experiment:
         if args.ragas:
@@ -135,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             judge_scores=judge_scores,
             correctness_threshold=correctness_threshold,
             refusal_threshold=refusal_threshold,
+            composite_threshold=args.composite_threshold,
         )
     elif judge_scores is not None:
         # Judge-only verdict: the composite legs did not run (chart

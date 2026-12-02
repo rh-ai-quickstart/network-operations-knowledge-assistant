@@ -1,4 +1,4 @@
-{{- if .Values.osft.enabled }}
+{{- if and .Values.osft.enabled .Values.osft.trainJob.enabled }}
 {{- /* In-cluster OSFT fine-tuning (GAP-12): TrainJob handled by the Red
        Hat Training Operator (must be installed cluster-side; the Kind CI
        cluster has neither the operator nor GPUs, hence disabled by

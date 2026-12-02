@@ -478,6 +478,7 @@ def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch
 
         def __init__(self, yaml_path: str) -> None:
             self.yaml_path = yaml_path
+            self.blocks = [types.SimpleNamespace(max_tokens=256, n=50)]
             self.model_config = None
             self.generated_from = None
 
@@ -511,6 +512,8 @@ def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch
     monkeypatch.setitem(sys.modules, "sdg_hub", fake_sdg_hub)
     monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
     monkeypatch.setenv("TEACHER_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setenv("SDG_LITELLM_TIMEOUT", "720")
+    monkeypatch.setenv("SDG_MAX_COMPLETIONS_PER_PROMPT", "1")
 
     generated = sdg_run._run_flows(SEED_ROWS, FakeTeacher())
 
@@ -524,7 +527,10 @@ def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch
             "model": "hosted_vllm/openai/gpt-oss-120b",
             "api_base": "http://teacher-test:80/v1",  # str(teacher.base_url)
             "api_key": "EMPTY",
+            "timeout": 720,
         }
+        assert flow.blocks[0].max_tokens == sdg_run.MIN_LLM_COMPLETION_TOKENS
+        assert flow.blocks[0].n == 1
         # One seed row in, one ICL-broadcast row out: the icl_* columns
         # the flows require are present next to the seed columns.
         assert len(flow.generated_from.rows) == len(SEED_ROWS)

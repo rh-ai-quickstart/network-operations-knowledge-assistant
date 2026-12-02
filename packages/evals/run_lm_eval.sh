@@ -7,7 +7,7 @@
 #   BASE_URL=http://llama-server:8080 MODEL_NAME=gpt-oss-20b ./run_lm_eval.sh
 #
 # BASE_URL is the bare host: a trailing "/" or "/v1" is stripped (the
-# /v1/chat/completions path is appended here).
+# /v1/completions path is appended here for choice log-likelihoods).
 #
 # lm-eval writes its raw output as a timestamped, model-named file
 # (<OUTPUT_DIR>/<model>/results_<date_id>.json); a normalized copy is placed
@@ -31,12 +31,14 @@ mkdir -p "$OUTPUT_DIR"
 # resolves the heavy runner group); the baked eval-job image overrides it
 # with the plain venv binary (no uv, dependencies pre-installed).
 LM_EVAL_CMD="${LM_EVAL_CMD:-uv run --group runners lm_eval}"
+QUESTIONS_PER_TASK=50
 
 $LM_EVAL_CMD \
-  --model local-chat-completions \
-  --model_args "base_url=${BASE_URL}/v1/chat/completions,model=${MODEL}" \
+  --model local-completions \
+  --model_args "base_url=${BASE_URL}/v1/completions,model=${MODEL}" \
   --tasks telecom_qa,oranbench_qa \
   --include_path tasks \
+  --limit "$QUESTIONS_PER_TASK" \
   --output_path "$OUTPUT_DIR" \
   --log_samples
 

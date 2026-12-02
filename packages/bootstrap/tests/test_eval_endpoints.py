@@ -80,15 +80,16 @@ def test_inference_service_shape():
     # RawDeployment requires the serving container name.
     assert predictor["containers"][0]["name"] == "kserve-container"
     args = predictor["containers"][0]["args"]
-    assert args[:4] == ["--model", "/model", "--served-model-name", BASE_MODEL]
-    assert args[4:] == DEFAULT_VLLM_ARGS
+    assert predictor["containers"][0]["command"] == ["vllm", "serve"]
+    assert args[:3] == ["/model", "--served-model-name", BASE_MODEL]
+    assert args[3:] == ["--port", "8080", "--enable-tokenizer-info-endpoint", *DEFAULT_VLLM_ARGS]
 
 
 def test_inference_service_default_args_are_overridable():
     """A non-gpt-oss base model passes its own args (--tool-call-parser openai
     is model-specific; hardcoding it would break every other model)."""
     isvc = build_manifests(vllm_args=["--max-model-len", "4096"])[0]
-    assert isvc["spec"]["predictor"]["containers"][0]["args"][4:] == ["--max-model-len", "4096"]
+    assert isvc["spec"]["predictor"]["containers"][0]["args"][6:] == ["--max-model-len", "4096"]
 
 
 def test_inference_service_fetches_checkpoint_from_s4():
@@ -105,6 +106,10 @@ def test_inference_service_fetches_checkpoint_from_s4():
     # The fetched weights land on the volume the serving container reads.
     volumes = isvc["spec"]["predictor"]["volumes"]
     assert volumes == [{"name": "model", "emptyDir": {}}]
+    server = isvc["spec"]["predictor"]["containers"][0]
+    assert (
+        init["volumeMounts"] == server["volumeMounts"] == [{"name": "model", "mountPath": "/model"}]
+    )
 
 
 def test_inference_service_tolerations_passthrough():
@@ -120,6 +125,15 @@ def test_bridge_service_selects_this_runs_predictor_pods():
     # KServe raw-mode predictor pods carry the app: isvc.<name>-predictor label.
     assert bridge["spec"]["selector"] == {"app": "isvc.noka-eval-llm-r1-predictor"}
     assert bridge["spec"]["ports"] == [{"port": 80, "targetPort": 8080, "name": "http"}]
+
+
+def test_eval_llm_name_fits_kserve_labels_and_hostnames():
+    run_id = "8da24666-feb3-411a-b354-fa9333a78670"
+    name = eval_llm_name(run_id)
+    selector = build_bridge_service(run_id)["spec"]["selector"]["app"]
+    assert selector == f"isvc.{name}-predictor"
+    assert len(selector) <= 63
+    assert len(f"{name}-predictor-noka-test-dev") <= 63
 
 
 def test_bff_deployment_targets_tuned_provider():

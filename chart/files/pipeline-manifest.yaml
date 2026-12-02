@@ -135,7 +135,7 @@ spec:
           container:
             args:
             - --run-id
-            - '{{$.pipeline_job_uuid}}'
+            - $(NOKA_PIPELINE_RUN_ID)
             command:
             - python
             - -m
@@ -147,17 +147,17 @@ spec:
           container:
             args:
             - --run-id
-            - '{{$.pipeline_job_uuid}}'
+            - $(NOKA_PIPELINE_RUN_ID)
             - --base-model
             - openai/gpt-oss-20b
             - --checkpoint-s3-uri
-            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-{{$.pipeline_job_uuid}}
+            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)
             - --bucket
             - noka-artifacts
             - --bootstrap-image
             - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
             - --vllm-image
-            - vllm/vllm-openai:v0.11.1
+            - vllm/vllm-openai:v0.34.0
             - --bff-image
             - quay.io/rh-ai-quickstart/noka-bff:0.1.0
             - --vector-store-name
@@ -211,8 +211,8 @@ spec:
 
               '
             - --
-            - http://noka-eval-bff-{{$.pipeline_job_uuid}}:8000
-            - '{{$.pipeline_job_uuid}}'
+            - http://noka-eval-bff-$(NOKA_PIPELINE_RUN_ID):8000
+            - $(NOKA_PIPELINE_RUN_ID)
             - '{{$.outputs.artifacts[''gate_report''].path}}'
             env:
             - name: MODEL_URL
@@ -223,6 +223,12 @@ spec:
               value: http://noka-tuned-llm/v1
             - name: EVAL_MODEL_NAME
               value: openai/gpt-oss-20b
+            - name: EVAL_JUDGE_REQUIRED
+              value: 'false'
+            - name: EVAL_EMBEDDING_API_URL
+              value: http://ogx-ai:8321/v1
+            - name: EVAL_EMBEDDING_MODEL
+              value: sentence-transformers/nomic-ai/nomic-embed-text-v1.5
             - name: LM_EVAL_CMD
               value: lm_eval
             - name: HF_HOME
@@ -240,7 +246,7 @@ spec:
           container:
             args:
             - --run-id
-            - '{{$.pipeline_job_uuid}}'
+            - $(NOKA_PIPELINE_RUN_ID)
             - --trainer-image
             - quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0
             - --base-model
@@ -272,13 +278,13 @@ spec:
           container:
             args:
             - --checkpoint-s3-uri
-            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-{{$.pipeline_job_uuid}}
+            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)
             - --gate-report
             - '{{$.inputs.artifacts[''gate_report''].path}}'
             - --base-model
             - openai/gpt-oss-20b
             - --checkpoint-name
-            - pipeline-{{$.pipeline_job_uuid}}
+            - pipeline-$(NOKA_PIPELINE_RUN_ID)
             - --training-data
             - s3://noka-artifacts/sdg/sdg_output.jsonl
             command:
@@ -381,28 +387,49 @@ spec:
       kubernetes:
         deploymentSpec:
           executors:
+            exec-eval-endpoints-down:
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
             exec-eval-endpoints-up:
               activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
             exec-evals:
               activeDeadlineSeconds: '14400'
               configMapAsVolume:
-              - configMapName: openshift-service-ca.crt
+              - configMapName: noka-pipeline-service-ca
                 configMapNameParameter:
                   runtimeValue:
-                    constant: openshift-service-ca.crt
+                    constant: noka-pipeline-service-ca
                 mountPath: /etc/mlflow-ca
                 optional: false
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
             exec-osft-train:
               activeDeadlineSeconds: '43200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
             exec-promote:
               activeDeadlineSeconds: '1800'
               configMapAsVolume:
-              - configMapName: openshift-service-ca.crt
+              - configMapName: noka-pipeline-service-ca
                 configMapNameParameter:
                   runtimeValue:
-                    constant: openshift-service-ca.crt
+                    constant: noka-pipeline-service-ca
                 mountPath: /etc/mlflow-ca
                 optional: false
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
               secretAsEnv:
               - keyToEnv:
                 - envVar: S4_ACCESS_KEY
@@ -416,6 +443,7 @@ spec:
                     constant: s4-credentials
             exec-sdg:
               activeDeadlineSeconds: '14400'
+              imagePullPolicy: Always
               secretAsEnv:
               - keyToEnv:
                 - envVar: S4_ACCESS_KEY

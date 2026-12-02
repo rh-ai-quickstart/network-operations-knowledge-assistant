@@ -34,6 +34,7 @@ from kfp.compiler import Compiler
 from kfp.compiler.compiler_utils import KubernetesManifestOptions
 
 from noka_pipeline.definition import (
+    PIPELINE_DISPLAY_NAME,
     PIPELINE_NAME,
     PipelineConfig,
     PipelineImages,
@@ -44,7 +45,6 @@ from noka_pipeline.definition import (
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_VALUES = REPO_ROOT / "chart" / "values.yaml"
 DEFAULT_OUTPUT = REPO_ROOT / "chart" / "files" / "pipeline-manifest.yaml"
-PIPELINE_DISPLAY_NAME = "NOKA fine-tuning chain"
 
 # Baked into the manifest wherever the deploy namespace belongs; Helm
 # substitutes the release namespace at render time. Keep in sync with the
@@ -117,6 +117,11 @@ def config_from_values(values: dict) -> PipelineConfig:
     # The chart mounts the HF token Secret only when serving.hfToken is
     # set (templates/hf-token.yaml); the evals step mirrors that.
     hf_token_secret = "hf-token" if values["serving"].get("hfToken") else None
+    ragas_judge = values["pipelines"].get("ragasJudge", {})
+    judge_url = ragas_judge.get("url", "")
+    judge_model = ragas_judge.get("model", "")
+    if bool(judge_url) != bool(judge_model):
+        raise SystemExit("set both pipelines.ragasJudge.url and pipelines.ragasJudge.model")
 
     return PipelineConfig(
         images=PipelineImages(
@@ -124,9 +129,7 @@ def config_from_values(values: dict) -> PipelineConfig:
             evals=image(values["evals"]["job"]),
             bff=image(values["bff"]),
             trainer=image(values["osft"]),
-            # Full reference already (not registry-relative): the same
-            # server version the chart's teacher and GPU path run.
-            vllm=values["sdg"]["teacher"]["image"],
+            vllm=values["pipelines"]["evalVllmImage"],
         ),
         base_model=base_model,
         bucket=values["bootstrap"]["bucket"],
@@ -135,6 +138,7 @@ def config_from_values(values: dict) -> PipelineConfig:
         teacher_url=values["sdg"]["teacherUrl"],
         teacher_model=values["sdg"]["teacherModel"],
         sdg_wait_seconds=str(values["sdg"]["waitSeconds"]),
+        sdg_max_completions=values["pipelines"].get("sdgMaxCompletionsPerPrompt", 0),
         trainer_resources=values["osft"]["resources"],
         vllm_args=_without_download_dir(serving_model.get("args") or []),
         vllm_resources=serving_model.get("resources"),
@@ -142,6 +146,9 @@ def config_from_values(values: dict) -> PipelineConfig:
         mlflow_tracking_uri=values["mlflow"]["trackingUrl"],
         mlflow_workspace=NAMESPACE_PLACEHOLDER,
         mlflow_experiment=values["evals"]["job"]["experimentName"],
+        embedding_model=f"sentence-transformers/{values['embedding']['modelId']}",
+        ragas_judge_url=judge_url,
+        ragas_judge_model=judge_model,
         vector_store_name=values["bff"]["ogxVectorStoreName"],
         hf_token_secret=hf_token_secret,
     )

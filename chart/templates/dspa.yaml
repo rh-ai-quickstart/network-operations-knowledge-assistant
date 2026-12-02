@@ -74,4 +74,12 @@ spec:
         secretName: s4-credentials
         accessKey: AWS_ACCESS_KEY_ID
         secretKey: AWS_SECRET_ACCESS_KEY
+---
+# KFP uses the ConfigMap name for the Pod volume, which needs a DNS label.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: noka-pipeline-service-ca
+  annotations:
+    service.beta.openshift.io/inject-cabundle: "true"
 {{- end }}

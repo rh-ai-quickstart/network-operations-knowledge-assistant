@@ -37,6 +37,8 @@ from noka_osft.s4 import S4Settings
 from noka_osft.samples import ChatSample, parse_samples
 from noka_osft.sources import read_train_data
 
+CHECKPOINT_SHARD_SIZE = "2GB"
+
 logger = logging.getLogger(__name__)
 
 IGNORE_LABEL = -100
@@ -279,7 +281,7 @@ def _save_checkpoint(config: TrainConfig, setup: _TrainingSetup) -> Path:
     _assert_finite_weights(setup.model)
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    setup.model.save_pretrained(output_dir)
+    setup.model.save_pretrained(output_dir, max_shard_size=CHECKPOINT_SHARD_SIZE)
     setup.tokenizer.save_pretrained(output_dir)
     metadata = {
         **asdict(config),

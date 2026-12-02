@@ -51,6 +51,7 @@ def test_apply_stores_and_get_round_trips(monkeypatch):
     assert client.get("ConfigMap", "run-config") == manifest
     # Server-side apply params reach the API server.
     apply_request = server.requests_seen[0]
+    assert apply_request.method == "PATCH"
     assert "fieldManager=noka-bootstrap" in apply_request.url
     assert "force=true" in apply_request.url
     assert apply_request.headers["Content-Type"] == "application/apply-patch+yaml"

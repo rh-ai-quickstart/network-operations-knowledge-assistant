@@ -14,12 +14,14 @@ class StubClient:
     def __init__(self, host, existing_token, verify_ssl):
         self.host = host
 
-    def get_pipeline_id(self, name):
+    def get_pipeline_id(self, name, *, namespace):
+        assert name == trigger_module.PIPELINE_DISPLAY_NAME
+        assert namespace == "noka"
         return self.pipeline_id
 
     def run_pipeline(self, **kwargs):
         StubClient.submitted = kwargs
-        run = type("Run", (), {"id": "run-123", "name": kwargs["job_name"]})()
+        run = type("Run", (), {"run_id": "run-123", "display_name": kwargs["job_name"]})()
         return run
 
 
@@ -55,7 +57,7 @@ def test_trigger_submits_the_run(stub_client):
     assert StubClient.submitted["pipeline_id"] == "existing-pipeline-id"
     assert StubClient.submitted["job_name"] == "noka-fine-tuning-20261201"
     assert StubClient.submitted["params"] == {"epochs": 5}
-    assert StubClient.submitted["namespace"] == "noka"
+    assert "namespace" not in StubClient.submitted
 
 
 def test_trigger_passes_none_when_no_params(stub_client):

@@ -23,6 +23,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from boto3.s3.transfer import TransferConfig
+
 from noka_osft.s4 import S4Settings, parse_s3_uri, s4_client
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,8 @@ CHECKPOINT_S3_PREFIX_ENV = "CHECKPOINT_S3_PREFIX"
 COMPLETE_MARKER = "_complete"
 # boto3's delete_objects accepts at most 1000 keys per call.
 DELETE_OBJECTS_CHUNK = 1000
+# Bound the number of parts S4 opens when finalizing a large upload.
+CHECKPOINT_UPLOAD_CONFIG = TransferConfig(multipart_chunksize=128 * 1024 * 1024)
 
 
 class CheckpointUploadError(Exception):
@@ -205,7 +209,7 @@ def upload_checkpoint(
     for path in files:
         key = f"{prefix}/{path.relative_to(checkpoint_dir).as_posix()}"
         logger.info("uploading %s (%d bytes)", key, path.stat().st_size)
-        client.upload_file(str(path), settings.bucket, key)
+        client.upload_file(str(path), settings.bucket, key, Config=CHECKPOINT_UPLOAD_CONFIG)
     client.put_object(Bucket=settings.bucket, Key=marker_key, Body=b"")
     return UploadResult(uri=f"s3://{settings.bucket}/{prefix}", uploaded=True)
 

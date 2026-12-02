@@ -8,12 +8,21 @@ Usage:
 
 import argparse
 import json
+import os
 import sys
+from math import isfinite
+from statistics import fmean
 
+from evals.composite import RAGAS_METRICS
 from evals.fixtures import load_questions
 from evals.pairs import BffClient, build_eval_pairs
 
 DEFAULT_TOP_K = 5
+
+
+def _mean_metric(scores: list[float]) -> float | None:
+    finite_scores = [score for score in scores if isfinite(score)]
+    return fmean(finite_scores) if finite_scores else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        from langchain_openai import ChatOpenAI
+        from langchain_openai import ChatOpenAI, OpenAIEmbeddings
         from ragas import evaluate
         from ragas.llms import LangchainLLMWrapper
     except ImportError as error:
@@ -43,8 +52,6 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-
-    import os
 
     questions = load_questions(args.questions)
     bff = BffClient(args.bff_url)
@@ -60,8 +67,19 @@ def main(argv: list[str] | None = None) -> int:
 
     from datasets import Dataset
 
-    result = evaluate(Dataset.from_list(records), llm=judge)
-    scores = {name: float(value) for name, value in result.items()}
+    embedding_url = os.environ.get("EVAL_EMBEDDING_API_URL")
+    embeddings = (
+        OpenAIEmbeddings(
+            base_url=embedding_url,
+            model=os.environ["EVAL_EMBEDDING_MODEL"],
+            api_key=os.environ.get("EVAL_EMBEDDING_API_KEY", "EMPTY"),
+            check_embedding_ctx_length=False,
+        )
+        if embedding_url
+        else None
+    )
+    result = evaluate(Dataset.from_list(records), llm=judge, embeddings=embeddings)
+    scores = {name: _mean_metric(result[name]) for name in RAGAS_METRICS}
 
     with open(args.output, "w", encoding="utf-8") as handle:
         json.dump(scores, handle, indent=2)

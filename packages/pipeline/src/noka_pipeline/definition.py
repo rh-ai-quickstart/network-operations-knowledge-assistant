@@ -30,10 +30,9 @@ chart values at COMPILE time — changing it regenerates the manifest
 (``make pipelines-compile``); how hard one run trains (epochs, batch
 size, learning rate, unfreeze ratio) is a per-run pipeline parameter.
 
-Mechanics forced by the kfp 2.x launcher: run-id-dependent values flow
-through command/args (the launcher substitutes ``{{$.pipeline_job_uuid}}``
-placeholders in args but NOT in env values), so the evals step reads its
-run-scoped endpoints from positional shell arguments. The run pods use
+Run-scoped steps read the KFP run label through the Kubernetes Downward
+API. The kubelet expands it in command and args, including the eval step's
+positional shell arguments. The run pods use
 the DSPA's own ``pipeline-runner-<dspa>`` service account; the RBAC those
 steps need (TrainJob/InferenceService/Deployment/Service + MLflow edit)
 is granted by chart/templates/pipeline-rbac.yaml.
@@ -43,23 +42,34 @@ import json
 from dataclasses import dataclass
 
 from kfp import dsl
-from kfp.kubernetes import set_timeout, use_config_map_as_volume, use_secret_as_env
+from kfp.kubernetes import (
+    set_image_pull_policy,
+    set_timeout,
+    use_config_map_as_volume,
+    use_field_path_as_env,
+    use_secret_as_env,
+)
 
 PIPELINE_NAME = "noka-fine-tuning"
+# Display name of the compiled Pipeline CR. The KFP API's name-based
+# lookup (Client.get_pipeline_id) filters on display_name, not the CR
+# name — trigger.py and compile.py must agree on this single source.
+PIPELINE_DISPLAY_NAME = "NOKA fine-tuning chain"
 
-# The pipeline run's job id, substituted by the launcher at runtime. Only
-# usable in command/args (see module docstring).
-RUN_ID = dsl.PIPELINE_JOB_ID_PLACEHOLDER
+RUN_ID_ENV = "NOKA_PIPELINE_RUN_ID"
+RUN_ID_FIELD = "metadata.labels['pipeline/runid']"
+RUN_ID = f"$({RUN_ID_ENV})"
 
 # Object names shared with the chart (bootstrap.eval_endpoints owns the
 # full naming scheme; only the URLs the evals step targets live here).
 BRIDGE_SERVICE_URL = "http://noka-tuned-llm"
 EVAL_BFF_URL = f"http://noka-eval-bff-{RUN_ID}:8000"
+OGX_EMBEDDING_API_URL = "http://ogx-ai:8321/v1"
 
 # Secrets/ConfigMaps the chart renders that the steps mount.
 S4_CREDENTIALS_SECRET = "s4-credentials"
 HF_TOKEN_SECRET = "hf-token"
-MLFLOW_CA_CONFIG_MAP = "openshift-service-ca.crt"
+MLFLOW_CA_CONFIG_MAP = "noka-pipeline-service-ca"
 MLFLOW_CA_MOUNT_PATH = "/etc/mlflow-ca"
 
 # Step wall-clock caps (the launcher kills the pod here, failing the
@@ -111,6 +121,10 @@ class PipelineConfig:
     mlflow_tracking_uri: str
     mlflow_workspace: str
     mlflow_experiment: str
+    embedding_model: str = ""
+    sdg_max_completions: int = 0
+    ragas_judge_url: str = ""
+    ragas_judge_model: str = ""
     vector_store_name: str = "noc-corpus"
     checkpoint_s3_prefix: str = "checkpoints"
     trainer_resources: dict | None = None
@@ -170,8 +184,7 @@ def _hf_token(task: dsl.PipelineTask, config: PipelineConfig) -> None:
 # The evals step's script: both legs + MLflow logging + the gate, against
 # the per-run endpoints. Mirrors chart/templates/eval-job.yaml with the
 # run-scoped values ($1 BFF URL, $2 run id, $3 gate-report output path)
-# passed as positional args because env values are not placeholder-
-# substituted by the launcher. evals-gate's exit code IS the gate
+# passed as positional args for kubelet expansion. evals-gate's exit code IS the gate
 # verdict: a failed gate fails this step, so promotion is skipped.
 EVALS_SCRIPT = """\
 set -e
@@ -321,7 +334,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
 
     @dsl.pipeline(
         name=PIPELINE_NAME,
-        display_name="NOKA fine-tuning chain",
+        display_name=PIPELINE_DISPLAY_NAME,
         description=(
             "SDG -> OSFT TrainJob -> per-run eval endpoints -> evals + "
             "promotion gate -> MLflow registry promotion"
@@ -339,11 +352,21 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
         # other step: a cache-hit teardown would skip the delete entirely.
         teardown = eval_endpoints_down()
         teardown.set_caching_options(False)
+        set_image_pull_policy(teardown, "Always")
         with dsl.ExitHandler(exit_task=teardown):
             sdg_task = sdg()
+            # Step images carry the stable dev tag and are re-pushed on
+            # rebuilds (the repo's same-tag redeploy workflow): without
+            # Always, a node that cached an older build of the same tag
+            # silently runs stale code.
+            set_image_pull_policy(sdg_task, "Always")
             sdg_task.set_env_variable("VLLM_API_BASE", config.teacher_url)
             sdg_task.set_env_variable("TEACHER_MODEL", config.teacher_model)
             sdg_task.set_env_variable("SDG_WAIT_SECONDS", config.sdg_wait_seconds)
+            if config.sdg_max_completions:
+                sdg_task.set_env_variable(
+                    "SDG_MAX_COMPLETIONS_PER_PROMPT", str(config.sdg_max_completions)
+                )
             _s4_env(sdg_task, config.bucket)
             sdg_task.set_caching_options(False)
             set_timeout(sdg_task, SDG_TIMEOUT_SECONDS)
@@ -355,25 +378,35 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                 unfreeze_rank_ratio=unfreeze_rank_ratio,
             )
             train_task.set_caching_options(False)
+            set_image_pull_policy(train_task, "Always")
             set_timeout(train_task, TRAIN_TIMEOUT_SECONDS)
             train_task.after(sdg_task)
 
             up_task = eval_endpoints_up()
             up_task.set_caching_options(False)
+            set_image_pull_policy(up_task, "Always")
             set_timeout(up_task, ENDPOINTS_TIMEOUT_SECONDS)
             up_task.after(train_task)
 
             evals_task = evals()
             evals_task.set_env_variable("MODEL_URL", BRIDGE_SERVICE_URL)
             evals_task.set_env_variable("MODEL_NAME", config.base_model)
-            # The RAGAS judge targets the same tuned endpoint (/v1).
-            evals_task.set_env_variable("EVAL_MODEL_API_URL", f"{BRIDGE_SERVICE_URL}/v1")
-            evals_task.set_env_variable("EVAL_MODEL_NAME", config.base_model)
+            evals_task.set_env_variable(
+                "EVAL_MODEL_API_URL", config.ragas_judge_url or f"{BRIDGE_SERVICE_URL}/v1"
+            )
+            evals_task.set_env_variable(
+                "EVAL_MODEL_NAME", config.ragas_judge_model or config.base_model
+            )
+            evals_task.set_env_variable("EVAL_JUDGE_REQUIRED", "false")
+            if config.embedding_model:
+                evals_task.set_env_variable("EVAL_EMBEDDING_API_URL", OGX_EMBEDDING_API_URL)
+                evals_task.set_env_variable("EVAL_EMBEDDING_MODEL", config.embedding_model)
             evals_task.set_env_variable("LM_EVAL_CMD", "lm_eval")
             evals_task.set_env_variable("HF_HOME", "/app/hf-cache")
             _mlflow_env(evals_task, config)
             _hf_token(evals_task, config)
             evals_task.set_caching_options(False)
+            set_image_pull_policy(evals_task, "Always")
             set_timeout(evals_task, EVALS_TIMEOUT_SECONDS)
             evals_task.after(up_task)
 
@@ -381,6 +414,10 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             _s4_env(promote_task, config.bucket)
             _mlflow_env(promote_task, config)
             promote_task.set_caching_options(False)
+            set_image_pull_policy(promote_task, "Always")
             set_timeout(promote_task, PROMOTE_TIMEOUT_SECONDS)
+
+        for task in (train_task, up_task, evals_task, promote_task, teardown):
+            use_field_path_as_env(task, RUN_ID_ENV, RUN_ID_FIELD)
 
     return fine_tuning

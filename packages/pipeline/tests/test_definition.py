@@ -3,8 +3,7 @@
 These exercise the real kfp compiler (no doubles), then read the IR back
 and assert the mechanics the chain depends on: step order, the exit
 handler tearing the eval endpoints down, caching disabled (a cached
-teardown would leak the serving GPU), run-id placeholders living in args
-(never env — the launcher does not substitute env values), the gate
+teardown would leak the serving GPU), run IDs from pod metadata, the gate
 report artifact handoff, and the per-model vLLM serving args.
 """
 
@@ -92,19 +91,15 @@ def test_caching_disabled_on_every_step(compiled):
         assert task.get("cachingOptions", {}).get("enableCache") is not True, name
 
 
-def test_run_id_placeholders_only_in_args(compiled):
-    """The launcher substitutes {{$.pipeline_job_uuid}} in command/args
-    only — every run-scoped value must live there, never in env."""
-    for name in ("sdg", "osft-train", "eval-endpoints-up", "evals", "promote"):
+def test_run_scoped_steps_read_the_run_id_from_pod_metadata(compiled):
+    executors = compiled["platform"]["platforms"]["kubernetes"]["deploymentSpec"]["executors"]
+    for name in ("osft-train", "eval-endpoints-up", "evals", "promote", "eval-endpoints-down"):
+        assert executors[f"exec-{name}"]["fieldPathAsEnv"] == [
+            {"fieldPath": "metadata.labels['pipeline/runid']", "name": "NOKA_PIPELINE_RUN_ID"}
+        ]
         container = container_of(compiled["ir"], name)
-        args = " ".join(str(arg) for arg in container.get("args", []))
-        command = " ".join(str(part) for part in container["command"])
-        if "pipeline_job_uuid" in args + command:
-            for env in container.get("env", []):
-                assert "pipeline_job_uuid" not in str(env.get("value", "")), name
-
-    train_args = [str(a) for a in container_of(compiled["ir"], "osft-train")["args"]]
-    assert "{{$.pipeline_job_uuid}}" in train_args
+        command_and_args = container["command"] + container.get("args", [])
+        assert any("$(NOKA_PIPELINE_RUN_ID)" in str(part) for part in command_and_args)
 
 
 def test_train_step_receives_the_checkpoint_and_hyperparameters(compiled):
@@ -120,7 +115,7 @@ def test_train_step_receives_the_checkpoint_and_hyperparameters(compiled):
 def test_checkpoint_uri_flows_to_endpoints_and_promotion(compiled):
     """Both the endpoints-up step and promotion target the raw S4 prefix
     the TrainJob uploads to (sanitized base model, pipeline-<runId>)."""
-    expected_suffix = "checkpoints/openai_gpt-oss-20b/pipeline-{{$.pipeline_job_uuid}}"
+    expected_suffix = "checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)"
     up_args = [str(a) for a in container_of(compiled["ir"], "eval-endpoints-up")["args"]]
     promote_args = [str(a) for a in container_of(compiled["ir"], "promote")["args"]]
     assert f"s3://noka-artifacts/{expected_suffix}" in up_args
@@ -145,8 +140,8 @@ def test_evals_step_targets_per_run_endpoints(compiled):
     command = [str(part) for part in container["command"]]
     script = command[2]
     positional = command[4:]
-    assert positional[0] == "http://noka-eval-bff-{{$.pipeline_job_uuid}}:8000"
-    assert positional[1] == "{{$.pipeline_job_uuid}}"
+    assert positional[0] == "http://noka-eval-bff-$(NOKA_PIPELINE_RUN_ID):8000"
+    assert positional[1] == "$(NOKA_PIPELINE_RUN_ID)"
     env = {e["name"]: e["value"] for e in container["env"]}
     assert env["MODEL_URL"] == "http://noka-tuned-llm"
     assert env["MODEL_NAME"] == BASE_MODEL
@@ -170,7 +165,7 @@ def test_secrets_and_volumes(compiled):
     promote = platform["exec-promote"]
     assert promote["secretAsEnv"][0]["secretName"] == "s4-credentials"
     evals = platform["exec-evals"]
-    assert evals["configMapAsVolume"][0]["configMapName"] == "openshift-service-ca.crt"
+    assert evals["configMapAsVolume"][0]["configMapName"] == "noka-pipeline-service-ca"
     # Default config has no HF token secret mounted.
     assert all(s["secretName"] != "hf-token" for s in evals.get("secretAsEnv", []))
 
@@ -211,7 +206,7 @@ def test_vllm_serving_args_follow_the_base_model(tmp_path):
     # The sanitized checkpoint prefix follows the model id.
     assert (
         "s3://noka-artifacts/checkpoints/teknium_OpenHermes-2.5-Mistral-7B/"
-        "pipeline-{{$.pipeline_job_uuid}}" in args
+        "pipeline-$(NOKA_PIPELINE_RUN_ID)" in args
     )
 
 

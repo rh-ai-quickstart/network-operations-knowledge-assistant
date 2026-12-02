@@ -67,12 +67,12 @@ class FakeSession:
 
 
 class FakeK8sServer:
-    """Objects dict keyed (kind, name); serves GET/POST/DELETE on them."""
+    """Objects dict keyed (kind, name); serves GET/PATCH/DELETE on them."""
 
     def __init__(self, namespace: str = "noka") -> None:
         self.namespace = namespace
         self.objects: dict[tuple[str, str], dict] = {}
-        # Optional hook: next N POSTs fail with this status (e.g. 403).
+        # Optional hook: next N PATCHes fail with this status (e.g. 403).
         self.fail_posts_with: int | None = None
         self.requests_seen: list[FakeRequest] = []
 
@@ -88,7 +88,7 @@ class FakeK8sServer:
             if (kind, name) in self.objects:
                 return FakeResponse(200, self.objects[(kind, name)])
             return FakeResponse(404, text="NotFound")
-        if request.method == "POST":
+        if request.method == "PATCH":
             if self.fail_posts_with is not None:
                 status, self.fail_posts_with = self.fail_posts_with, None
                 return FakeResponse(status, text="Forbidden")

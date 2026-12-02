@@ -82,6 +82,17 @@ spec:
             - {{ . | quote }}
             {{- end }}
           env:
+            # The container runs non-root with HOME=/, which is read-only:
+            # several vLLM paths (transformers' config/speculator fetch,
+            # model-registry info cache, tvm_ffi JIT builds) write to
+            # ~/.cache and crash-loop the pod before any weights download.
+            # --download-dir only covers vLLM's own weight download, not
+            # these. HOME on the writable PVC redirects every ~-relative
+            # cache path; HF_HOME keeps the HF cache off the image layer.
+            - name: HOME
+              value: /model-cache
+            - name: HF_HOME
+              value: /model-cache
             {{- with .Values.serving.hfToken }}
             - name: HF_TOKEN
               valueFrom:

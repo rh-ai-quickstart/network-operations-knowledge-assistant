@@ -81,7 +81,7 @@ class K8sClient:
         if not name:
             raise K8sError(f"{kind} manifest has no metadata.name")
         response = self._request(
-            "POST",
+            "PATCH",
             self._url(kind, name),
             params={"fieldManager": FIELD_MANAGER, "force": "true"},
             headers={"Content-Type": "application/apply-patch+yaml"},

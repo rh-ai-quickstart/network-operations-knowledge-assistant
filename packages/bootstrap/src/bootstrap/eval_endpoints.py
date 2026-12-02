@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 # Fixed names the shared OGX provider URL and the eval legs target.
 BRIDGE_SERVICE_NAME = "noka-tuned-llm"
 OGX_TUNED_PROVIDER_PREFIX = "noka-llm-tuned"
+CHECKPOINT_DIR = "/model"
+VLLM_PORT = 8080
+# KServe adds a predictor suffix and the namespace to the hostname.
+EVAL_LLM_RUN_ID_LENGTH = 16
 DEFAULT_POLL_INTERVAL_SECONDS = 15.0
 DEFAULT_WAIT_SECONDS = 1800.0
 # vLLM args after --model/--served-model-name when the caller passes none:
@@ -63,7 +67,8 @@ class EvalEndpointError(Exception):
 
 
 def eval_llm_name(run_id: str) -> str:
-    return f"noka-eval-llm-{run_id}"
+    short_run_id = run_id.replace("-", "")[:EVAL_LLM_RUN_ID_LENGTH]
+    return f"noka-eval-llm-{short_run_id}"
 
 
 def eval_bff_name(run_id: str) -> str:
@@ -89,6 +94,7 @@ def build_inference_service(
     ``app: isvc.<name>-predictor`` — the bridge Service selects that.
     """
     name = eval_llm_name(run_id)
+    checkpoint_mounts = [{"name": "model", "mountPath": CHECKPOINT_DIR}]
     return {
         "apiVersion": "serving.kserve.io/v1beta1",
         "kind": "InferenceService",
@@ -105,8 +111,9 @@ def build_inference_service(
                         "image": bootstrap_image,
                         "imagePullPolicy": "Always",
                         "command": ["python", "-m", "bootstrap", "fetch-checkpoint"],
-                        "args": [checkpoint_s3_uri, "/model"],
+                        "args": [checkpoint_s3_uri, CHECKPOINT_DIR],
                         "env": _s4_env(bucket),
+                        "volumeMounts": checkpoint_mounts,
                     }
                 ],
                 "containers": [
@@ -115,11 +122,17 @@ def build_inference_service(
                         # carry this name.
                         "name": "kserve-container",
                         "image": vllm_image,
+                        "command": ["vllm", "serve"],
+                        "ports": [{"containerPort": VLLM_PORT}],
+                        "volumeMounts": checkpoint_mounts,
+                        "env": [{"name": "HOME", "value": "/tmp"}],
                         "args": [
-                            "--model",
-                            "/model",
+                            CHECKPOINT_DIR,
                             "--served-model-name",
                             base_model,
+                            "--port",
+                            str(VLLM_PORT),
+                            "--enable-tokenizer-info-endpoint",
                             # Model-specific extras (--tool-call-parser,
                             # --max-model-len, tensor parallelism...) come
                             # from the caller so a non-gpt-oss base model
@@ -128,7 +141,7 @@ def build_inference_service(
                             *(vllm_args if vllm_args is not None else DEFAULT_VLLM_ARGS),
                         ],
                         "readinessProbe": {
-                            "httpGet": {"path": "/health", "port": 8080},
+                            "httpGet": {"path": "/health", "port": VLLM_PORT},
                             "initialDelaySeconds": 120,
                             "periodSeconds": 10,
                             "failureThreshold": 60,
@@ -158,7 +171,7 @@ def build_bridge_service(run_id: str) -> dict:
             "labels": {"noka-pipeline-managed": "true", "noka-pipeline-run": run_id},
         },
         "spec": {
-            "ports": [{"port": 80, "targetPort": 8080, "name": "http"}],
+            "ports": [{"port": 80, "targetPort": VLLM_PORT, "name": "http"}],
             "selector": {"app": f"isvc.{eval_llm_name(run_id)}-predictor"},
         },
     }
@@ -329,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bucket", default="noka-artifacts", help="S4 bucket")
     parser.add_argument("--bootstrap-image", help="noka-bootstrap image (fetch initContainer)")
     parser.add_argument(
-        "--vllm-image", default="vllm/vllm-openai:v0.11.1", help="vLLM server image"
+        "--vllm-image", default="vllm/vllm-openai:v0.34.0", help="vLLM server image"
     )
     parser.add_argument("--bff-image", help="noka-bff image (per-run BFF)")
     parser.add_argument("--vector-store-name", default="noc-corpus", help="OGX vector store name")

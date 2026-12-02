@@ -35,6 +35,7 @@ def composite_score(
     judge_scores: dict[str, float] | None = None,
     correctness_threshold: float = JUDGE_CORRECTNESS_THRESHOLD,
     refusal_threshold: float = JUDGE_REFUSAL_THRESHOLD,
+    composite_threshold: float = PASS_THRESHOLD,
 ) -> dict:
     """Compute the composite score and its breakdown.
 
@@ -56,8 +57,8 @@ def composite_score(
             "ragas_mean": ragas_mean,
         },
         "composite": composite,
-        "threshold": PASS_THRESHOLD,
-        "passed": composite >= PASS_THRESHOLD,
+        "threshold": composite_threshold,
+        "passed": composite >= composite_threshold,
     }
     if judge_scores is None:
         return report

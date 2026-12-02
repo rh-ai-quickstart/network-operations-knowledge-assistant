@@ -79,12 +79,14 @@ def test_terminal_condition_ignores_nonterminal_and_false():
     running = {"status": {"conditions": [{"type": "Created", "status": "True"}]}}
     assert terminal_condition(running) is None
     not_yet = {"status": {"conditions": [{"type": "Succeeded", "status": "False"}]}}
-    assert terminal_condition(not_yet) == ("Succeeded", "False")
+    assert terminal_condition(not_yet) is None
 
 
 def test_terminal_condition_reports_succeeded_and_failed():
     succeeded = {"status": {"conditions": [{"type": "Succeeded", "status": "True"}]}}
     assert terminal_condition(succeeded) == ("Succeeded", "True")
+    complete = {"status": {"conditions": [{"type": "Complete", "status": "True"}]}}
+    assert terminal_condition(complete) == ("Complete", "True")
     failed = {"status": {"conditions": [{"type": "Failed", "status": "True"}]}}
     assert terminal_condition(failed) == ("Failed", "True")
 
@@ -112,7 +114,7 @@ def test_launch_trainjob_waits_for_success():
     manifest = build_manifest()
     polls = [
         trainjob_status(manifest, [{"type": "Created", "status": "True"}]),
-        trainjob_status(manifest, [{"type": "Succeeded", "status": "True"}]),
+        trainjob_status(manifest, [{"type": "Complete", "status": "True"}]),
     ]
     applied: list[dict] = []
     client = type("StubClient", (), {})()
@@ -123,7 +125,7 @@ def test_launch_trainjob_waits_for_success():
         client, manifest, timeout_seconds=10, clock=FakeClock(), sleep=lambda seconds: None
     )
 
-    assert result["status"]["conditions"][0]["type"] == "Succeeded"
+    assert result["status"]["conditions"][0]["type"] == "Complete"
     assert applied == [manifest]
 
 

@@ -20,8 +20,11 @@ library those deferred pieces will invoke.
 
 import logging
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+from boto3.s3.transfer import TransferConfig
 
 from bootstrap.mlflow_registry import find_model_version, register_model_version
 from bootstrap.model_sync import COMPLETE_MARKER, ModelSyncError, upload_snapshot
@@ -30,6 +33,9 @@ from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRAINING_ALGORITHM = "osft"
+# Keep each checkpoint file to one streaming GET. S4 can exhaust its file
+# descriptors when large checkpoints are split into hundreds of ranged GETs.
+CHECKPOINT_DOWNLOAD_CONFIG = TransferConfig(multipart_threshold=sys.maxsize)
 
 
 class CheckpointGateError(Exception):
@@ -90,7 +96,7 @@ def parse_gate_report(report: dict) -> float:
         raise CheckpointGateError(f"gate report must be a dict, got {type(report).__name__}")
     composite = report.get("composite")
     # bool is an int subclass; a bare true/false is not a composite score.
-    if isinstance(composite, bool) or not isinstance(composite, (int, float)):
+    if isinstance(composite, bool) or not isinstance(composite, int | float):
         raise CheckpointGateError(f"gate report has no composite score: {report!r}")
     if report.get("passed") is not True:
         raise CheckpointGateError(
@@ -345,7 +351,7 @@ def fetch_checkpoint(
         target = destination / key.removeprefix(prefix + "/")
         target.parent.mkdir(parents=True, exist_ok=True)
         logger.info("downloading %s", key)
-        client.download_file(bucket, key, str(target))
+        client.download_file(bucket, key, str(target), Config=CHECKPOINT_DOWNLOAD_CONFIG)
     return destination
 
 

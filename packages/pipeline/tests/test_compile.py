@@ -39,6 +39,8 @@ def minimal_values(**overrides) -> dict:
         "bootstrap": {"image": "noka-bootstrap", "bucket": "noka-artifacts"},
         "bff": {"image": "noka-bff", "ogxVectorStoreName": "noc-corpus"},
         "evals": {"job": {"image": "noka-evals", "experimentName": "noka-evals"}},
+        "embedding": {"modelId": "org/test-embed"},
+        "pipelines": {"evalVllmImage": "vllm/vllm-openai:v0.34.0"},
         "osft": {
             "image": "noka-osft-trainer",
             "baseModel": "openai/gpt-oss-20b",
@@ -101,7 +103,7 @@ def test_config_from_real_chart_values(values):
 
     assert config.images.bootstrap == "quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0"
     assert config.images.trainer == "quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0"
-    assert config.images.vllm == "vllm/vllm-openai:v0.11.1"
+    assert config.images.vllm == "vllm/vllm-openai:v0.34.0"
     assert config.base_model == "openai/gpt-oss-20b"
     assert config.bucket == "noka-artifacts"
     # The model-cache PVC download-dir does not apply to the per-run
@@ -175,7 +177,9 @@ def test_pipeline_parameters_come_from_osft_values():
 
 
 def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
-    values = minimal_values()
+    values = minimal_values(
+        pipelines={"ragasJudge": {"url": "http://independent-judge/v1", "model": "judge-model"}}
+    )
     config = config_from_values(values)
     output = tmp_path / "manifest.yaml"
 
@@ -194,6 +198,10 @@ def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
     # The compiled spec and the platform features both ride the version.
     assert "pipelineSpec" in version_doc["spec"]
     assert "platformSpec" in version_doc["spec"]
+    compiled = output.read_text(encoding="utf-8")
+    assert "sentence-transformers/org/test-embed" in compiled
+    assert "http://independent-judge/v1" in compiled
+    assert "judge-model" in compiled
 
 
 def test_chart_template_substitutes_the_namespace_placeholder():

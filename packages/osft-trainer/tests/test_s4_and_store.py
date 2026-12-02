@@ -46,7 +46,7 @@ class FakeS3Client:
             page["NextContinuationToken"] = str(start + self.page_size)
         return page
 
-    def upload_file(self, path, bucket, key):
+    def upload_file(self, path, bucket, key, Config=None):  # noqa: N803
         self.uploads.append((bucket, key))
         self.operations.append(("upload", key))
         self.existing_keys.add(key)

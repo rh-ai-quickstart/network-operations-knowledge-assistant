@@ -296,6 +296,17 @@ guardrails:
 # (see APPENG-7105).
 pipelines:
   enabled: false
+  # -- Separate from the teacher. Tuned checkpoints use the trainer's newer
+  # Transformers tokenizer serialization.
+  evalVllmImage: vllm/vllm-openai:v0.34.0
+  # -- Limit the teacher's completions per prompt for pipeline smoke runs.
+  # Zero uses the completion counts defined by each SDG flow.
+  sdgMaxCompletionsPerPrompt: 0
+  # -- Optional independent RAGAS judge. Set both to override self-judging
+  # with the tuned checkpoint.
+  ragasJudge:
+    url: ""
+    model: ""
   # -- DSPA name; the operator deploys its components under this name.
   name: noka-pipelines
   # -- S3 basePath (under bootstrap.bucket) where pipeline runs store
@@ -330,6 +341,14 @@ pipelines:
 # after its eval gate passes.
 osft:
   enabled: false
+  # -- Render the static osft-train TrainJob (the manual/no-pipeline
+  # training path). The TrainingRuntime (osft-trainingruntime.yaml) is
+  # rendered on osft.enabled alone because the fine-tuning pipeline's
+  # per-run TrainJobs reference it too — set this false when enabling
+  # osft only for the pipeline, so the static TrainJob does not launch a
+  # training run competing for the same GPUs.
+  trainJob:
+    enabled: true
   # -- Trainer image (runs python -m noka_osft.train)
   image: noka-osft-trainer
   # -- Base model fine-tuned (HuggingFace id; must match the served
@@ -375,6 +394,13 @@ osft:
       cpu: "8"
       memory: 64Gi
       nvidia.com/gpu: "1"
+  # -- Trainer pod tolerations, rendered into the TrainingRuntime the
+  # TrainJob references (the trainer.kubeflow.org trainer spec is flat —
+  # pod-level concerns like tolerations cannot travel with the TrainJob,
+  # they live in the runtime). GPU nodes commonly carry NoSchedule
+  # taints; without a matching toleration the trainer pod never
+  # schedules. Cluster-specific taint keys: set at deploy time.
+  tolerations: []
   # -- Scratch (emptyDir) for the HF base-model snapshot (~13GB) plus
   # the trained checkpoint before its S4 upload.
   scratchSize: 60Gi
