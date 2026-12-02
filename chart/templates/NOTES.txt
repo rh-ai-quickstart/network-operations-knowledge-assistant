@@ -9,10 +9,10 @@ Serving path: {{ .Values.serving.device | upper }}
 
 Get the external URLs:
 {{- if .Values.ui.route.enabled }}
-  oc get route ui     -n {{ .Release.Namespace }}     # chat UI (BFF proxied at /api)
+  oc get route {{ include "noka.serviceName" (dict "root" . "name" "ui") }} -n {{ .Release.Namespace }}     # chat UI (BFF proxied at /api)
 {{- else }}
   UI route disabled (non-OpenShift target?) — port-forward instead:
-  oc port-forward -n {{ .Release.Namespace }} svc/ui 8080:8080
+  oc port-forward -n {{ .Release.Namespace }} svc/{{ include "noka.serviceName" (dict "root" . "name" "ui") }} 8080:8080
 {{- end }}
   oc get route ogx-ai -n {{ .Release.Namespace }}     # OGX API
 
@@ -23,7 +23,7 @@ Jobs authenticate with the {{ .Values.mlflow.serviceAccount }}
 ServiceAccount (kubernetes-auth) and trust the openshift-service-ca.crt CA.
 
 Smoke test:
-  curl -sf "$(oc get route ui -n {{ .Release.Namespace }} -o jsonpath='{.spec.host}')/health"
+  curl -sf "$(oc get route {{ include "noka.serviceName" (dict "root" . "name" "ui") }} -n {{ .Release.Namespace }} -o jsonpath='{.spec.host}')/health"
   helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
 
 Post-install jobs: bootstrap (corpus -> S4), seed (S4 -> OGX vector store

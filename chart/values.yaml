@@ -20,6 +20,19 @@ global:
   # re-push the same tag (`make build-and-deploy`), and the chart forces a
   # rollout via the helm-revision pod annotation + imagePullPolicy: Always.
   imageTag: "0.1.0"
+  # -- Prefix the chart-rendered Service names with the Helm release name
+  # (release "noka" renders Service "noka-bff", "noka-ui", ...), so the
+  # generic short names cannot collide with another chart's Services in
+  # the same namespace. Every in-chart reference follows the toggle (UI
+  # nginx upstream, BFF guardrails/health URLs, eval-job endpoints, OGX
+  # moderation endpoint, SDG teacher URL), including the default
+  # in-cluster URLs held in values (bff.modelHealthUrl,
+  # ogx-ai.models.noka-llm.url, sdg.teacherUrl) and the compiled
+  # pipeline manifest — a custom/external URL passes through untouched.
+  # Default false: existing unprefixed deployments keep working;
+  # enabling on an existing release renames the Services in one upgrade
+  # (they are not stateful, nothing needs migrating).
+  prefixedServiceNames: false
 
 # ─── Serving (device-keyed) ────────────────────────────────────
 serving:
@@ -175,7 +188,9 @@ sdg:
   enabled: false
   # -- OpenAI-compatible base URL of the teacher: the sdg-teacher Service
   # the chart renders when sdg.teacher.enabled, or any external
-  # OpenAI-compatible endpoint.
+  # OpenAI-compatible endpoint. The chart rewrites the sdg-teacher host
+  # to the release-prefixed Service name when global.prefixedServiceNames
+  # is set; a custom external URL passes through untouched.
   teacherUrl: http://sdg-teacher:80/v1
   # -- Teacher model: the HF repo id the teacher vLLM downloads, its
   # --served-model-name (rendered by templates/sdg-teacher.yaml from this

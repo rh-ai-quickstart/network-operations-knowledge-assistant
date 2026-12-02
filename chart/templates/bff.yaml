@@ -1,3 +1,10 @@
+{{- /* The model health URL (single source of truth: noka.modelHealthUrl)
+       may point at the chart-rendered llama-server Service (the cpu-dev
+       overlay); rewrite that host to the release-prefixed Service when
+       global.prefixedServiceNames is set. Any other URL (the cpu/gpu
+       default targets the llm-service subchart's predictor) passes
+       through untouched. */}}
+{{- $modelHealthUrl := include "noka.rewriteServiceUrls" (dict "root" . "url" (include "noka.modelHealthUrl" .)) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -37,7 +44,7 @@ spec:
             - name: OGX_VECTOR_STORE_NAME
               value: {{ .Values.bff.ogxVectorStoreName | quote }}
             - name: MODEL_HEALTH_URL
-              value: {{ include "noka.modelHealthUrl" . | quote }}
+              value: {{ $modelHealthUrl | quote }}
             - name: MODEL_TIMEOUT_SECONDS
               value: {{ .Values.bff.modelTimeoutSeconds | quote }}
             - name: S4_HEALTH_URL
@@ -50,7 +57,7 @@ spec:
             - name: GUARDRAILS_ENABLED
               value: "true"
             - name: GUARDRAILS_BASE_URL
-              value: http://guardrails:8000
+              value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "guardrails")) | quote }}
             - name: GUARDRAILS_CONFIG_ID
               value: {{ .Values.guardrails.configId | quote }}
             {{- end }}
@@ -73,7 +80,9 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: bff # fixed name: the UI nginx.conf upstream is http://bff:8000
+  # Release-prefixed when global.prefixedServiceNames — the UI nginx
+  # upstream (the ui-nginx-conf ConfigMap) follows the same helper.
+  name: {{ include "noka.serviceName" (dict "root" . "name" "bff") }}
   labels:
     app: bff
 spec:

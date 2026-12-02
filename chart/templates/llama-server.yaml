@@ -98,7 +98,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: llama-server
+  name: {{ include "noka.serviceName" (dict "root" . "name" "llama-server") }}
   labels:
     app: llama-server
 spec:

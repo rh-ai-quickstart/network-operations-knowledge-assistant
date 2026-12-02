@@ -7,6 +7,41 @@
 {{- printf "%s/%s:%s" .root.Values.global.imageRegistry $component.image ($component.imageTag | default .root.Values.global.imageTag) -}}
 {{- end -}}
 
+{{/* DNS-facing resource name for a chart-rendered component: the five
+      Services (bff, ui, llama-server, guardrails, sdg-teacher), the UI
+      Route, and the config objects that must travel with them (the UI
+      nginx ConfigMap). Renders "<release>-<name>" when
+      global.prefixedServiceNames is true, the bare short name otherwise
+      (the default — existing deployments keep working). Every in-chart
+      reference to these Services (env URLs, nginx upstream, OGX
+      moderation endpoint) renders through this helper, so flipping the
+      toggle renames the Services and their consumers in one render.
+      Pass e.g. include "noka.serviceName" (dict "root" . "name" "bff") */}}
+{{- define "noka.serviceName" -}}
+{{- if .root.Values.global.prefixedServiceNames -}}
+{{- printf "%s-%s" .root.Release.Name .name -}}
+{{- else -}}
+{{- .name -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Rewrite the default in-cluster service URLs embedded in a string
+      (values-held URLs, the UI nginx conf, the compiled pipeline
+      manifest) to their release-prefixed forms. No-op unless
+      global.prefixedServiceNames; a URL pointing anywhere else (custom
+      host, external endpoint) passes through untouched — the rewrite
+      only matches the chart's own "<service>:" host pattern. Pass e.g.
+      include "noka.rewriteServiceUrls" (dict "root" . "url" $someUrl) */}}
+{{- define "noka.rewriteServiceUrls" -}}
+{{- $url := .url -}}
+{{- if .root.Values.global.prefixedServiceNames -}}
+{{- range $svc := list "bff" "llama-server" "guardrails" "sdg-teacher" -}}
+{{- $url = $url | replace (printf "http://%s:" $svc) (printf "http://%s:" (include "noka.serviceName" (dict "root" $.root "name" $svc))) -}}
+{{- end -}}
+{{- end -}}
+{{- $url -}}
+{{- end -}}
+
 {{/* True when the cpu-dev (llama-server) path resolves its GGUF through
       the platform MLflow model registry (serving.cpu.modelRegistry; needs
       mlflow.enabled — the registry is the platform MLflow service).

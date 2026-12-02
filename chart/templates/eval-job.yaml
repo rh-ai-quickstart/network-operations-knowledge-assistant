@@ -117,11 +117,11 @@ spec:
             # RAGAS judge targets the same in-cluster model server
             # (/v1 appended).
             - name: MODEL_URL
-              value: http://llama-server:8080
+              value: {{ printf "http://%s:8080" (include "noka.serviceName" (dict "root" . "name" "llama-server")) | quote }}
             - name: MODEL_NAME
               value: {{ include "noka.modelName" . | quote }}
             - name: EVAL_MODEL_API_URL
-              value: http://llama-server:8080/v1
+              value: {{ printf "http://%s:8080/v1" (include "noka.serviceName" (dict "root" . "name" "llama-server")) | quote }}
             - name: EVAL_MODEL_NAME
               value: {{ include "noka.modelName" . | quote }}
             {{- else }}
@@ -144,7 +144,7 @@ spec:
             # RAGAS pairs come from the BFF Service directly (the CI
             # runner goes through the UI route's proxy instead).
             - name: BFF_URL
-              value: http://bff:8000
+              value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "bff")) | quote }}
             # Per-read-gap timeout for the BFF stream in pairs.py; see
             # evals.job.requestTimeoutSeconds in values.yaml.
             - name: REQUEST_TIMEOUT_SECONDS

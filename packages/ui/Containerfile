@@ -24,7 +24,9 @@ FROM registry.access.redhat.com/ubi9/nginx-120
 # server — extend it with location snippets instead of adding a second
 # server block (the image's default_server would shadow it).
 COPY --from=builder /app/packages/ui/dist /opt/app-root/src
-COPY packages/ui/nginx.conf /opt/app-root/etc/nginx.default.d/noka.conf
+# Same file the chart renders into the ui-nginx-conf ConfigMap (the
+# baked copy is the compose/local fallback with the unprefixed upstream).
+COPY chart/files/ui-nginx.conf /opt/app-root/etc/nginx.default.d/noka.conf
 
 EXPOSE 8080
 

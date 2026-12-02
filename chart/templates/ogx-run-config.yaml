@@ -1,4 +1,10 @@
 {{- if index .Values "ogx-ai" "enabled" }}
+{{- /* ogx-ai.models.noka-llm.url may point at the chart-rendered
+       llama-server Service (the cpu-dev overlay); rewrite that host to
+       the release-prefixed Service when global.prefixedServiceNames is
+       set. Any other URL (the cpu/gpu default targets the llm-service
+       subchart's predictor) passes through untouched. */}}
+{{- $llmBaseUrl := include "noka.rewriteServiceUrls" (dict "root" . "url" (index .Values "ogx-ai" "models" "noka-llm" "url")) }}
 {{- /* Full OGX run-config, rendered by the parent chart instead of the
        ogx-ai subchart's own "run-config" ConfigMap (which stays rendered
        but unmounted). Reason: the subchart (0.8.7, latest upstream) has
@@ -38,7 +44,7 @@ data:
       - provider_id: noka-llm
         provider_type: remote::vllm
         config:
-          base_url: {{ index .Values "ogx-ai" "models" "noka-llm" "url" }}
+          base_url: {{ $llmBaseUrl }}
           api_token: {{ index .Values "ogx-ai" "models" "noka-llm" "apiToken" | default "fake" }}
           max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
           tls_verify: {{ index .Values "ogx-ai" "models" "noka-llm" "tlsVerify" | default false }}
@@ -94,7 +100,7 @@ data:
           # moderations.py), translating to NeMo Guardrails /v1/checks.
           # OGX only moderates requests whose body sets guardrails: true —
           # the BFF adds that flag when guardrails are enabled.
-          moderation_endpoint: http://bff:8000/moderations
+          moderation_endpoint: {{ printf "http://%s:8000/moderations" (include "noka.serviceName" (dict "root" . "name" "bff")) }}
           {{- else }}
           # Unset unless MODERATION_ENDPOINT is set in the ogx-ai env.
           # (`${env.X:+}` always resolves empty; `:=` uses the env value

@@ -19,5 +19,12 @@
 # placeholder literal is shared with NAMESPACE_PLACEHOLDER in
 # packages/pipeline/src/noka_pipeline/compile.py (pinned together by
 # test_compile.py).
-{{ $manifest | replace "NAMESPACE" .Release.Namespace }}
+{{- /* Namespace substitution first (see above), then the noka.rewriteServiceUrls
+       helper rewrites the manifest's baked default in-cluster URLs (the
+       sdg-teacher teacher URL) to their release-prefixed Service names
+       when global.prefixedServiceNames is set — a no-op otherwise, and
+       untouched for custom/external URLs baked verbatim. */}}
+{{- $rendered := $manifest | replace "NAMESPACE" .Release.Namespace }}
+{{- $rendered = include "noka.rewriteServiceUrls" (dict "root" . "url" $rendered) }}
+{{ $rendered }}
 {{- end }}

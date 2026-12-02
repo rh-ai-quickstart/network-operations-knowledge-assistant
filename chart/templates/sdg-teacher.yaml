@@ -130,7 +130,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: sdg-teacher
+  name: {{ include "noka.serviceName" (dict "root" . "name" "sdg-teacher") }}
   labels:
     app: sdg-teacher
 spec:

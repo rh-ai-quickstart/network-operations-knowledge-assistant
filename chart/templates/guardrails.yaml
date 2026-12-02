@@ -48,15 +48,17 @@ spec:
     - name: OPENAI_API_KEY
       value: not-used
 ---
-# Fixed-name Service in front of the operator-managed deployment. The
-# BFF's moderation adapter targets this Helm-controlled name, decoupled
-# from the operator's own Service (named after the CR) so renaming the CR
-# never touches the BFF config; the pod selector mirrors the pattern used
-# by other RHOAI quickstarts deploying NemoGuardrails.
+# Helm-controlled Service in front of the operator-managed deployment.
+# The BFF's moderation adapter targets this name, decoupled from the
+# operator's own Service (named after the CR) so renaming the CR never
+# touches the BFF config; the pod selector mirrors the pattern used by
+# other RHOAI quickstarts deploying NemoGuardrails. The name is
+# release-prefixed when global.prefixedServiceNames (the BFF's
+# GUARDRAILS_BASE_URL follows the same helper).
 apiVersion: v1
 kind: Service
 metadata:
-  name: guardrails
+  name: {{ include "noka.serviceName" (dict "root" . "name" "guardrails") }}
   labels:
     app.kubernetes.io/name: guardrails
     app.kubernetes.io/part-of: {{ .Chart.Name }}

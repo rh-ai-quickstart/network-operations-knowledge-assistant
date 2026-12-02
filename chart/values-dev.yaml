@@ -20,17 +20,27 @@ llm-service:
 # serving.cpu.modelUrl.
 
 bff:
-  # llama-server health endpoint (replaces the vLLM predictor /health)
+  # llama-server health endpoint (replaces the vLLM predictor /health).
+  # The chart rewrites the llama-server host to its release-prefixed
+  # Service name when global.prefixedServiceNames is set.
   modelHealthUrl: http://llama-server:8080/health
 
 ogx-ai:
   models:
     noka-llm:
-      # llama-server Service rendered by this chart. The llama.cpp
-      # context window (serving.cpu.ctxSize) is 8192: keep the
-      # completion budget well under it. The value matches the
-      # subchart's current default on purpose — pinned here so a
-      # subchart upgrade that raises the default cannot silently
-      # push the dev path past the context window.
+      # llama-server Service rendered by this chart. The llama.cpp context
+      # window (serving.cpu.ctxSize) is 8192: keep the completion budget
+      # well under it. The value matches the subchart's current default
+      # on purpose — pinned here so a subchart upgrade that raises the
+      # default cannot silently push the dev path past the context
+      # window. NOTE: the url must stay non-empty — the ogx-ai subchart
+      # fabricates a "<key>-vllm" URL for empty model urls and mutates
+      # the shared values before this chart's templates render. Under
+      # global.prefixedServiceNames this chart rewrites the host in its
+      # ogx-run-config (the config OGX actually serves from), but the
+      # ogx-ai subchart's wait-for-models init container reads the raw
+      # value — a prefixed cpu-dev deploy additionally needs
+      # --set "ogx-ai.models.noka-llm.url=http://<release>-llama-server:8080/v1"
+      # until the subchart grows a hook for it.
       url: http://llama-server:8080/v1
       maxTokens: 4096

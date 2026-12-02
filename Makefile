@@ -235,6 +235,7 @@ helm-lint: helm-dep
 	helm lint chart/ --set corpus.gsma.enabled=true
 	helm lint chart/ --set osft.enabled=true
 	helm lint chart/ --set evals.job.enabled=true --set evals.job.runId=lint
+	helm lint chart/ --set global.prefixedServiceNames=true
 
 ## helm-template: render manifests for all serving paths, the
 ## sdg-enabled path, and the guardrails-, pipelines-, GSMA-, OSFT-, and
@@ -255,6 +256,10 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set mlflow.rbac.create=false --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set global.prefixedServiceNames=true > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml --set global.prefixedServiceNames=true > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true --set global.prefixedServiceNames=true > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set global.prefixedServiceNames=true > /dev/null
 	# Negative paths: the eval-job template's `fail` guards must reject
 	# an enabled job without a runId, and one without the MLflow it logs
 	# to — a render that silently succeeded would deploy a broken Job.
@@ -274,7 +279,35 @@ helm-template: helm-dep
 		| grep -q "noka.io/ogx-run-config-checksum: $$SHA_ON" \
 		|| { echo "helm-template FAILED: ogx-run-config checksum annotation missing from the ogx-ai Deployment"; exit 1; }; \
 	echo "chart renders cleanly (cpu + gpu + cpu-dev + sdg + guardrails + pipelines + gsma + osft + evals)"; \
-	echo "ogx-run-config checksum verified (changes with config content, renders as ogx-ai pod annotation)"
+	echo "ogx-run-config checksum verified (changes with config content, renders as ogx-ai pod annotation)"; \
+	# Only the parent chart's documents below: the subcharts read raw
+	# values (their model URLs follow the toggle only via deploy-time
+	# overrides — see chart/values-dev.yaml), so their renders
+	# legitimately keep the short names.
+	PREFIXED="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml \
+		--set guardrails.enabled=true --set pipelines.enabled=true \
+		--set sdg.enabled=true --set sdg.teacher.enabled=true \
+		--set global.prefixedServiceNames=true)"; \
+	PARENT="$$(printf '%s\n' "$$PREFIXED" | awk '/^# Source: .*\/charts\// { in_doc = 0; next } /^# Source: .*\/templates\// { in_doc = 1 } in_doc')"; \
+	for svc in bff ui llama-server guardrails sdg-teacher; do \
+		echo "$$PARENT" | grep -q "name: $(HELM_RELEASE)-$$svc" \
+			|| { echo "helm-template FAILED: Service $$svc not release-prefixed"; exit 1; }; \
+	done; \
+	echo "$$PARENT" | grep -q "proxy_pass http://$(HELM_RELEASE)-bff:8000" \
+		|| { echo "helm-template FAILED: UI nginx upstream not release-prefixed"; exit 1; }; \
+	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-guardrails:8000"' \
+		|| { echo "helm-template FAILED: BFF guardrails URL not release-prefixed"; exit 1; }; \
+	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-llama-server:8080/health"' \
+		|| { echo "helm-template FAILED: bff.modelHealthUrl not release-prefixed"; exit 1; }; \
+	echo "$$PARENT" | grep -q "base_url: http://$(HELM_RELEASE)-llama-server:8080/v1" \
+		|| { echo "helm-template FAILED: OGX model URL not release-prefixed"; exit 1; }; \
+	echo "$$PARENT" | grep -q "moderation_endpoint: http://$(HELM_RELEASE)-bff:8000/moderations" \
+		|| { echo "helm-template FAILED: OGX moderation endpoint not release-prefixed"; exit 1; }; \
+	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-sdg-teacher:80/v1"' \
+		|| { echo "helm-template FAILED: SDG job teacher URL not release-prefixed"; exit 1; }; \
+	if echo "$$PARENT" | grep -q "http://bff:8000\|http://llama-server:8080\|http://guardrails:8000\|http://sdg-teacher:80"; then \
+		echo "helm-template FAILED: bare (unprefixed) in-cluster service URL left in the parent-chart render"; exit 1; fi; \
+	echo "prefixed service names verified (services + ui nginx + bff envs + ogx config + sdg job + pipeline manifest)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point).
 ## Injects a sha256 of the rendered ogx-run-config ConfigMap (plus the
