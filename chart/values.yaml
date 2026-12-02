@@ -79,11 +79,15 @@ bff:
   # rendered by the llm-service subchart; values-dev.yaml repoints it at
   # the llama-server Service.
   modelHealthUrl: http://gpt-oss-20b-vllm:80/health
-  # -- BFF timeout (seconds) for a full OGX chat completion. CPU-served
-  # models generate at single-digit tokens/s: a RAG prompt (~350 tokens)
-  # plus a few hundred answer tokens runs well past the BFF's 60s code
-  # default, which cut the stream right after the session event.
-  modelTimeoutSeconds: "300"
+  # -- BFF httpx timeout (seconds) for the OGX chat stream. httpx applies
+  # this as a per-read gap: it fires after this long WITHOUT data from
+  # OGX, not as a whole-request budget. CPU-served models go silent for
+  # minutes mid-chat — the file_search turn is followed by a full RAG
+  # prompt eval (~4 min for 3716 tokens on shared CPU) with no OGX events
+  # in between, so 300s cut the stream exactly one tool-call turn in. Keep
+  # it above the longest silent gap; client-side SSE keepalive pings cover
+  # every intermediary idle timeout while the BFF waits.
+  modelTimeoutSeconds: "900"
   resources:
     requests:
       cpu: 100m
