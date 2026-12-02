@@ -42,6 +42,7 @@ RUN_LOG_BATCH = "/api/2.0/mlflow/runs/log-batch"
 RUN_UPDATE = "/api/2.0/mlflow/runs/update"
 RUN_NAME_TAG = "mlflow.runName"
 RESOURCE_DOES_NOT_EXIST = "RESOURCE_DOES_NOT_EXIST"
+RESOURCE_ALREADY_EXISTS = "RESOURCE_ALREADY_EXISTS"
 REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_RUNS_PER_SEARCH = 25
 FINISHED_RUN_FILTER = "attributes.status = 'FINISHED'"
@@ -232,7 +233,17 @@ class MlflowEvalsClient:
         except MlflowResultsError as error:
             if error.error_code != RESOURCE_DOES_NOT_EXIST:
                 raise
-        response = self._request("POST", EXPERIMENT_CREATE, json_body={"name": experiment_name})
+        try:
+            response = self._request("POST", EXPERIMENT_CREATE, json_body={"name": experiment_name})
+        except MlflowResultsError as error:
+            # Two concurrent first-ever writers can race on experiment
+            # creation: the loser of experiments/create gets HTTP 400
+            # RESOURCE_ALREADY_EXISTS. The winner's experiment now
+            # exists, so one lookup retry resolves the race instead of
+            # failing the job with a confusing error.
+            if error.error_code != RESOURCE_ALREADY_EXISTS:
+                raise
+            return self._experiment_id(experiment_name)
         experiment_id = response.get("experiment_id")
         if not experiment_id:
             raise MlflowResultsError(f"MLflow experiment create returned no id: {response}")

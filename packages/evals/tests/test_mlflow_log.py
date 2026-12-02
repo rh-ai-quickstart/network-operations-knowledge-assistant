@@ -271,6 +271,82 @@ def test_log_finished_run_propagates_unrelated_lookup_errors():
         make_client(handler).log_finished_run("noka-evals", METRICS)
 
 
+def test_log_finished_run_survives_experiment_create_race():
+    # Two concurrent first-ever log_finished_run calls race on experiment
+    # creation: the loser of experiments/create gets HTTP 400
+    # RESOURCE_ALREADY_EXISTS (APPENG-7119). One lookup retry must
+    # resolve the race — the winner's experiment exists by then.
+    seen: list[httpx.Request] = []
+    state = {"experiment_exists": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path.endswith("/experiments/get-by-name"):
+            if state["experiment_exists"]:
+                return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+            # The other writer creates the experiment right after this
+            # first (not-found) lookup returns.
+            state["experiment_exists"] = True
+            return httpx.Response(
+                404, json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "no such"}
+            )
+        if path.endswith("/experiments/create"):
+            return httpx.Response(
+                400, json={"error_code": "RESOURCE_ALREADY_EXISTS", "message": "already exists"}
+            )
+        if path.endswith("/runs/create"):
+            return httpx.Response(200, json={"run": {"info": {"run_id": RUN_ID}}})
+        return httpx.Response(200, json={})
+
+    run_id = make_client(handler).log_finished_run("noka-evals", METRICS)
+    assert run_id == RUN_ID
+    # Exactly one lookup retry: get-by-name, create, get-by-name, then
+    # the run flow. No retry loop hammering a genuinely broken server.
+    lookups = [r for r in seen if r.url.path.endswith("/experiments/get-by-name")]
+    assert len(lookups) == 2
+    run_create = [json.loads(r.content) for r in seen if r.url.path.endswith("/runs/create")][0]
+    assert run_create["experiment_id"] == EXPERIMENT_ID
+
+
+def test_log_finished_run_race_retry_surfaces_persistent_absence():
+    # The retry is exactly one: if the experiment still does not exist
+    # after the RESOURCE_ALREADY_EXISTS (a server contradiction), the
+    # not-found error surfaces instead of retrying or creating again.
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/experiments/get-by-name"):
+            return httpx.Response(
+                404, json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "no such"}
+            )
+        if path.endswith("/experiments/create"):
+            return httpx.Response(
+                400, json={"error_code": "RESOURCE_ALREADY_EXISTS", "message": "already exists"}
+            )
+        raise AssertionError(f"unexpected request: {request.url.path}")
+
+    with pytest.raises(MlflowResultsError, match="HTTP 404") as excinfo:
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+    assert excinfo.value.error_code == "RESOURCE_DOES_NOT_EXIST"
+
+
+def test_log_finished_run_propagates_unrelated_create_errors():
+    # A create failure that is NOT RESOURCE_ALREADY_EXISTS (here: a
+    # server error) must surface, not be mistaken for a lost race.
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/experiments/get-by-name"):
+            return httpx.Response(
+                404, json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "no such"}
+            )
+        if path.endswith("/experiments/create"):
+            return httpx.Response(500, json={"error_code": "INTERNAL_ERROR", "message": "boom"})
+        raise AssertionError(f"unexpected request: {request.url.path}")
+
+    with pytest.raises(MlflowResultsError, match="HTTP 500"):
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+
+
 def test_log_finished_run_requires_create_response_id():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments/get-by-name"):

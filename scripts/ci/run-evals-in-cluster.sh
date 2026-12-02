@@ -140,12 +140,26 @@ judge_flags=(
 # --timeout 30m: the upgrade runs the same post-upgrade hooks `make
 # deploy` budgets 30m for (seed's OGX wait, model-sync); helm's default
 # 5m would cut them off mid-run.
-helm upgrade --install "$HELM_RELEASE" chart/ \
+if ! helm upgrade --install "$HELM_RELEASE" chart/ \
 	--namespace "$NAMESPACE" --reuse-values \
 	--set evals.job.enabled=true --set evals.job.runId="$run_id" \
 	"${judge_flags[@]}" \
 	"${hf_token_flags[@]}" \
 	--timeout 30m
+then
+	# The upgrade can fail AFTER the eval Job was applied (e.g. a
+	# post-upgrade hook blew the 30m budget). set -e would exit here
+	# silently while the Job keeps running (up to its
+	# activeDeadlineSeconds) and may later log a FINISHED MLflow run no
+	# verdict consumed. Name it so the operator can find or clean it up.
+	cat >&2 <<EOF
+ERROR: helm upgrade failed — the eval job may still be running (it is not being waited on).
+Check:   oc get -n $NAMESPACE job/$job
+Logs:    oc logs -n $NAMESPACE job/$job
+Cleanup: oc delete -n $NAMESPACE job/$job
+EOF
+	exit 1
+fi
 
 deadline=$(( $(date +%s) + budget_secs ))
 echo "Waiting for in-cluster eval job $job (gate verdict = job status, budget ${EVAL_JOB_WAIT})..."
