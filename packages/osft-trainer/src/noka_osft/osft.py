@@ -8,8 +8,8 @@ is trainable, zero-initialized. Because ``A``'s rows are orthonormal, the
 update provably stays in an r-dimensional subspace of the layer's input
 space — large enough to absorb the runbook knowledge, small enough to
 preserve the base model's general telecom knowledge. ``rank =
-round(unfreeze_rank_ratio · min(in, out))`` is the knob the notebooks
-recommend keeping in 0.2–0.3.
+max(1, round(unfreeze_rank_ratio · min(in, out)))`` is the knob the
+notebooks recommend keeping in 0.2–0.3.
 
 After training, ``merge_adapters`` folds ``ΔW`` back into ``W`` and
 restores the plain ``nn.Linear`` modules, so ``save_pretrained`` emits a
@@ -48,7 +48,7 @@ class OsftLinear(nn.Module):
             self.base.bias.requires_grad_(False)
         # A: frozen orthonormal rows (rank × in) — the fixed subspace.
         # A/B must match the base weight's dtype: a bf16 base (e.g.
-        # gpt-oss-20b loaded with torch_dtype="auto") against fp32
+        # gpt-oss-20b loaded with dtype="auto") against fp32
         # adapters crashes the first training step with a dtype
         # mismatch. The QR itself runs in fp32 (see orthogonal_rows);
         # only the stored matrices are cast.

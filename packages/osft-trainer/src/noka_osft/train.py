@@ -167,7 +167,7 @@ def _build_setup(config: TrainConfig) -> _TrainingSetup:
     # real batching exists.
     model_source = _resolve_model_source(config)
     tokenizer = AutoTokenizer.from_pretrained(model_source)
-    model = AutoModelForCausalLM.from_pretrained(model_source, torch_dtype="auto")
+    model = AutoModelForCausalLM.from_pretrained(model_source, dtype="auto")
     attach_adapters(model, config.unfreeze_rank_ratio, config.seed)
     model.to(device)
     trainable = trainable_parameter_count(model)
@@ -311,8 +311,10 @@ def _upload_or_keep_local(config: TrainConfig, settings: S4Settings, output_dir:
     if not result.uploaded:
         # The preflight refused reused names BEFORE training; a marker at
         # upload time means a concurrent run took the name while this one
-        # trained. Skipping would discard this run's checkpoint with a
-        # green exit — fail instead.
+        # trained (the marker-skip refusal here, and the conditional
+        # marker-write refusal in checkpoint_store, are the two points
+        # that catch the race). Skipping would discard this run's
+        # checkpoint with a green exit — fail instead.
         raise CheckpointUploadError(
             f"checkpoint name {checkpoint_name!r} was completed by a concurrent run "
             f"while this one trained ({result.uri}) — refusing to discard this run's "

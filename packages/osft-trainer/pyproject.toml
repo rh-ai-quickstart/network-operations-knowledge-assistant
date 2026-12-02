@@ -6,8 +6,10 @@ requires-python = ">=3.12"
 dependencies = [
     # S4 (S3-compatible) upload of the trained checkpoint (sources.py,
     # checkpoint_store.py). Torch and transformers stay in the opt-in
-    # ``train`` group — see below.
-    "boto3>=1.35",
+    # ``train`` group — see below. Floor 1.35.13: put_object gained the
+    # IfNoneMatch conditional-write parameter there (used for the
+    # completion-marker race guard).
+    "boto3>=1.35.13",
 ]
 
 [dependency-groups]
@@ -20,7 +22,9 @@ dev = [
 # never pull torch). The Containerfile installs this group.
 train = [
     "torch>=2.5",
-    "transformers>=4.53",
+    # Floor 4.56: from_pretrained gained the ``dtype`` kwarg there (the
+    # old ``torch_dtype`` is deprecated in 5.x and warns on every run).
+    "transformers>=4.56",
     # gpt-oss-20b ships pre-quantized MXFP4: transformers' Mxfp4HfQuantizer
     # refuses to load the checkpoint without accelerate (and, with kernels
     # absent, dequantizes it to bf16 — matching the adapter dtype logic).

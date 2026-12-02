@@ -494,7 +494,7 @@ train = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "boto3", specifier = ">=1.35" }]
+requires-dist = [{ name = "boto3", specifier = ">=1.35.13" }]
 
 [package.metadata.requires-dev]
 dev = [
@@ -504,7 +504,7 @@ dev = [
 train = [
     { name = "accelerate", specifier = ">=1.0" },
     { name = "torch", specifier = ">=2.5" },
-    { name = "transformers", specifier = ">=4.53" },
+    { name = "transformers", specifier = ">=4.56" },
 ]
 
 [[package]]

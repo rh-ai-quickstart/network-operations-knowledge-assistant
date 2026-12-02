@@ -14,8 +14,9 @@ uploaded/promoted checkpoint instead of the bare base model. When it exists it m
 the prefixes separate: not because the raw ``_complete`` marker could
 bypass the gate (``sync_checkpoint`` parses the gate report and refuses
 a failed one before its own staging marker is even considered — the
-marker only skips re-upload/MLflow registration), but because the two
-flows would otherwise overwrite each other's artifacts.
+marker only skips the re-upload; MLflow registration is still attempted
+and is itself idempotent by source), but because the two flows would
+otherwise overwrite each other's artifacts.
 """
 
 import logging
@@ -24,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from boto3.s3.transfer import TransferConfig
+from botocore.exceptions import ClientError
 
 from noka_osft.s4 import S4Settings, parse_s3_uri, s4_client
 
@@ -36,6 +38,12 @@ COMPLETE_MARKER = "_complete"
 DELETE_OBJECTS_CHUNK = 1000
 # Bound the number of parts S4 opens when finalizing a large upload.
 CHECKPOINT_UPLOAD_CONFIG = TransferConfig(multipart_chunksize=128 * 1024 * 1024)
+# Error codes meaning "this S3-compatible store has no conditional
+# writes" (seen across AWS S3 and Ceph RGW spellings).
+CONDITIONAL_WRITE_UNSUPPORTED_CODES = frozenset(
+    {"NotImplemented", "NotImplementedException", "NotImplementedError"}
+)
+PRECONDITION_FAILED_CODE = "PreconditionFailed"
 
 
 class CheckpointUploadError(Exception):
@@ -160,6 +168,46 @@ def uploaded_checkpoint_uri(
     return None
 
 
+def _write_completion_marker(client, bucket: str, marker_key: str, checkpoint_name: str) -> None:
+    """Write ``_complete`` conditionally so a concurrent run cannot silently win.
+
+    Two runs that both passed the preflight (neither saw a marker) can
+    still race the upload: both sweep, both upload, both write the
+    marker, both exit 0 — the earlier run's output is silently replaced.
+    ``IfNoneMatch="*"`` (S3 conditional writes) makes the marker put fail
+    with ``PreconditionFailed`` when another run already wrote it, so the
+    loser fails loudly instead of exiting green. This narrows, not
+    closes, the race: the loser's file uploads have already interleaved
+    with (and overwritten) the winner's, so the surviving prefix may
+    hold a mix — the immutable-TrainJob + bump-name workflow remains the
+    real guard; this only makes the collision visible.
+
+    Stores without conditional-write support answer ``NotImplemented``:
+    degrade to the unconditional write (today's behavior) with a loud
+    warning rather than failing every deploy on such a store.
+    """
+    try:
+        client.put_object(Bucket=bucket, Key=marker_key, Body=b"", IfNoneMatch="*")
+    except ClientError as error:
+        code = ((error.response or {}).get("Error") or {}).get("Code", "")
+        if code == PRECONDITION_FAILED_CODE:
+            raise CheckpointUploadError(
+                f"checkpoint name {checkpoint_name!r} was completed by a concurrent run "
+                f"while this one uploaded ({marker_key} already exists) — refusing to "
+                "exit green over a raced name; bump the name and re-run"
+            ) from error
+        if code in CONDITIONAL_WRITE_UNSUPPORTED_CODES:
+            logger.warning(
+                "S4 does not support conditional writes (%s) — writing the completion "
+                "marker unconditionally; a concurrent same-name run would not be "
+                "detected (bump checkpoint names per run, as the chart documents)",
+                code,
+            )
+            client.put_object(Bucket=bucket, Key=marker_key, Body=b"")
+            return
+        raise
+
+
 def upload_checkpoint(
     checkpoint_dir: str | Path,
     base_model: str,
@@ -178,7 +226,9 @@ def upload_checkpoint(
     in both runs, so without the sweep a re-run with a different file
     set (different base model or sharding layout under the same name)
     would leave run-1-only objects under a now-``_complete`` prefix, and
-    the prefix content would equal no single checkpoint.
+    the prefix content would equal no single checkpoint. The marker
+    itself is written CONDITIONALLY (see ``_write_completion_marker``)
+    so a concurrent same-name run cannot land silently.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -210,7 +260,7 @@ def upload_checkpoint(
         key = f"{prefix}/{path.relative_to(checkpoint_dir).as_posix()}"
         logger.info("uploading %s (%d bytes)", key, path.stat().st_size)
         client.upload_file(str(path), settings.bucket, key, Config=CHECKPOINT_UPLOAD_CONFIG)
-    client.put_object(Bucket=settings.bucket, Key=marker_key, Body=b"")
+    _write_completion_marker(client, settings.bucket, marker_key, checkpoint_name)
     return UploadResult(uri=f"s3://{settings.bucket}/{prefix}", uploaded=True)
 
 

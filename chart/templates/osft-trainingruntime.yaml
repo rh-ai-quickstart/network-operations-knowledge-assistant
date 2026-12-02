@@ -7,7 +7,8 @@
        no PET_* envs — and because pod-level settings the TrainJob
        trainer step cannot express (imagePullPolicy, volumes) need a
        home: the trainer.kubeflow.org/v1alpha1 CRD's spec.trainer only
-       carries image/command/args/env/resourcesPerNode, and
+       carries image/command/args/env/resourcesPerNode (plus
+       numNodes/numProcPerNode for distributed setups), and
        runtimePatches' ContainerPatch has no imagePullPolicy either.
 
        The ancestor-step label below is what marks this replicatedJob

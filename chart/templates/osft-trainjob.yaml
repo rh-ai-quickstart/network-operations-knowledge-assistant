@@ -21,10 +21,12 @@
        imagePullPolicy) live in the chart-owned TrainingRuntime this
        TrainJob references.
 
-       Immutable-by-name: to re-train with new parameters, delete the
-       TrainJob (oc delete trainjob osft-train) and bump
-       osft.checkpointName — an uploaded name (S4 _complete marker) is
-       refused by the trainer itself before any GPU time is spent. */}}
+       Immutable: the TrainJob spec cannot be updated in place — to
+       re-train with new parameters, delete the TrainJob (oc delete
+       trainjob osft-train) and let the chart recreate it. Separately,
+       bump osft.checkpointName per run: an already-uploaded name (S4
+       _complete marker) is refused by the trainer itself before any GPU
+       time is spent. */}}
 apiVersion: trainer.kubeflow.org/v1alpha1
 kind: TrainJob
 metadata:

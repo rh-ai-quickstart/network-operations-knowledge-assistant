@@ -11,6 +11,7 @@ deferred — the notebook writes this shape).
 """
 
 import json
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -67,17 +68,32 @@ def sample_from_row(row: dict) -> ChatSample:
 
 
 def _from_messages(messages: list) -> ChatSample:
-    """An OpenAI messages array (system? + user + assistant) as a ChatSample."""
-    roles = {message.get("role") for message in messages if isinstance(message, dict)}
+    """An OpenAI messages array (system? + user + assistant) as a ChatSample.
+
+    Exactly one user and one assistant turn (plus an optional single
+    system turn): a multi-turn conversation is not a training shape this
+    trainer supports, and keying content by role would silently keep
+    only the LAST exchange while ``sample_count`` still counted the row
+    — so duplicates are rejected loudly instead.
+    """
+    parsed = [message for message in messages if isinstance(message, dict)]
+    roles = {message.get("role") for message in parsed}
     if not {"user", "assistant"} <= roles:
         raise SampleError(f"messages need at least user and assistant roles: {messages!r}")
+    counts = Counter(message.get("role") for message in parsed)
+    duplicated = sorted(role for role in ("system", "user", "assistant") if counts[role] > 1)
+    if duplicated:
+        raise SampleError(
+            f"messages have more than one {('/'.join(duplicated))} turn — multi-turn "
+            "conversations are not a supported training shape and all but the last "
+            f"turn would be silently dropped: {messages!r}"
+        )
     # Truthy content only: an empty user/assistant turn must be rejected
     # (ChatSample enforces the same invariant at construction).
     texts = {
         message.get("role"): message.get("content")
-        for message in messages
-        if isinstance(message, dict)
-        and message.get("role") in ("system", "user", "assistant")
+        for message in parsed
+        if message.get("role") in ("system", "user", "assistant")
         and isinstance(message.get("content"), str)
         and message.get("content")
     }

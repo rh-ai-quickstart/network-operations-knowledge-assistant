@@ -48,6 +48,49 @@ def test_messages_without_system_get_none():
     assert sample_from_row(row).system is None
 
 
+def test_multi_turn_messages_are_rejected():
+    # _from_messages keys content by role, so a multi-turn row would
+    # silently keep only the LAST exchange while sample_count still
+    # counted the row — under-reported data loss. Multi-turn is not a
+    # supported training shape: reject it loudly.
+    row = {
+        "messages": [
+            {"role": "user", "content": "Q1?"},
+            {"role": "assistant", "content": "A1."},
+            {"role": "user", "content": "Q2?"},
+            {"role": "assistant", "content": "A2."},
+        ]
+    }
+    with pytest.raises(Exception, match="multi-turn"):
+        sample_from_row(row)
+
+
+def test_messages_with_duplicate_assistant_turn_is_rejected():
+    row = {
+        "messages": [
+            {"role": "user", "content": "Q?"},
+            {"role": "assistant", "content": "A1."},
+            {"role": "assistant", "content": "A2."},
+        ]
+    }
+    with pytest.raises(Exception, match="more than one assistant turn"):
+        sample_from_row(row)
+
+
+def test_messages_with_duplicate_system_turn_is_rejected():
+    # Same silent last-wins drop as duplicate user/assistant turns.
+    row = {
+        "messages": [
+            {"role": "system", "content": "First persona."},
+            {"role": "system", "content": "Second persona."},
+            {"role": "user", "content": "Q?"},
+            {"role": "assistant", "content": "A."},
+        ]
+    }
+    with pytest.raises(Exception, match="more than one system turn"):
+        sample_from_row(row)
+
+
 def test_empty_fields_do_not_match():
     with pytest.raises(Exception, match="no known schema"):
         sample_from_row({"instruction": "only user side"})

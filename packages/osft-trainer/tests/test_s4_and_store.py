@@ -1,8 +1,10 @@
 """S4 wiring: source resolution, checkpoint upload/download, settings."""
 
+import logging
 from pathlib import Path
 
 import pytest
+from botocore.exceptions import ClientError
 from noka_osft.checkpoint_store import (
     COMPLETE_MARKER,
     CheckpointDownloadError,
@@ -16,6 +18,11 @@ from noka_osft.s4 import S4Settings, parse_s3_uri
 from noka_osft.sources import read_train_data
 
 
+def s3_error(code: str) -> ClientError:
+    """A botocore ClientError with the given S3 error code."""
+    return ClientError({"Error": {"Code": code, "Message": f"injected {code}"}}, "PutObject")
+
+
 class FakeS3Client:
     """Records puts/uploads/deletes; list_objects_v2 fakes pagination.
 
@@ -23,15 +30,32 @@ class FakeS3Client:
     index of the next key), so the pagination handling in
     ``_existing_keys`` is actually exercised. ``delete_failures`` mimics
     boto3's per-object delete errors (HTTP 200 with an Errors list).
+    ``conditional_put_error`` makes every conditional (IfNoneMatch) put
+    raise that S3 error code — the store-without-conditional-writes
+    shape. ``concurrent_marker_key`` lands that key mid-upload (first
+    ``upload_file``), reproducing the same-name race: the marker was
+    absent at the preflight and at the upload's own marker check, but
+    exists by the time this run writes it.
     """
 
-    def __init__(self, existing_keys=(), page_size=None, delete_failures=()):
+    def __init__(
+        self,
+        existing_keys=(),
+        page_size=None,
+        delete_failures=(),
+        conditional_put_error=None,
+        concurrent_marker_key=None,
+    ):
         self.existing_keys = set(existing_keys)
         self.page_size = page_size
         self.delete_failures = set(delete_failures)
+        self.conditional_put_error = conditional_put_error
+        self.concurrent_marker_key = concurrent_marker_key
         self.uploads = []
         self.downloads = []
         self.deletes = []
+        self.delete_calls = []  # list of per-call key lists
+        self.marker_puts = []  # (key, IfNoneMatch) — completion-marker writes
         self.operations = []  # ("upload"|"delete", key) in call order
         self.objects = {}
 
@@ -47,16 +71,27 @@ class FakeS3Client:
         return page
 
     def upload_file(self, path, bucket, key, Config=None):  # noqa: N803
+        if self.concurrent_marker_key and not self.uploads:
+            # The concurrent run completes while this one is still
+            # uploading its files.
+            self.existing_keys.add(self.concurrent_marker_key)
         self.uploads.append((bucket, key))
         self.operations.append(("upload", key))
         self.existing_keys.add(key)
 
-    def put_object(self, Bucket, Key, Body):
+    def put_object(self, Bucket, Key, Body, IfNoneMatch=None):
+        if IfNoneMatch == "*":
+            if self.conditional_put_error:
+                raise s3_error(self.conditional_put_error)
+            if Key in self.existing_keys:
+                raise s3_error("PreconditionFailed")
+            self.marker_puts.append((Key, IfNoneMatch))
         self.uploads.append((Bucket, Key))
         self.operations.append(("upload", Key))
         self.existing_keys.add(Key)
 
     def delete_objects(self, Bucket, Delete):
+        self.delete_calls.append([entry["Key"] for entry in Delete["Objects"]])
         errors = []
         for entry in Delete["Objects"]:
             key = entry["Key"]
@@ -292,6 +327,83 @@ def test_upload_checkpoint_raises_when_stale_delete_is_refused(tmp_path):
         )
 
     assert client.uploads == []  # marker never written over refused content
+
+
+def test_upload_checkpoint_chunks_stale_key_deletes(tmp_path):
+    # _delete_keys slices at boto3's 1000-keys-per-delete_objects cap:
+    # handing S3 a larger batch is refused outright. Seed more stale
+    # keys than one call can carry and assert every call stays within
+    # the cap and the chunks together cover exactly the stale set.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    stale = {f"checkpoints/m/run-1/stale-{index:05d}" for index in range(1501)}
+    client = FakeS3Client(existing_keys=stale)
+
+    upload_checkpoint(checkpoint, "m", "run-1", settings=settings(), client=client)
+
+    assert len(client.delete_calls) == 2
+    assert all(len(keys) <= 1000 for keys in client.delete_calls)
+    assert sorted(key for keys in client.delete_calls for key in keys) == sorted(stale)
+
+
+def test_upload_checkpoint_writes_marker_conditionally(tmp_path):
+    # The marker put must carry IfNoneMatch="*" (S3 conditional writes):
+    # it is the only atomic point where a concurrent same-name run can
+    # be detected — every earlier check (preflight, the upload's own
+    # marker skip) is check-then-act.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    client = FakeS3Client()
+
+    upload_checkpoint(checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client)
+
+    marker_key = "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
+    assert client.marker_puts == [(marker_key, "*")]
+
+
+def test_upload_checkpoint_fails_loud_when_a_concurrent_run_lands_the_marker(tmp_path):
+    # The same-name TOCTOU: both runs pass the preflight (no marker),
+    # both upload, and without the conditional write both would put the
+    # marker and exit 0 with the earlier run's output silently
+    # replaced. The losing run must fail loudly instead. (Its file
+    # uploads have already interleaved with the winner's — the error
+    # makes the collision visible; the bump-name workflow is the cure.)
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    marker_key = "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
+    client = FakeS3Client(concurrent_marker_key=marker_key)
+
+    with pytest.raises(CheckpointUploadError, match="concurrent run"):
+        upload_checkpoint(
+            checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
+        )
+
+    # This run never completed its own marker write.
+    assert client.marker_puts == []
+
+
+def test_upload_checkpoint_degrades_when_conditional_writes_unsupported(tmp_path, caplog):
+    # S3-compatible stores without conditional-write support answer
+    # NotImplemented: failing every deploy on such a store would be a
+    # regression, so the marker write degrades to unconditional (the
+    # pre-PR behavior) — loudly, never silently.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    client = FakeS3Client(conditional_put_error="NotImplemented")
+
+    with caplog.at_level(logging.WARNING, logger="noka_osft.checkpoint_store"):
+        result = upload_checkpoint(
+            checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
+        )
+
+    assert result.uploaded is True
+    marker_key = "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
+    assert marker_key in client.existing_keys
+    assert "conditional writes" in caplog.text
 
 
 def test_uploaded_checkpoint_uri_follows_pagination():
