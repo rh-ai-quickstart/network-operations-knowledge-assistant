@@ -3,11 +3,11 @@
 ``make pipeline-run`` resolves the DSPA api-server Route and an oc token
 and calls this module: it connects to the Data Science Pipelines API
 (the DSPO-created ``ds-pipeline-<pipelines.name>`` Route), finds the
-compiled pipeline, and submits a run. The pipeline's name comes from the
-same chart values the compile baked the manifest from
-(``pipelines.pipelineName`` — read from chart/values.yaml here, so the
-trigger and the manifest cannot disagree; ``--pipeline-name`` overrides
-for ad-hoc use). The run itself executes in the cluster under the DSPA's
+compiled pipeline, and submits a run. The lookup is by the pipeline's
+constant display name (``PIPELINE_DISPLAY_NAME``); the chart value
+``pipelines.pipelineName`` (read from chart/values.yaml, or
+``--pipeline-name`` for ad-hoc use) supplies only the run-name prefix.
+The run itself executes in the cluster under the DSPA's
 own service account (``pipeline-runner-<pipelines.name>``); this module
 only submits and reports — progress is the OpenShift AI pipeline-run UI
 and the run's pods.
@@ -97,11 +97,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--pipeline-name",
         default=None,
-        help="run-name prefix and compiled pipeline name (default: chart"
-        " values pipelines.pipelineName, read from chart/values.yaml — the"
-        " same source the manifest was compiled from). The submission"
-        " itself looks the pipeline up by its display name, which stays"
-        " constant regardless of this value.",
+        help="run-name prefix (default: chart values"
+        " pipelines.pipelineName, read from chart/values.yaml). The"
+        " pipeline itself is looked up by its constant display name,"
+        " regardless of this value.",
     )
     args = parser.parse_args(argv)
 

@@ -319,11 +319,11 @@ pipelines:
   # -- DSPA name; the operator deploys its components under this name.
   name: noka-pipelines
   # -- KFP name of the fine-tuning pipeline, baked into the compiled
-  # manifest (chart/files/pipeline-manifest.yaml) at compile time AND
-  # read by `make pipeline-run` (the trigger resolves the pipeline by
-  # this name from these same values, so the two cannot drift). Changing
-  # it requires `make pipelines-compile` and a redeploy — it is an
-  # identity, not a per-run knob.
+  # manifest (chart/files/pipeline-manifest.yaml) at compile time.
+  # `make pipeline-run` reads it too, but only as the run-name prefix —
+  # the trigger looks the pipeline up by its constant display name, not
+  # by this value. Changing it requires `make pipelines-compile` and a
+  # redeploy — it is an identity, not a per-run knob.
   pipelineName: noka-fine-tuning
   # -- S3 basePath (under bootstrap.bucket) where pipeline runs store
   # their artifacts, keeping them clear of the corpus/, documents/,

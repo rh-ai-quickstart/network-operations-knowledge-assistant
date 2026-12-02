@@ -223,8 +223,6 @@ spec:
               value: http://noka-tuned-llm/v1
             - name: EVAL_MODEL_NAME
               value: openai/gpt-oss-20b
-            - name: EVAL_JUDGE_REQUIRED
-              value: 'false'
             - name: EVAL_EMBEDDING_API_URL
               value: http://ogx-ai:8321/v1
             - name: EVAL_EMBEDDING_MODEL

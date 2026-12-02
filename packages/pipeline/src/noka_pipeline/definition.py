@@ -425,7 +425,6 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             evals_task.set_env_variable(
                 "EVAL_MODEL_NAME", config.ragas_judge_model or config.base_model
             )
-            evals_task.set_env_variable("EVAL_JUDGE_REQUIRED", "false")
             if config.embedding_model:
                 evals_task.set_env_variable("EVAL_EMBEDDING_API_URL", OGX_EMBEDDING_API_URL)
                 evals_task.set_env_variable("EVAL_EMBEDDING_MODEL", config.embedding_model)

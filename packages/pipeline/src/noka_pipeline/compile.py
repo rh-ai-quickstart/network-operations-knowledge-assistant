@@ -103,8 +103,9 @@ def _without_download_dir(vllm_args: list[str]) -> list[str]:
 
 def pipeline_name_from_values(values: dict) -> str:
     """The pipeline's name (chart value ``pipelines.pipelineName``),
-    falling back to the packaged default. Shared by compile and trigger
-    so the two can never disagree on which pipeline to build/find."""
+    falling back to the packaged default. Compile bakes it into the
+    manifest; the trigger uses it only as the run-name prefix (pipeline
+    lookup goes by the constant display name)."""
     return (values.get("pipelines") or {}).get("pipelineName") or PIPELINE_NAME
 
 

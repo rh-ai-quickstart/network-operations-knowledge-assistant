@@ -70,6 +70,16 @@ def container_of(ir: dict, name: str) -> dict:
     return executor(ir, name)["container"]
 
 
+def env_of(container: dict) -> dict:
+    """Env as a name->value dict, but first refuse duplicate names:
+    Kubernetes rejects them at pod admission, so a compile bug that
+    sets one env var twice must fail here, not in the cluster."""
+    names = [e["name"] for e in container["env"]]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    assert not duplicates, f"duplicate env names in compiled step: {duplicates}"
+    return {e["name"]: e["value"] for e in container["env"]}
+
+
 def test_steps_chain_inside_the_exit_handler(compiled):
     """sdg -> train -> endpoints up -> evals -> promote, all inside the
     exit handler; the teardown task runs after it in all cases."""
@@ -147,7 +157,7 @@ def test_evals_step_targets_per_run_endpoints(compiled):
     positional = command[4:]
     assert positional[0] == "http://noka-eval-bff-$(NOKA_PIPELINE_RUN_ID):8000"
     assert positional[1] == "$(NOKA_PIPELINE_RUN_ID)"
-    env = {e["name"]: e["value"] for e in container["env"]}
+    env = env_of(container)
     assert env["MODEL_URL"] == "http://noka-tuned-llm"
     assert env["MODEL_NAME"] == BASE_MODEL
     assert env["EVAL_MODEL_API_URL"] == "http://noka-tuned-llm/v1"
@@ -157,7 +167,7 @@ def test_evals_step_targets_per_run_endpoints(compiled):
 
 def test_sdg_step_talks_to_the_teacher(compiled):
     container = container_of(compiled["ir"], "sdg")
-    env = {e["name"]: e["value"] for e in container["env"]}
+    env = env_of(container)
     assert env["VLLM_API_BASE"] == "http://sdg-teacher:80/v1"
     assert env["TEACHER_MODEL"] == "openai/gpt-oss-120b"
     assert env["S4_BUCKET"] == "noka-artifacts"
@@ -250,7 +260,7 @@ def test_evals_step_carries_the_gate_contract(compiled):
     judge metrics are expected-absent (the judge leg is eval-Job-only
     so far — the run gates composite-only), and the judge thresholds
     come from chart values when set."""
-    env = {e["name"]: e["value"] for e in container_of(compiled["ir"], "evals")["env"]}
+    env = env_of(container_of(compiled["ir"], "evals"))
     assert env["EVAL_JUDGE_REQUIRED"] == "false"
 
 
@@ -265,7 +275,7 @@ def test_evals_step_sets_judge_thresholds_when_configured(tmp_path):
         pipeline_name="noka-fine-tuning",
     )
     ir = list(yaml.safe_load_all(package.read_text(encoding="utf-8")))[0]
-    env = {e["name"]: e["value"] for e in container_of(ir, "evals")["env"]}
+    env = env_of(container_of(ir, "evals"))
     assert env["EVAL_JUDGE_CORRECTNESS_THRESHOLD"] == "0.6"
     assert env["EVAL_JUDGE_REFUSAL_THRESHOLD"] == "0.95"
 
@@ -273,7 +283,7 @@ def test_evals_step_sets_judge_thresholds_when_configured(tmp_path):
 def test_evals_step_leaves_thresholds_unset_by_default(compiled):
     """No thresholds configured (empty chart values) = no env = the
     gate applies its packaged defaults."""
-    env = {e["name"]: e["value"] for e in container_of(compiled["ir"], "evals")["env"]}
+    env = env_of(container_of(compiled["ir"], "evals"))
     assert "EVAL_JUDGE_CORRECTNESS_THRESHOLD" not in env
     assert "EVAL_JUDGE_REFUSAL_THRESHOLD" not in env
 
