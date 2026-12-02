@@ -278,7 +278,7 @@ guardrails:
   configId: noka
 
 # ─── Data Science Pipelines (fine-tuning chain) ─────────────────
-# DataSciencePipelineApplication (DSPA) for the fine-tuning chain —
+# DataSciencePipelinesApplication (DSPA) for the fine-tuning chain —
 # the platform orchestration decision recorded in APPENG-7105: when the
 # chain (SDG → OSFT TrainJob → evals → promotion gate → MLflow registry
 # promotion, GAP-08/11/12/14)
