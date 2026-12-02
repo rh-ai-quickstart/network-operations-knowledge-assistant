@@ -68,6 +68,14 @@ EVAL_JOB_WAIT ?= 185m
 # false skips it: the run gates composite-only (MCQ + RAGAS) and takes
 # roughly half the time. Chart value: evals.job.judge.enabled.
 EVAL_JUDGE_ENABLED ?= true
+# -- Judge endpoint overrides for evals-in-cluster (chart values
+# evals.job.judge.url / .model / .apiKey). Empty = self-judging: the
+# deployed model server grades, no bearer token. Point at an external
+# OpenAI-compatible endpoint with all three; the API key reaches helm
+# the same way HF_TOKEN does (never committed).
+EVAL_JUDGE_URL ?=
+EVAL_JUDGE_MODEL ?=
+EVAL_JUDGE_API_KEY ?=
 # DSPA name (chart values pipelines.name) — the run-pod service account
 # and the ds-pipeline Route are named after it.
 PIPELINES_NAME ?= noka-pipelines
@@ -450,7 +458,7 @@ test-short-e2e:
 ## logic lives in a bash script (Makefile recipes run under /bin/sh; the
 ## poll loop's transient-error handling needs bash).
 evals-in-cluster: helm-dep
-	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) EVAL_JUDGE_ENABLED=$(EVAL_JUDGE_ENABLED) bash scripts/ci/run-evals-in-cluster.sh
+	NAMESPACE=$(NAMESPACE) HELM_RELEASE=$(HELM_RELEASE) EVAL_JOB_WAIT=$(EVAL_JOB_WAIT) EVAL_JUDGE_ENABLED=$(EVAL_JUDGE_ENABLED) EVAL_JUDGE_URL=$(EVAL_JUDGE_URL) EVAL_JUDGE_MODEL=$(EVAL_JUDGE_MODEL) EVAL_JUDGE_API_KEY=$(EVAL_JUDGE_API_KEY) bash scripts/ci/run-evals-in-cluster.sh
 
 # Fine-tuning pipeline (APPENG-7105). The chart renders the compiled
 # Pipeline/PipelineVersion CRs from chart/files/pipeline-manifest.yaml —

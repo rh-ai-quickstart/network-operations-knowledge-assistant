@@ -95,6 +95,16 @@ def test_judge_client_posts_temperature_zero_completion(monkeypatch):
     assert requests[0].headers["Authorization"] == "Bearer EMPTY"
 
 
+def test_judge_client_sends_explicit_api_key(monkeypatch):
+    # Authenticated judge endpoints (chart: evals.job.judge.apiKey →
+    # Secret → EVAL_JUDGE_API_KEY) must get their bearer token, not the
+    # in-cluster "EMPTY" default.
+    monkeypatch.setenv("EVAL_JUDGE_API_KEY", "sk-judge")
+    client, requests = make_judge(["Feedback. [RESULT] 5"])
+    client.complete("system prompt", "user prompt")
+    assert requests[0].headers["Authorization"] == "Bearer sk-judge"
+
+
 def test_judge_client_accepts_base_url_without_v1_prefix():
     requests: list[httpx.Request] = []
 

@@ -31,7 +31,11 @@ per-deployment `.env` HELM_SET overrides — chart keys
 model is by default the deployed model-server judging itself
 (`EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME`); point it at a different
 OpenAI-compatible endpoint with `EVAL_JUDGE_URL` / `EVAL_JUDGE_MODEL`
-(chart: `evals.job.judge.url` / `.model`).
+(chart: `evals.job.judge.url` / `.model`). Authenticated endpoints take
+a bearer token: `EVAL_JUDGE_API_KEY` locally, chart value
+`evals.job.judge.apiKey` in-cluster (rendered as a Secret and mounted
+only into the eval Job; unset sends `EMPTY`, the vLLM/llama-server
+convention for auth-free in-cluster endpoints).
 
 The legs run **in-cluster** as a Job against in-cluster endpoints (the
 model-server Service and the BFF Service — no CI port-forward), log the
@@ -129,6 +133,8 @@ Job sets itself when the judge toggle is off).
 ```bash
 make evals-in-cluster            # triggers the Job and waits for it
 make evals-in-cluster EVAL_JUDGE_ENABLED=false   # composite-only gate
+make evals-in-cluster EVAL_JUDGE_URL=https://judge.example.com/v1 \
+                     EVAL_JUDGE_MODEL=qwen3-32b EVAL_JUDGE_API_KEY=...
 ```
 
 `EVAL_JUDGE_ENABLED=false` (chart value `evals.job.judge.enabled=false`)
@@ -136,7 +142,11 @@ skips the judge step: the run logs no judge metrics and the gate falls
 back to the composite-only verdict — the Job sets
 `EVAL_JUDGE_REQUIRED=false` so its own judge-less run does not trip the
 fail-closed missing-judge-metrics check. Expect roughly half the run
-time.
+time. `EVAL_JUDGE_URL` / `EVAL_JUDGE_MODEL` / `EVAL_JUDGE_API_KEY`
+(chart `evals.job.judge.url` / `.model` / `.apiKey`) point the judge at
+an external endpoint instead of self-judging; the script always pins
+all four values so a previous run's overrides cannot stick via
+`--reuse-values`.
 
 The Job is rendered by `chart/templates/eval-job.yaml` (values
 `evals.job.*`, disabled by default) and runs the `noka-evals` image. It

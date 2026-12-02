@@ -15,6 +15,9 @@
 #     — max wall-clock wait for the Job
 #   - EVAL_JUDGE_ENABLED (default: true) — false skips the judge leg;
 #     the run gates composite-only and takes roughly half the time
+#   - EVAL_JUDGE_URL / EVAL_JUDGE_MODEL / EVAL_JUDGE_API_KEY
+#     (default: empty) — judge endpoint overrides; empty = self-judging
+#     (the deployed model server) with no bearer token
 #
 # The wait is a poll loop, not `oc wait` + `wait -n`: oc wait exits
 # immediately on a transient API/connection error instead of retrying
@@ -104,7 +107,16 @@ judge_enabled=true
 if [ "${EVAL_JUDGE_ENABLED:-true}" = "false" ]; then
 	judge_enabled=false
 fi
-judge_flags=(--set "evals.job.judge.enabled=$judge_enabled")
+# Judge endpoint overrides: same always-pinned treatment (a URL set
+# once must not stick to later runs), and --set-string so values with
+# dots/colons (URLs) or secret characters (API keys) reach helm
+# verbatim. The API key travels through --set exactly like HF_TOKEN.
+judge_flags=(
+	--set "evals.job.judge.enabled=$judge_enabled"
+	--set-string "evals.job.judge.url=${EVAL_JUDGE_URL:-}"
+	--set-string "evals.job.judge.model=${EVAL_JUDGE_MODEL:-}"
+	--set-string "evals.job.judge.apiKey=${EVAL_JUDGE_API_KEY:-}"
+)
 # --timeout 30m: the upgrade runs the same post-upgrade hooks `make
 # deploy` budgets 30m for (seed's OGX wait, model-sync); helm's default
 # 5m would cut them off mid-run.

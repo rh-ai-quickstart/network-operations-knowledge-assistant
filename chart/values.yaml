@@ -451,6 +451,8 @@ evals:
     # contrast grading. url/model empty = self-judging (the judge falls
     # back to the deployed model server's endpoint); set them to point
     # the judge at any other OpenAI-compatible chat-completions endpoint.
+    # apiKey is the bearer token for authenticated endpoints (default
+    # "EMPTY" suits in-cluster endpoints that ignore auth).
     judge:
       # -- Run the judge leg in the eval Job. false skips the judge step
       # entirely: the run logs no judge metrics and the gate falls back
@@ -460,6 +462,10 @@ evals:
       enabled: true
       url: ""
       model: ""
+      # -- Bearer token for the judge endpoint (evals.job.judge.url).
+      # Unset = "EMPTY" (in-cluster endpoints ignore auth). Supplied at
+      # deploy time (--set), never committed; mounted via Secret.
+      apiKey: ""
       # -- Gate thresholds for the judge metrics. Initial guesses
       # pending the calibration run (APPENG-7122 acceptance criterion);
       # tune per deployment via HELM_SET. The same packaged defaults

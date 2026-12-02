@@ -172,6 +172,16 @@ spec:
               value: {{ .Values.evals.job.judge.url | quote }}
             - name: EVAL_JUDGE_MODEL
               value: {{ .Values.evals.job.judge.model | quote }}
+            {{- with .Values.evals.job.judge.apiKey }}
+            # Bearer token for authenticated judge endpoints; the default
+            # "EMPTY" (the vLLM/llama-server convention) covers in-cluster
+            # endpoints that ignore auth entirely.
+            - name: EVAL_JUDGE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: eval-judge-key
+                  key: EVAL_JUDGE_API_KEY
+            {{- end }}
             # Gate thresholds, chart-configurable (evals.job.judge.*
             # in values.yaml) and per-deployment overridable via HELM_SET.
             {{- with .Values.evals.job.judge.correctnessThreshold }}

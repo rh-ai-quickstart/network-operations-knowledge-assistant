@@ -1,0 +1,13 @@
+{{- if and .Values.evals.job.judge.enabled .Values.evals.job.judge.apiKey }}
+# Bearer token for the judge endpoint (evals.job.judge.apiKey), for
+# judge models behind authenticated OpenAI-compatible APIs. Supplied at
+# deploy time (--set), never committed. Mounted only into the eval Job
+# — and only when the judge leg runs.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: eval-judge-key
+type: Opaque
+stringData:
+  EVAL_JUDGE_API_KEY: {{ .Values.evals.job.judge.apiKey | quote }}
+{{- end }}
