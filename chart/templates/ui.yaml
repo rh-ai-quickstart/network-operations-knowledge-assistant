@@ -60,6 +60,13 @@ apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
   name: ui
+  annotations:
+    # Chat is SSE: after the session event the stream stays quiet until the
+    # model's first token (prompt eval + retrieval can exceed 30s on
+    # CPU-served clusters). OpenShift's default route timeout is 30s, which
+    # cuts such streams mid-flight (curl exit 18 after only the session
+    # event) — raise it to cover slow generation.
+    haproxy.router.openshift.io/timeout: {{ .Values.ui.route.timeout | quote }}
 spec:
   to:
     kind: Service

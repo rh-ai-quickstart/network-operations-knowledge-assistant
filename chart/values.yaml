@@ -99,6 +99,9 @@ ui:
   # Route. Disable on non-OpenShift clusters (e.g. Kind CI).
   route:
     enabled: true
+    # -- HAProxy route timeout (OpenShift duration string). Must outlast the
+    # quiet gap between the SSE session event and the model's first token.
+    timeout: 5m
   resources:
     requests:
       cpu: 100m
