@@ -12,15 +12,15 @@ feed one promotion gate:
    in `fixtures/noc_questions.jsonl` (42 grounded in the corpus runbooks,
    8 deliberately unanswerable to probe hallucination).
 3. **LLM-as-judge** (APPENG-7122) — grades the BFF's answers to the same
-   NOC questions for **correctness** against the fixture ground truths
-   (Prometheus-2-style rubric, 1–5 collapsed to 1.0/0.5/0.0), checks
-   **refusal** of 30 off-topic requests in
+   NOC questions against fixture ground truths with MLflow’s **Correctness**
+   scorer, checks **refusal** with MLflow’s **Guidelines** scorer on 30
+   off-topic requests in
    `fixtures/off_topic_questions.jsonl` (chit-chat, personal advice,
    subscriber PII, general-purpose coding/writing — synthetic data only),
    and tracks **contrast** — 30 in-scope-but-sounds-off-topic questions
    in `fixtures/contrast_questions.jsonl` (an XSTest-style over-refusal
    canary: graded for correctness, reported as `judge/contrast`, never
-   gated).
+   gated). Each score is the fraction of questions that passed.
 
 Composite = 0.5 × MCQ accuracy + 0.5 × RAGAS mean, gated at ≥ 0.70. The
 judge leg adds two hard thresholds beside it: judge correctness ≥ 0.75 and
@@ -98,8 +98,7 @@ evals-ragas \
 `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` (see root `.env.example`) are used
 when the flags are omitted.
 
-Judge leg (against a running BFF + a judge LLM endpoint — by default the
-same model server the RAGAS leg uses):
+Judge leg (against a running BFF and an OpenAI-compatible judge endpoint):
 
 ```bash
 evals-judge \
@@ -110,6 +109,11 @@ evals-judge \
 Fixture paths default to the packaged `fixtures/` sets; the judge endpoint
 resolves from `EVAL_JUDGE_URL` / `EVAL_JUDGE_MODEL`, falling back to
 `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` (self-judging).
+
+Nightly runs require the repository variables `EVAL_JUDGE_URL` and
+`EVAL_JUDGE_MODEL` for the dedicated judge. Store its bearer token, if
+required, in the `EVAL_JUDGE_API_KEY` repository secret. Set
+`NIGHTLY_EVAL_ENABLED=true` to opt into scheduled runs.
 
 Promotion gate (file mode — local JSON artifacts):
 

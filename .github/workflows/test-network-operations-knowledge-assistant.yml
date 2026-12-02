@@ -7,6 +7,8 @@
 # scripts/ci/setup-nightly-namespace.sh — it also pre-provisions the
 # platform-MLflow RBAC the eval Job needs) and HF_TOKEN (read scope,
 # GSMA/ot-lite dataset pull for lm-eval).
+# Set EVAL_JUDGE_URL and EVAL_JUDGE_MODEL as repository variables and
+# EVAL_JUDGE_API_KEY as a repository secret if the endpoint requires auth.
 name: Test - Network Operations Knowledge Assistant (reusable)
 
 on:
@@ -30,7 +32,16 @@ jobs:
   test:
     name: network-operations-knowledge-assistant (${{ inputs.branch }})
     runs-on: ubuntu-latest
+    env:
+      EVAL_JUDGE_URL: ${{ vars.EVAL_JUDGE_URL }}
+      EVAL_JUDGE_MODEL: ${{ vars.EVAL_JUDGE_MODEL }}
     steps:
+      - name: Check dedicated judge configuration
+        shell: bash
+        run: |
+          : "${EVAL_JUDGE_URL:?Set the EVAL_JUDGE_URL repository variable}"
+          : "${EVAL_JUDGE_MODEL:?Set the EVAL_JUDGE_MODEL repository variable}"
+
       - uses: actions/checkout@v5
 
       # helm and oc ship on the ubuntu-latest runner image; the deploy
@@ -45,6 +56,7 @@ jobs:
       # workspace's MLflow registry starts empty — the cpu-dev GGUF
       # comes from the mirror, not registry resolution.
       - name: Setup and deploy
+        id: deploy
         uses: ./.github/actions/setup-and-deploy
         timeout-minutes: 45
         with:
@@ -60,17 +72,18 @@ jobs:
       # scores live as an MLflow run in the platform MLflow, so there is
       # no eval-results artifact to upload anymore. The timeout covers
       # the eval upgrade's post-upgrade hooks (30m budget) plus the
-      # Job wait (EVAL_JOB_WAIT, default 125m).
+      # Job wait (EVAL_JOB_WAIT, default 185m).
       - name: Run tests
         uses: ./.github/actions/run-quickstart-tests
-        timeout-minutes: 180
+        timeout-minutes: 240
         with:
           test_command: "make verify-deploy && make evals-in-cluster"
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          EVAL_JUDGE_API_KEY: ${{ secrets.EVAL_JUDGE_API_KEY }}
 
       - name: Cleanup
-        if: always()
+        if: always() && steps.deploy.outcome != 'skipped'
         uses: ./.github/actions/cleanup
         with:
           cleanup_command: "make undeploy"

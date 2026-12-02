@@ -5,6 +5,7 @@ description = "Evaluation harness: lm-eval telecom MCQ tasks, RAGAS RAG pairs, c
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28",
+    "mlflow-skinny>=3.14,<4",
 ]
 
 [project.scripts]

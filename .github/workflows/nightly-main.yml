@@ -7,6 +7,7 @@ on:
 
 jobs:
   test:
+    if: github.event_name == 'workflow_dispatch' || vars.NIGHTLY_EVAL_ENABLED == 'true'
     uses: ./.github/workflows/test-network-operations-knowledge-assistant.yml
     with:
       branch: main

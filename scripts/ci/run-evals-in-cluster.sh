@@ -123,9 +123,8 @@ mcq_enabled=$(leg_enabled "${EVAL_MCQ_ENABLED:-true}")
 ragas_enabled=$(leg_enabled "${EVAL_RAGAS_ENABLED:-true}")
 judge_enabled=$(leg_enabled "${EVAL_JUDGE_ENABLED:-true}")
 # Judge endpoint overrides: same always-pinned treatment (a URL set
-# once must not stick to later runs), and --set-string so values with
-# dots/colons (URLs) or secret characters (API keys) reach helm
-# verbatim. The API key travels through --set exactly like HF_TOKEN.
+# once must not stick to later runs). Use --set-literal for URLs,
+# model IDs and API keys to preserve their characters verbatim.
 judge_flags=(
 	--set "evals.job.mcq.enabled=$mcq_enabled"
 	--set "evals.job.ragas.enabled=$ragas_enabled"
@@ -134,9 +133,9 @@ judge_flags=(
 	--set "evals.job.judge.sample.offTopic=${EVAL_JUDGE_SAMPLE_OFF_TOPIC:-0}"
 	--set "evals.job.judge.sample.contrast=${EVAL_JUDGE_SAMPLE_CONTRAST:-0}"
 	--set "evals.job.judge.sample.seed=${EVAL_JUDGE_SAMPLE_SEED:-0}"
-	--set-string "evals.job.judge.url=${EVAL_JUDGE_URL:-}"
-	--set-string "evals.job.judge.model=${EVAL_JUDGE_MODEL:-}"
-	--set-string "evals.job.judge.apiKey=${EVAL_JUDGE_API_KEY:-}"
+	--set-literal "evals.job.judge.url=${EVAL_JUDGE_URL:-}"
+	--set-literal "evals.job.judge.model=${EVAL_JUDGE_MODEL:-}"
+	--set-literal "evals.job.judge.apiKey=${EVAL_JUDGE_API_KEY:-}"
 )
 # --timeout 30m: the upgrade runs the same post-upgrade hooks `make
 # deploy` budgets 30m for (seed's OGX wait, model-sync); helm's default
