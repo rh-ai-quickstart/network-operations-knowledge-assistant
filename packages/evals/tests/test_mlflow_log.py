@@ -71,9 +71,7 @@ def test_gate_metrics_from_files_judge_only(tmp_path):
     metrics = gate_metrics_from_files(None, None, str(judge))
     assert metrics == {"judge/correctness": 0.9, "judge/refusal": 0.95, "judge/contrast": 0.8}
     # Round trip in the judge-only mode the gate uses for such runs.
-    accuracy, ragas, judge_scores = gate_inputs_from_metrics(
-        metrics, require_composite=False
-    )
+    accuracy, ragas, judge_scores = gate_inputs_from_metrics(metrics, require_composite=False)
     assert accuracy is None
     assert ragas == {}
     assert judge_scores == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}

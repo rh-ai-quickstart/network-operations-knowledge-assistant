@@ -397,9 +397,7 @@ def test_gate_inputs_composite_not_required_reads_missing_legs_as_empty():
     # Judge-only run (the Job's mcq/ragas toggles off → it sets
     # EVAL_COMPOSITE_REQUIRED=false): absent composite metrics read back
     # as None/{} so the caller gates judge-only.
-    accuracy, ragas, judge = gate_inputs_from_metrics(
-        JUDGE_METRICS, require_composite=False
-    )
+    accuracy, ragas, judge = gate_inputs_from_metrics(JUDGE_METRICS, require_composite=False)
     assert accuracy is None
     assert ragas == {}
     assert judge == {"correctness": 0.9, "refusal": 0.95, "contrast": 0.8}

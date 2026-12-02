@@ -212,9 +212,7 @@ def test_file_mode_judge_only_passes(result_files, tmp_path):
 
 def test_file_mode_judge_only_fails_on_low_refusal(result_files, tmp_path):
     _, _, report = result_files
-    code = gate.main(
-        ["--judge", str(judge_file(tmp_path, refusal=0.5)), "--output", str(report)]
-    )
+    code = gate.main(["--judge", str(judge_file(tmp_path, refusal=0.5)), "--output", str(report)])
     body = json.loads(report.read_text())
     assert code == 1
     assert body["passed"] is False
