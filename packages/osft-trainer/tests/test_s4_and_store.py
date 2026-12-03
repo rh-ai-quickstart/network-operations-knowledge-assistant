@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from noka_osft.checkpoint_store import (
     COMPLETE_MARKER,
     CONDITIONAL_WRITE_UNSUPPORTED_CODES,
@@ -43,6 +43,12 @@ class FakeS3Client:
     ``conditional_put_error`` makes every conditional (IfNoneMatch) put
     raise that S3 error — pass a code string (wrapped via ``s3_error``)
     or a ready ``ClientError`` (for bare-status shapes).
+    ``probe_put_error`` fails only the SECOND conditional put — the
+    post-write enforcement probe — with the given exception (any type,
+    e.g. a botocore ``BotoCoreError``), leaving the marker write itself
+    intact. ``conditional_put_attempts`` records every IfNoneMatch put
+    before any raise, so tests can assert the probe actually ran even
+    when the store refuses it.
     ``ignore_if_none_match`` mimics the store that silently ignores the
     header and answers 200 even for an existing key — the shape the
     post-write enforcement probe exists to catch.
@@ -58,6 +64,7 @@ class FakeS3Client:
         page_size=None,
         delete_failures=(),
         conditional_put_error=None,
+        probe_put_error=None,
         concurrent_marker_key=None,
         ignore_if_none_match=False,
     ):
@@ -65,13 +72,15 @@ class FakeS3Client:
         self.page_size = page_size
         self.delete_failures = set(delete_failures)
         self.conditional_put_error = conditional_put_error
+        self.probe_put_error = probe_put_error
         self.concurrent_marker_key = concurrent_marker_key
         self.ignore_if_none_match = ignore_if_none_match
         self.uploads = []
         self.downloads = []
         self.deletes = []
         self.delete_calls = []  # per-call key lists
-        self.marker_puts = []  # (key, IfNoneMatch) — completion-marker writes
+        self.marker_puts = []  # (key, IfNoneMatch) — accepted marker writes
+        self.conditional_put_attempts = []  # every IfNoneMatch put, refused or not
         self.operations = []  # ("upload"|"delete", key) in call order
         self.objects = {}
 
@@ -96,6 +105,11 @@ class FakeS3Client:
 
     def put_object(self, Bucket, Key, Body, IfNoneMatch=None):
         if IfNoneMatch == "*":
+            self.conditional_put_attempts.append((Key, IfNoneMatch))
+            # The enforcement probe is the second conditional put (the
+            # first is the marker write itself); fail just that one.
+            if self.probe_put_error is not None and len(self.conditional_put_attempts) > 1:
+                raise self.probe_put_error
             if self.conditional_put_error:
                 if isinstance(self.conditional_put_error, ClientError):
                     raise self.conditional_put_error
@@ -422,6 +436,21 @@ def test_upload_checkpoint_maps_bare_412_status_to_the_race_error(tmp_path):
         )
 
 
+def test_upload_checkpoint_maps_bare_409_status_to_the_race_error(tmp_path):
+    # 409 is ConditionalRequestConflict's status (the in-flight-operation
+    # collision); a non-XML store reporting it as a bare status must get
+    # the actionable race error, not a raw ClientError.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    client = FakeS3Client(conditional_put_error=s3_error("409", status=409))
+
+    with pytest.raises(CheckpointUploadError, match="concurrent run"):
+        upload_checkpoint(
+            checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
+        )
+
+
 def test_upload_checkpoint_degrades_on_bare_501_status(tmp_path, caplog):
     # Bare "501" must reach the degrade-to-unconditional branch too.
     checkpoint = tmp_path / "model"
@@ -474,11 +503,59 @@ def test_upload_checkpoint_warns_when_store_ignores_if_none_match(tmp_path, capl
     # Write + enforcement probe, both accepted by the ignoring store.
     assert client.marker_puts == [(marker_key, "*"), (marker_key, "*")]
     assert "ignored IfNoneMatch" in caplog.text
+    # The warning must not assert enforcement failure as fact: the
+    # marker vanishing between write and probe looks identical.
+    assert "or the marker was deleted" in caplog.text
+
+
+def test_upload_checkpoint_warns_not_fails_when_probe_hits_transport_error(tmp_path, caplog):
+    # botocore's connection-family errors (BotoCoreError, not ClientError)
+    # must not escape the probe and fail an upload that already succeeded.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    transport_error = EndpointConnectionError(endpoint_url="http://s4:7480")
+    client = FakeS3Client(probe_put_error=transport_error)
+
+    with caplog.at_level(logging.WARNING, logger="noka_osft.checkpoint_store"):
+        result = upload_checkpoint(
+            checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
+        )
+
+    # The upload succeeded; the probe flake is only a warning.
+    assert result.uploaded is True
+    marker_key = "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
+    assert marker_key in client.existing_keys
+    assert "could not confirm" in caplog.text
+    # Transport-error class names are themselves the diagnosis.
+    assert "EndpointConnectionError" in caplog.text
+
+
+def test_upload_checkpoint_probe_warning_includes_http_status(tmp_path, caplog):
+    # The "could not confirm" warning must carry the error code AND the
+    # HTTP status — the meaningful signal on non-XML stores — never a
+    # zero-information "ClientError" class-name fallback.
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "model.safetensors").write_bytes(b"w")
+    client = FakeS3Client(probe_put_error=s3_error("InternalError", status=500))
+
+    with caplog.at_level(logging.WARNING, logger="noka_osft.checkpoint_store"):
+        result = upload_checkpoint(
+            checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
+        )
+
+    assert result.uploaded is True
+    assert "could not confirm" in caplog.text
+    assert "InternalError" in caplog.text
+    assert "500" in caplog.text
 
 
 def test_upload_checkpoint_silent_when_enforcement_probe_confirms(tmp_path, caplog):
     # On a compliant store the probe's re-put is refused: enforcement
-    # confirmed, no warning.
+    # confirmed, no warning. The probe must actually run — a purely
+    # negative assertion (no warnings) would pass with the probe
+    # deleted entirely.
     checkpoint = tmp_path / "model"
     checkpoint.mkdir()
     (checkpoint / "model.safetensors").write_bytes(b"w")
@@ -489,6 +566,10 @@ def test_upload_checkpoint_silent_when_enforcement_probe_confirms(tmp_path, capl
             checkpoint, "openai/gpt-oss-20b", "run-1", settings=settings(), client=client
         )
 
+    marker_key = "checkpoints/openai_gpt-oss-20b/run-1/" + COMPLETE_MARKER
+    # Marker write (accepted) + probe re-put (refused): both attempted.
+    assert client.conditional_put_attempts == [(marker_key, "*"), (marker_key, "*")]
+    assert client.marker_puts == [(marker_key, "*")]  # only the write was accepted
     assert "conditional writes" not in caplog.text
     assert "IfNoneMatch" not in caplog.text
 

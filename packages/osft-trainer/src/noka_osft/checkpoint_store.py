@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from boto3.s3.transfer import TransferConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from noka_osft.s4 import S4Settings, parse_s3_uri, s4_client
 
@@ -46,7 +46,12 @@ CONDITIONAL_WRITE_UNSUPPORTED_CODES = frozenset(
 )
 # Some S3-compatible servers answer non-XML error bodies, so botocore
 # reports Code as the bare HTTP status ("412", "501") — honor both forms.
-CONDITIONAL_WRITE_CONFLICT_STATUSES = frozenset({412})
+# 409 is included alongside 412: it is the status of
+# ConditionalRequestConflict (the in-flight-operation collision), and the
+# other S3 409s (OperationAborted) answer bucket-level operations a
+# marker put never makes, so a bare 409 here is the concurrent-run
+# scenario.
+CONDITIONAL_WRITE_CONFLICT_STATUSES = frozenset({412, 409})
 CONDITIONAL_WRITE_UNSUPPORTED_STATUSES = frozenset({501})
 
 
@@ -191,6 +196,27 @@ def _conditional_put_unsupported(error: ClientError) -> bool:
     )
 
 
+def _probe_error_detail(error: Exception) -> str:
+    """What the probe's failed PUT actually said, for the warning.
+
+    A ``ClientError``'s class name carries zero information (it is
+    always "ClientError"), so report the response's error code and HTTP
+    status instead — the status is the meaningful signal on non-XML
+    stores. botocore's transport errors (``BotoCoreError`` subclasses)
+    have no response, but their class names (EndpointConnectionError,
+    ReadTimeoutError, ...) are themselves the diagnosis.
+    """
+    if not isinstance(error, ClientError):
+        return error.__class__.__name__
+    response = error.response or {}
+    code = (response.get("Error") or {}).get("Code", "")
+    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    details = [f"code {code}"] if code else []
+    if status:
+        details.append(f"HTTP status {status}")
+    return ", ".join(details) if details else "no error detail"
+
+
 def _verify_conditional_write_enforced(client, bucket: str, marker_key: str) -> None:
     """Warn when the store silently ignores ``IfNoneMatch`` and answers 200.
 
@@ -205,26 +231,32 @@ def _verify_conditional_write_enforced(client, bucket: str, marker_key: str) -> 
     ignored and the concurrent-run race this guard exists for would go
     undetected — warn loudly. Any other error leaves enforcement
     unconfirmed; the upload itself already succeeded, so warn rather
-    than fail. The probe reuses the marker as its test key (same empty
-    body), so it costs one extra PUT and no cleanup.
+    than fail — including botocore's transport errors
+    (``BotoCoreError``, not ``ClientError``), which must not fail the
+    upload after its data already landed. The probe reuses the marker
+    as its test key (same empty body), so it costs one extra PUT and
+    no cleanup.
     """
     try:
         client.put_object(Bucket=bucket, Key=marker_key, Body=b"", IfNoneMatch="*")
-    except ClientError as error:
-        if not _conditional_put_conflict(error):
-            code = ((error.response or {}).get("Error") or {}).get("Code", "")
+    except (ClientError, BotoCoreError) as error:
+        # Only a parsed HTTP response can carry a conflict; transport
+        # errors simply leave enforcement unconfirmed.
+        conflict = isinstance(error, ClientError) and _conditional_put_conflict(error)
+        if not conflict:
             logger.warning(
                 "could not confirm S4 enforces conditional writes (%s) — a concurrent "
                 "same-name run may go undetected (bump checkpoint names per run, "
                 "as the chart documents)",
-                code or error.__class__.__name__,
+                _probe_error_detail(error),
             )
         return
     logger.warning(
-        "S4 ignored IfNoneMatch on the completion-marker write (accepted a "
-        "conditional put of an existing object) — conditional writes are not "
-        "enforced; a concurrent same-name run would not be detected (bump "
-        "checkpoint names per run, as the chart documents)"
+        "S4 ignored IfNoneMatch on the completion-marker re-put, or the marker "
+        "was deleted between the write and the probe (operator cleanup, external "
+        "tool) — either way conditional writes cannot be trusted here; a "
+        "concurrent same-name run would not be detected (bump checkpoint names "
+        "per run, as the chart documents)"
     )
 
 
