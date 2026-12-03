@@ -28,6 +28,7 @@ ogx-ai:
       # ogx-ai subchart fabricates a "<key>-vllm" URL for empty model urls
       # before this chart's templates render. A prefixed cpu-dev deploy
       # additionally needs --set "ogx-ai.models.noka-llm.url=http://<release>-llama-server:8080/v1"
-      # (the subchart's wait-for-models init container reads the raw value).
+      # (the subchart's wait-for-models init container reads the raw value);
+      # without it the chart fails the render with this remediation.
       url: http://llama-server:8080/v1
       maxTokens: 4096

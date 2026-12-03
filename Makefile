@@ -20,12 +20,26 @@ VERSION ?= ci
 # Deploy settings (override in gitignored .env for personal deployments)
 NAMESPACE ?= noka
 HELM_RELEASE ?= noka
+# -- Extra helm --set flags appended to deploy (nightly CI clears
+# CREATE_NAMESPACE: the pre-provisioned ServiceAccount cannot create
+# Namespaces). HELM_SET is also fed to the pre-upgrade chart render, so it
+# must be valid for `helm template` too, not just `helm upgrade`.
+HELM_SET ?=
 # -- Mirror of the chart value global.prefixedServiceNames: verify-deploy
-# derives the ui Route and guardrails Service names from it. Must be set to
-# match the deployment (no other way to know the rendered names).
-PREFIXED_SERVICE_NAMES ?= false
+# derives the ui Route and guardrails Service names from it. Defaults to
+# true when HELM_SET deploys the toggle; otherwise set it to match the
+# deployment (`helm get values <release> -n <namespace> --all` shows what
+# the release actually rendered).
+PREFIXED_SERVICE_NAMES ?= $(if $(findstring prefixedServiceNames=true,$(HELM_SET)),true,false)
 UI_ROUTE_NAME := $(if $(filter true,$(PREFIXED_SERVICE_NAMES)),$(HELM_RELEASE)-ui,ui)
+# The other toggle spelling, for verify-deploy's mismatch hint.
+UI_ALT_ROUTE_NAME := $(if $(filter true,$(PREFIXED_SERVICE_NAMES)),ui,$(HELM_RELEASE)-ui)
 GUARDRAILS_SVC_NAME := $(if $(filter true,$(PREFIXED_SERVICE_NAMES)),$(HELM_RELEASE)-guardrails,guardrails)
+# Bare (unprefixed) in-cluster service URLs the helm-template negative
+# greps reject in a prefixed parent-chart render. Both separator forms of
+# noka.rewriteServiceUrls' contract: "http://<svc>:" (with port) and
+# "http://<svc>/" (port-less).
+BARE_SERVICE_URL_PATTERN := http://bff:\|http://bff/\|http://llama-server:\|http://llama-server/\|http://guardrails:\|http://guardrails/\|http://sdg-teacher:\|http://sdg-teacher/
 # cpu = vLLM CPU + KServe (chart default); gpu = -f chart/values-gpu.yaml;
 # cpu-dev = self-serve llama.cpp (-f chart/values-dev.yaml, no operators).
 SERVING_DEVICE ?= cpu
@@ -40,11 +54,6 @@ MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
 MODEL_ID ?= openai/gpt-oss-20b
 MODEL_SHORT_NAME ?= $(notdir $(MODEL_ID))
 SERVING_CHECKPOINT_URI ?=
-# Extra helm --set flags appended to deploy (nightly CI clears
-# CREATE_NAMESPACE: the pre-provisioned ServiceAccount cannot create
-# Namespaces). HELM_SET is also fed to the pre-upgrade chart render, so it
-# must be valid for `helm template` too, not just `helm upgrade`.
-HELM_SET ?=
 CREATE_NAMESPACE ?= --create-namespace
 # Helm waits synchronously on post-install hooks; 30m covers the CPU/GPU
 # bootstrap/seed jobs. The SDG hook budget is 4h+ (deploy-sdg overrides).
@@ -286,7 +295,9 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set mlflow.rbac.create=false --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
-	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set global.prefixedServiceNames=true > /dev/null
+	# Prefixed cpu-dev needs the ogx-ai url override (the values-dev.yaml
+	# NOTE): the chart fails the render without it.
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set global.prefixedServiceNames=true --set "ogx-ai.models.noka-llm.url=http://$(HELM_RELEASE)-llama-server:8080/v1" > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml --set global.prefixedServiceNames=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true --set global.prefixedServiceNames=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set global.prefixedServiceNames=true > /dev/null
@@ -383,7 +394,8 @@ helm-template: helm-dep
 		--set guardrails.enabled=true --set pipelines.enabled=true \
 		--set sdg.enabled=true --set sdg.teacher.enabled=true \
 		--set evals.job.enabled=true --set evals.job.runId=ci \
-		--set global.prefixedServiceNames=true)"; \
+		--set global.prefixedServiceNames=true \
+		--set "ogx-ai.models.noka-llm.url=http://$(HELM_RELEASE)-llama-server:8080/v1")"; \
 	PARENT="$$(printf '%s\n' "$$PREFIXED" | awk '/^# Source: .*\/charts\// { in_doc = 0; next } /^# Source: .*\/templates\// { in_doc = 1 } in_doc')"; \
 	for svc in bff ui llama-server guardrails sdg-teacher; do \
 		echo "$$PARENT" | grep -q "name: $(HELM_RELEASE)-$$svc" \
@@ -407,14 +419,21 @@ helm-template: helm-dep
 		|| { echo "helm-template FAILED: eval-job EVAL_MODEL_API_URL not release-prefixed"; exit 1; }; \
 	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-bff:8000"' \
 		|| { echo "helm-template FAILED: eval-job BFF_URL not release-prefixed"; exit 1; }; \
-	if echo "$$PARENT" | grep -q "http://bff:\|http://llama-server:\|http://guardrails:\|http://sdg-teacher:"; then \
+	if echo "$$PARENT" | grep -q "$(BARE_SERVICE_URL_PATTERN)"; then \
 		echo "helm-template FAILED: bare (unprefixed) in-cluster service URL left in the parent-chart render"; exit 1; fi; \
 	PREFIXED_GPU_SDG="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml \
 		--set global.prefixedServiceNames=true)"; \
 	PARENT_GPU_SDG="$$(printf '%s\n' "$$PREFIXED_GPU_SDG" | awk '/^# Source: .*\/charts\// { in_doc = 0; next } /^# Source: .*\/templates\// { in_doc = 1 } in_doc')"; \
-	if echo "$$PARENT_GPU_SDG" | grep -q "http://bff:\|http://llama-server:\|http://guardrails:\|http://sdg-teacher:"; then \
+	if echo "$$PARENT_GPU_SDG" | grep -q "$(BARE_SERVICE_URL_PATTERN)"; then \
 		echo "helm-template FAILED: bare (unprefixed) in-cluster service URL left in the gpu+sdg parent-chart render"; exit 1; fi; \
-	echo "prefixed service names verified (services + ui nginx + bff envs + ogx config + sdg job + eval-job envs + pipeline manifest, cpu-dev and gpu+sdg flavors)"
+	# Negative path: prefixed cpu-dev without the ogx-ai url override must
+	# fail the render (the llama-server guard), not deploy broken.
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set global.prefixedServiceNames=true >/dev/null 2>&1; then \
+		echo "helm-template FAILED: prefixed cpu-dev without the ogx-ai.models.noka-llm.url override must be rejected"; exit 1; fi; \
+	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set global.prefixedServiceNames=true \
+		--set "ogx-ai.models.noka-llm.url=http://$(HELM_RELEASE)-llama-server:8080/v1" >/dev/null 2>&1; then \
+		echo "helm-template FAILED: prefixed cpu-dev with the ogx-ai.models.noka-llm.url override must render"; exit 1; fi; \
+	echo "prefixed service names verified (full assertion set on cpu-dev: services + ui nginx + bff envs + ogx config + sdg job + eval-job envs + pipeline manifest + cpu-dev ogx-ai url guard; bare-name negative grep on cpu-dev and gpu+sdg)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point).
 ## Injects the ogx-run-config checksum (see
@@ -464,7 +483,15 @@ undeploy:
 verify-deploy:
 	@set -e; \
 	helm status $(HELM_RELEASE) -n $(NAMESPACE) >/dev/null; \
-	UI_HOST=$$(oc get route $(UI_ROUTE_NAME) -n $(NAMESPACE) -o jsonpath='{.spec.host}'); \
+	UI_HOST=$$(oc get route $(UI_ROUTE_NAME) -n $(NAMESPACE) -o jsonpath='{.spec.host}' 2>/dev/null || true); \
+	if [ -z "$$UI_HOST" ]; then \
+		if oc get route $(UI_ALT_ROUTE_NAME) -n $(NAMESPACE) >/dev/null 2>&1; then \
+			echo "verify-deploy FAILED: Route '$(UI_ROUTE_NAME)' not found, but '$(UI_ALT_ROUTE_NAME)' is — the release was deployed with the other global.prefixedServiceNames setting; re-run with PREFIXED_SERVICE_NAMES=$(if $(filter true,$(PREFIXED_SERVICE_NAMES)),false,true)"; \
+		else \
+			echo "verify-deploy FAILED: neither Route '$(UI_ROUTE_NAME)' nor '$(UI_ALT_ROUTE_NAME)' found in namespace '$(NAMESPACE)' — is the release deployed? ('helm get values $(HELM_RELEASE) -n $(NAMESPACE) --all' shows its prefixedServiceNames toggle)"; \
+		fi; \
+		exit 1; \
+	fi; \
 	echo "== UI =="; \
 	curl -sf "https://$$UI_HOST/" >/dev/null && echo "UI: OK ($$UI_HOST)"; \
 	echo "== BFF (via UI proxy) =="; \
@@ -506,6 +533,8 @@ verify-deploy:
 		echo "$$BLOCKED" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status") == "blocked" else 1)' \
 			|| { echo "guardrails smoke FAILED: subscriber IMSI not blocked: $$BLOCKED"; exit 1; }; \
 		echo "guardrails checks: OK (benign passed, IMSI blocked)"; \
+	else \
+		echo "guardrails Service '$(GUARDRAILS_SVC_NAME)' not found in namespace '$(NAMESPACE)' — skipping guardrails smoke (deploy with --set guardrails.enabled=true to enable it)"; \
 	fi
 
 ## helm-install-test: install the release for Kind PR E2E (values-ci on

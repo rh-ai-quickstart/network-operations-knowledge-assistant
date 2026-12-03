@@ -1,4 +1,19 @@
 {{- if eq .Values.serving.device "cpu-dev" }}
+{{- /* Prefixed cpu-dev render guard: the ogx-ai subchart probes the raw
+       ogx-ai.models.noka-llm.url in its wait-for-models init container,
+       and subchart values cannot be templated by this chart. With
+       global.prefixedServiceNames the llama-server Service is renamed to
+       "<release>-llama-server", so the values-dev.yaml default url would
+       target a Service that no longer exists and the OGX pod would retry
+       forever — fail the render with the remediation instead. Detection
+       mirrors the ogx-run-config guard: the url host's first DNS label. */}}
+{{- if and .Values.global.prefixedServiceNames (index .Values "ogx-ai" "enabled") }}
+{{- $ogxUrl := index .Values "ogx-ai" "models" "noka-llm" "url" }}
+{{- $ogxHost := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://" $ogxUrl "" }}
+{{- if eq (regexFind "^[^.:/]+" $ogxHost) "llama-server" }}
+{{- fail (printf "prefixed cpu-dev deploy: ogx-ai.models.noka-llm.url still names the unprefixed llama-server Service (the ogx-ai subchart's wait-for-models init container reads the raw url and would retry forever against the renamed-away Service) — redeploy with --set \"ogx-ai.models.noka-llm.url=http://%s-llama-server:8080/v1\" or unset global.prefixedServiceNames" .Release.Name) }}
+{{- end }}
+{{- end }}
 # Development flag (serving.device: cpu-dev, chart/values-dev.yaml):
 # llama.cpp serving the GGUF for local iteration and the Kind CI E2E,
 # which have no OpenShift AI serving operators (real serving is vLLM +
