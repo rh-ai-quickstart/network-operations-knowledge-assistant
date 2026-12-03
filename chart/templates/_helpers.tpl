@@ -30,13 +30,17 @@
       manifest) to their release-prefixed forms. No-op unless
       global.prefixedServiceNames; a URL pointing anywhere else (custom
       host, external endpoint) passes through untouched — the rewrite
-      only matches the chart's own "<service>:" host pattern. Pass e.g.
+      only matches the chart's own hosts, with or without a port
+      ("http://<service>:" and "http://<service>/"; a bare
+      "http://<service>" with neither port nor path passes through). Pass
+      e.g.
       include "noka.rewriteServiceUrls" (dict "root" . "url" $someUrl) */}}
 {{- define "noka.rewriteServiceUrls" -}}
 {{- $url := .url -}}
 {{- if .root.Values.global.prefixedServiceNames -}}
 {{- range $svc := list "bff" "llama-server" "guardrails" "sdg-teacher" -}}
-{{- $url = $url | replace (printf "http://%s:" $svc) (printf "http://%s:" (include "noka.serviceName" (dict "root" $.root "name" $svc))) -}}
+{{- $prefixed := include "noka.serviceName" (dict "root" $.root "name" $svc) -}}
+{{- $url = $url | replace (printf "http://%s:" $svc) (printf "http://%s:" $prefixed) | replace (printf "http://%s/" $svc) (printf "http://%s/" $prefixed) -}}
 {{- end -}}
 {{- end -}}
 {{- $url -}}

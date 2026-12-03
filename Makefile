@@ -25,6 +25,17 @@ VERSION ?= ci
 # Deploy settings (override in gitignored .env for personal deployments)
 NAMESPACE ?= noka
 HELM_RELEASE ?= noka
+# -- Mirror of the chart value global.prefixedServiceNames (Service names
+# prefixed with the release name). verify-deploy derives the ui Route and
+# guardrails Service names from these variables the same way the chart
+# derives them from the toggle, so the smoke works in both modes. Must be
+# set to match the deployment: a release deployed with
+# HELM_SET=--set global.prefixedServiceNames=true needs
+# PREFIXED_SERVICE_NAMES=true on verify-deploy (there is no other way for
+# the Makefile to know the rendered names).
+PREFIXED_SERVICE_NAMES ?= false
+UI_ROUTE_NAME := $(if $(filter true,$(PREFIXED_SERVICE_NAMES)),$(HELM_RELEASE)-ui,ui)
+GUARDRAILS_SVC_NAME := $(if $(filter true,$(PREFIXED_SERVICE_NAMES)),$(HELM_RELEASE)-guardrails,guardrails)
 # cpu = vLLM CPU + KServe (chart default); gpu = vLLM GPU + KServe
 # (-f chart/values-gpu.yaml); cpu-dev = self-serve llama.cpp
 # (-f chart/values-dev.yaml, local/dev flag — no serving operators).
@@ -343,10 +354,16 @@ helm-template: helm-dep
 	# Only the parent chart's documents below: the subcharts read raw
 	# values (their model URLs follow the toggle only via deploy-time
 	# overrides — see chart/values-dev.yaml), so their renders
-	# legitimately keep the short names.
+	# legitimately keep the short names. One subchart doc to keep an eye
+	# on: the ogx-ai subchart's own run-config ConfigMap still renders
+	# base_url: http://llama-server:8080/v1 under the toggle — harmless
+	# while unmounted (the parent's ogx-run-config ConfigMap, which IS
+	# mounted, is rewritten), but it must never be mounted without also
+	# fixing its url; these assertions cannot see it.
 	PREFIXED="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml \
 		--set guardrails.enabled=true --set pipelines.enabled=true \
 		--set sdg.enabled=true --set sdg.teacher.enabled=true \
+		--set evals.job.enabled=true --set evals.job.runId=ci \
 		--set global.prefixedServiceNames=true)"; \
 	PARENT="$$(printf '%s\n' "$$PREFIXED" | awk '/^# Source: .*\/charts\// { in_doc = 0; next } /^# Source: .*\/templates\// { in_doc = 1 } in_doc')"; \
 	for svc in bff ui llama-server guardrails sdg-teacher; do \
@@ -365,9 +382,20 @@ helm-template: helm-dep
 		|| { echo "helm-template FAILED: OGX moderation endpoint not release-prefixed"; exit 1; }; \
 	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-sdg-teacher:80/v1"' \
 		|| { echo "helm-template FAILED: SDG job teacher URL not release-prefixed"; exit 1; }; \
-	if echo "$$PARENT" | grep -q "http://bff:8000\|http://llama-server:8080\|http://guardrails:8000\|http://sdg-teacher:80"; then \
+	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-llama-server:8080"' \
+		|| { echo "helm-template FAILED: eval-job MODEL_URL not release-prefixed"; exit 1; }; \
+	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-llama-server:8080/v1"' \
+		|| { echo "helm-template FAILED: eval-job EVAL_MODEL_API_URL not release-prefixed"; exit 1; }; \
+	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-bff:8000"' \
+		|| { echo "helm-template FAILED: eval-job BFF_URL not release-prefixed"; exit 1; }; \
+	if echo "$$PARENT" | grep -q "http://bff:\|http://llama-server:\|http://guardrails:\|http://sdg-teacher:"; then \
 		echo "helm-template FAILED: bare (unprefixed) in-cluster service URL left in the parent-chart render"; exit 1; fi; \
-	echo "prefixed service names verified (services + ui nginx + bff envs + ogx config + sdg job + pipeline manifest)"
+	PREFIXED_GPU_SDG="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml \
+		--set global.prefixedServiceNames=true)"; \
+	PARENT_GPU_SDG="$$(printf '%s\n' "$$PREFIXED_GPU_SDG" | awk '/^# Source: .*\/charts\// { in_doc = 0; next } /^# Source: .*\/templates\// { in_doc = 1 } in_doc')"; \
+	if echo "$$PARENT_GPU_SDG" | grep -q "http://bff:\|http://llama-server:\|http://guardrails:\|http://sdg-teacher:"; then \
+		echo "helm-template FAILED: bare (unprefixed) in-cluster service URL left in the gpu+sdg parent-chart render"; exit 1; fi; \
+	echo "prefixed service names verified (services + ui nginx + bff envs + ogx config + sdg job + eval-job envs + pipeline manifest, cpu-dev and gpu+sdg flavors)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point).
 ## Injects a sha256 of the rendered ogx-run-config ConfigMap (plus the
@@ -431,7 +459,7 @@ undeploy:
 verify-deploy:
 	@set -e; \
 	helm status $(HELM_RELEASE) -n $(NAMESPACE) >/dev/null; \
-	UI_HOST=$$(oc get route ui -n $(NAMESPACE) -o jsonpath='{.spec.host}'); \
+	UI_HOST=$$(oc get route $(UI_ROUTE_NAME) -n $(NAMESPACE) -o jsonpath='{.spec.host}'); \
 	echo "== UI =="; \
 	curl -sf "https://$$UI_HOST/" >/dev/null && echo "UI: OK ($$UI_HOST)"; \
 	echo "== BFF (via UI proxy) =="; \
@@ -451,9 +479,9 @@ verify-deploy:
 		|| { echo "chat smoke FAILED: degraded dependencies"; exit 1; }; \
 	echo "== helm test =="; \
 	helm test $(HELM_RELEASE) -n $(NAMESPACE); \
-	if oc get svc guardrails -n $(NAMESPACE) >/dev/null 2>&1; then \
+	if oc get svc $(GUARDRAILS_SVC_NAME) -n $(NAMESPACE) >/dev/null 2>&1; then \
 		echo "== Guardrails (optional) =="; \
-		oc port-forward -n $(NAMESPACE) svc/guardrails 18000:8000 >/dev/null 2>&1 & PFID=$$!; \
+		oc port-forward -n $(NAMESPACE) svc/$(GUARDRAILS_SVC_NAME) 18000:8000 >/dev/null 2>&1 & PFID=$$!; \
 		trap 'kill $$PFID 2>/dev/null || true' EXIT; \
 		sleep 3; \
 		HEALTHZ_CODE=$$(curl -s -o /dev/null -w '%{http_code}' --max-time $(GUARDRAILS_SMOKE_TIMEOUT) http://localhost:18000/healthz || true); \
