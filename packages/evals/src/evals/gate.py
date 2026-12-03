@@ -123,16 +123,21 @@ def main(argv: list[str] | None = None) -> int:
                 "file mode needs --lm-eval + --ragas (composite gate) and/or --judge "
                 "(judge-only gate), or use --experiment"
             )
+        # Same contract as MLflow mode above: a malformed results file must
+        # print ERROR + exit 1, not end in a traceback. The loaders raise
+        # named ValueErrors (as_finite_score, JSONDecodeError, shape guards);
+        # a missing/unreadable file raises OSError (incl. the non-UTF8
+        # UnicodeDecodeError arm of ValueError at json.load).
         try:
             correctness_threshold, refusal_threshold = _thresholds_from_env()
-        except ValueError as error:
+            accuracy = load_lm_eval_accuracy(args.lm_eval) if args.lm_eval else None
+            ragas_scores = load_ragas_scores(args.ragas) if args.ragas else {}
+            # File mode keeps --judge optional so a local composite-only check
+            # stays possible; the in-cluster job always passes it.
+            judge_scores = load_judge_scores(args.judge) if args.judge else None
+        except (OSError, ValueError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
             return 1
-        accuracy = load_lm_eval_accuracy(args.lm_eval) if args.lm_eval else None
-        ragas_scores = load_ragas_scores(args.ragas) if args.ragas else {}
-        # File mode keeps --judge optional so a local composite-only check
-        # stays possible; the in-cluster job always passes it.
-        judge_scores = load_judge_scores(args.judge) if args.judge else None
 
     thresholds_error = _thresholds_error(correctness_threshold, refusal_threshold)
     if thresholds_error:

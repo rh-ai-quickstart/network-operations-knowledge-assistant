@@ -246,6 +246,44 @@ def test_latest_run_metrics_rejects_non_list_runs_value():
         make_client(handler).latest_run_metrics("noka-evals")
 
 
+def test_latest_run_metrics_rejects_non_object_run_entry():
+    # A list "runs" of non-dict elements passes every body/list guard and
+    # used to die as AttributeError on the first run.get.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        return httpx.Response(200, json={"runs": ["ok"]})
+
+    with pytest.raises(MlflowResultsError, match="non-object run entry"):
+        make_client(handler).latest_run_metrics("noka-evals")
+
+
+def test_latest_run_metrics_rejects_non_object_info_section():
+    # {"info": "FINISHED", "data": []} — 200, object body, list runs, dict
+    # run — passes every prior guard and used to die as AttributeError on
+    # info.get("status").
+    run = {"info": "FINISHED", "data": []}
+    with pytest.raises(MlflowResultsError, match="'info' is not an object"):
+        make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
+
+
+def test_latest_run_metrics_rejects_non_object_data_section():
+    # A dict run with a dict info but a non-object data section used to die
+    # as AttributeError in _metrics_by_name (and in _run_name_of when a
+    # --run-name read walks the tags first).
+    run = {"info": {"status": "FINISHED", "start_time": 1}, "data": []}
+    with pytest.raises(MlflowResultsError, match="'data' is not an object"):
+        make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
+
+
+def test_latest_run_metrics_with_run_name_rejects_non_object_data_section():
+    # The --run-name path reads data.tags before any metric is touched, so
+    # the data-section guard must fire there too.
+    run = {"info": {"status": "FINISHED", "start_time": 1}, "data": "tags"}
+    with pytest.raises(MlflowResultsError, match="'data' is not an object"):
+        make_client(experiment_handler([run])).latest_run_metrics("noka-evals", run_name="evals-x")
+
+
 def test_from_env_requires_both_env_vars(monkeypatch):
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
     monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")

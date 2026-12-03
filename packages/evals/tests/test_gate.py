@@ -537,6 +537,144 @@ def test_experiment_mode_non_finite_metric_prints_error_not_a_traceback(
     assert "Traceback" not in stderr
 
 
+def test_experiment_mode_non_list_runs_prints_error_not_a_traceback(
+    result_files, monkeypatch, capsys
+):
+    # CLI-level coverage for the non-list "runs" shape (unit-tested in
+    # test_mlflow_results): the guard must surface through the gate as
+    # ERROR + exit 1, not a raw AttributeError traceback.
+    _, _, report = result_files
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": "7"}})
+        return httpx.Response(200, json={"runs": {"run-1": {}}})
+
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: MlflowEvalsClient(
+            "https://mlflow.example.svc:8443",
+            workspace="noka",
+            token="test-token",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: MLflow" in stderr
+    assert "non-list 'runs'" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_experiment_mode_element_shape_errors_print_error_not_a_traceback(
+    result_files, monkeypatch, capsys
+):
+    # A 200 object body with a list "runs" of dict entries carrying
+    # non-object info/data sections passes every prior guard and used to
+    # die as AttributeError — outside the ERROR + exit-1 contract.
+    _, _, report = result_files
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": "7"}})
+        return httpx.Response(200, json={"runs": [{"info": "FINISHED", "data": []}]})
+
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: MlflowEvalsClient(
+            "https://mlflow.example.svc:8443",
+            workspace="noka",
+            token="test-token",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: MLflow" in stderr
+    assert "'info' is not an object" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_experiment_mode_partial_ragas_surfaces_missing_metrics_in_report(
+    result_files, monkeypatch
+):
+    # The missing_ragas_metrics key is unit-tested on composite_score, but
+    # nothing drove a partial RAGAS set through gate.main: the written
+    # --output report must carry it (with judge scores present, so a
+    # refactor moving the key inside the judge_scores-is-None early return
+    # cannot silently drop it).
+    _, _, report = result_files
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: fake_mlflow_client(
+            {"acc": 0.8, "faithfulness": 0.9, **PASSING_JUDGE}
+        )(),
+    )
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    body = json.loads(report.read_text())
+    assert code == 0
+    assert body["passed"] is True
+    assert body["missing_ragas_metrics"] == [
+        name for name in RAGAS_METRICS if name != "faithfulness"
+    ]
+    assert body["judge"]["correctness"] == pytest.approx(0.9)
+
+
+def test_file_mode_malformed_lm_eval_file_errors(result_files, tmp_path, capsys):
+    # A malformed results file used to escape file mode as a raw traceback;
+    # every loader's named ValueError must hit the ERROR + exit-1 contract
+    # like MLflow mode does.
+    _, ragas, _ = result_files
+    malformed = tmp_path / "lm-eval.json"
+    malformed.write_text(json.dumps({"results": {"telecom_qa": {"acc,none": "high"}}}))
+    code = gate.main(["--lm-eval", str(malformed), "--ragas", str(ragas)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr
+    assert "lm-eval metric telecom_qa/acc,none" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_file_mode_malformed_ragas_file_errors(result_files, tmp_path, capsys):
+    lm_eval, _, _ = result_files
+    malformed = tmp_path / "ragas.json"
+    malformed.write_text(json.dumps({"faithfulness": "high"}))
+    code = gate.main(["--lm-eval", str(lm_eval), "--ragas", str(malformed)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr
+    assert "ragas metric faithfulness" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_file_mode_malformed_judge_file_errors(result_files, tmp_path, capsys):
+    _, _, report = result_files
+    malformed = tmp_path / "judge.json"
+    malformed.write_text(json.dumps({"correctness": 0.9}))
+    code = gate.main(["--judge", str(malformed), "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr
+    assert "missing gating metric 'refusal'" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_file_mode_missing_results_file_errors(result_files, capsys):
+    # The OSError arm of the file-mode catch: an unreadable results file
+    # (missing here; unwritable/unreadable in-cluster) fails the same way.
+    lm_eval, _, _ = result_files
+    code = gate.main(["--lm-eval", str(lm_eval), "--ragas", "/nonexistent/ragas.json"])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr
+    assert "Traceback" not in stderr
+
+
 def test_file_mode_unwritable_report_path_errors(result_files, tmp_path, capsys):
     # The --output OSError catch: an unwritable report path (here: a
     # directory) must hit the ERROR + exit-1 contract after the verdict

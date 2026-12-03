@@ -10,6 +10,7 @@ from evals.composite import (
     JUDGE_REFUSAL_THRESHOLD,
     PASS_THRESHOLD,
     RAGAS_METRICS,
+    as_finite_score,
     composite_score,
     judge_only_score,
     load_judge_scores,
@@ -295,3 +296,12 @@ def test_load_judge_scores_rejects_non_finite_metric(tmp_path: Path):
     path.write_text('{"correctness": Infinity, "refusal": 0.9}', encoding="utf-8")
     with pytest.raises(ValueError, match="not finite"):
         load_judge_scores(str(path))
+
+
+@pytest.mark.parametrize("value", [[], {}, ["0.8"]])
+def test_as_finite_score_rejects_non_numeric_containers(value):
+    # The TypeError arm: float() raises TypeError (not ValueError) for
+    # list/dict values — the file-based non-numeric tests all hit the
+    # ValueError arm via strings, leaving this arm uncovered.
+    with pytest.raises(ValueError, match="is not a number"):
+        as_finite_score(value, "ragas metric faithfulness")
