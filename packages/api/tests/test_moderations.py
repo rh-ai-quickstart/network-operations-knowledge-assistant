@@ -433,10 +433,10 @@ def test_parse_check_response_rejects_unrecognized_status():
     import pytest
     from noka_bff.services.guardrails_client import parse_check_response
 
-    with pytest.raises(ValueError, match="unknown status"):
+    with pytest.raises(ValueError, match=r"unknown status 'error'"):
         parse_check_response({"status": "error"})
 
-    with pytest.raises(ValueError, match="unknown status"):
+    with pytest.raises(ValueError, match=r"unknown status 'Blocked'"):
         parse_check_response({"status": "Blocked"})
 
 
