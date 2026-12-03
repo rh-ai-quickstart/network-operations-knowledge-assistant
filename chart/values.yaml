@@ -340,12 +340,15 @@ pipelines:
   # their artifacts, keeping them clear of the corpus/, documents/,
   # models/, and sdg/ prefixes the other Jobs use.
   artifactBasePath: pipelines
-  # -- Per-step wall-clock caps (seconds): the kfp launcher kills a
-  # wedged step's pod at this deadline instead of letting it run
-  # forever. Defaults mirror the chart's Job deadlines (sdg 4h incl.
-  # the teacher wait, training 12h); raise per deployment when a leg
-  # legitimately needs longer (e.g. a slow GPU pool). Baked at compile
-  # time — changing them regenerates the manifest.
+  # -- Per-step wall-clock caps (seconds): each step pod carries its cap
+  # as activeDeadlineSeconds, enforced by the kubelet — a wedged step's
+  # pod is killed and the step fails instead of running forever. Only
+  # the sdg default mirrors a chart Job deadline (4h incl. the teacher
+  # wait); training/evals are pipeline-only caps (the chart TrainJob
+  # sets no deadline of its own, and the eval Job's is 3h). Raise per
+  # deployment when a leg legitimately needs longer (e.g. a slow GPU
+  # pool). Baked at compile time — changing them regenerates the
+  # manifest.
   timeouts:
     sdgSeconds: 14400
     trainSeconds: 43200

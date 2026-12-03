@@ -84,17 +84,31 @@ JUDGE_REFUSAL_THRESHOLD_ENV = "EVAL_JUDGE_REFUSAL_THRESHOLD"
 
 @dataclass(frozen=True)
 class StepTimeouts:
-    """Step wall-clock caps in seconds (the launcher kills the pod here,
-    failing the step, instead of letting a wedged leg run forever).
-    Defaults mirror the chart's Job deadlines: sdg 4h (incl. the teacher
-    wait), training 12h; per-deployment overrides come from the
-    ``pipelines.timeouts`` chart values via compile.py."""
+    """Step wall-clock caps in seconds: each step pod carries its cap as
+    ``activeDeadlineSeconds``, enforced by the kubelet — a wedged step's
+    pod is killed and the step fails instead of running forever. Only the
+    sdg default mirrors a chart Job deadline (4h, incl. the teacher wait);
+    the chart TrainJob sets no deadline of its own and the eval Job's is
+    10800s, so training/evals are pipeline-only caps. Per-deployment
+    overrides come from the ``pipelines.timeouts`` chart values via
+    compile.py."""
 
     sdg: int = 14400
     train: int = 43200
     evals: int = 14400
     endpoints: int = 7200
     promote: int = 1800
+
+    def __post_init__(self):
+        # Non-positive caps compile into a non-positive
+        # activeDeadlineSeconds that Kubernetes rejects only at pod
+        # admission, hours into a run — make them unrepresentable here.
+        for step in ("sdg", "train", "evals", "endpoints", "promote"):
+            if getattr(self, step) <= 0:
+                raise ValueError(
+                    f"StepTimeouts.{step} must be a positive number of seconds,"
+                    f" got {getattr(self, step)}"
+                )
 
 
 # S4 client literals (the chart's noka.s4Env shape).

@@ -168,6 +168,104 @@ def test_config_defaults_pipelines_knobs_when_values_omit_them():
     assert config.judge_refusal_threshold is None
 
 
+def test_checked_in_manifest_matches_a_fresh_compile(values, tmp_path: Path):
+    """CI drift guard (APPENG-7150): the checked-in manifest is a build
+    artifact of chart/values.yaml, so editing a promoted knob (timeouts,
+    judge thresholds, pipelineName) without `make pipelines-compile`
+    must fail here instead of deploying stale config. The compile is
+    deterministic, so byte-equality is exact."""
+    assert DEFAULT_OUTPUT.is_file(), (
+        f"compiled manifest not found at {DEFAULT_OUTPUT} — run `make pipelines-compile`"
+    )
+    fresh = tmp_path / "pipeline-manifest.yaml"
+    compile_pipeline(config_from_values(values), values, fresh)
+
+    assert fresh.read_text(encoding="utf-8") == DEFAULT_OUTPUT.read_text(encoding="utf-8"), (
+        "chart/files/pipeline-manifest.yaml drifted from chart/values.yaml — "
+        "run `make pipelines-compile` and commit the result"
+    )
+
+
+def test_config_string_coerces_numeric_knob_overrides():
+    """Unquoted YAML numbers and --set overrides (a float threshold, an
+    int wait) must not flow into the baked env/args as non-strings."""
+    values = minimal_values(
+        evals={"job": {"judge": {"correctnessThreshold": 0.8, "refusalThreshold": 0.9}}},
+        pipelines={"evalEndpointsWaitSeconds": 900},
+    )
+
+    config = config_from_values(values)
+
+    assert config.judge_correctness_threshold == "0.8"
+    assert config.judge_refusal_threshold == "0.9"
+    assert config.endpoints_wait_seconds == 900.0
+
+
+def test_partial_timeouts_block_overrides_only_the_set_keys():
+    """Only some keys set (a values overlay touching one deadline) — the
+    rest keep the packaged defaults."""
+    config = config_from_values(minimal_values(pipelines={"timeouts": {"trainSeconds": 60}}))
+
+    assert config.step_timeouts.train == 60
+    assert config.step_timeouts.sdg == StepTimeouts().sdg
+
+
+def test_null_timeout_falls_back_to_the_packaged_default():
+    """A null value is Helm's "unset" — it means the default, not a
+    crash with a bare TypeError naming no key."""
+    config = config_from_values(minimal_values(pipelines={"timeouts": {"trainSeconds": None}}))
+
+    assert config.step_timeouts.train == StepTimeouts().train
+
+
+def test_zero_timeout_fails_loudly_naming_the_key():
+    """A non-positive cap compiles into a non-positive
+    activeDeadlineSeconds Kubernetes rejects only at pod admission,
+    hours into a run — it must fail at compile time instead."""
+    values = minimal_values(pipelines={"timeouts": {"trainSeconds": 0}})
+    with pytest.raises(SystemExit, match=r"trainSeconds.*positive"):
+        config_from_values(values)
+
+
+def test_non_numeric_timeout_fails_loudly_naming_the_key():
+    values = minimal_values(pipelines={"timeouts": {"sdgSeconds": "soon"}})
+    with pytest.raises(SystemExit, match=r"sdgSeconds.*integer"):
+        config_from_values(values)
+
+
+def test_unknown_timeout_key_fails_loudly():
+    """A typo'd overlay key must not silently fall back to the packaged
+    default, hiding the operator's intent."""
+    values = minimal_values(pipelines={"timeouts": {"sdgSecond": 60}})
+    with pytest.raises(SystemExit, match="sdgSecond"):
+        config_from_values(values)
+
+
+def test_zero_endpoints_wait_fails_loudly():
+    """An explicit 0 wait is an error, not a silent fall-back to the
+    1800s default (same loud semantics as the timeouts)."""
+    values = minimal_values(pipelines={"evalEndpointsWaitSeconds": 0})
+    with pytest.raises(SystemExit, match=r"evalEndpointsWaitSeconds.*positive"):
+        config_from_values(values)
+
+
+def test_non_numeric_endpoints_wait_fails_loudly():
+    values = minimal_values(pipelines={"evalEndpointsWaitSeconds": "soon"})
+    with pytest.raises(SystemExit, match=r"evalEndpointsWaitSeconds.*number"):
+        config_from_values(values)
+
+
+def test_chart_template_guards_the_pipeline_name():
+    """The pipeline's KFP name is compile-baked, so a deploy-time
+    pipelines.pipelineName override is inert — the chart template must
+    fail the render on divergence instead (same shape as the base-model
+    staleness guard; the drift test above keeps values and manifest in
+    sync, this guard catches HELM_SET/overlay divergence at deploy)."""
+    template = (REPO_ROOT / "chart" / "templates" / "pipeline.yaml").read_text(encoding="utf-8")
+    assert "pipelines.pipelineName" in template
+    assert "make pipelines-compile" in template
+
+
 def test_makefile_pipelines_name_matches_chart_values(values):
     """The Makefile's PIPELINES_NAME default mirrors chart values
     pipelines.name (the ds-pipeline Route it resolves is named after

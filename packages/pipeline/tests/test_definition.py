@@ -255,6 +255,34 @@ def test_step_timeouts_follow_the_config(tmp_path):
     assert executors["exec-promote"]["activeDeadlineSeconds"] == "300"
 
 
+def test_endpoints_wait_seconds_flows_into_the_up_step(tmp_path):
+    """pipelines.evalEndpointsWaitSeconds is baked as the --wait-seconds
+    arg the bootstrap eval-endpoints up command parses (APPENG-7150:
+    the override was config-mapped but never asserted in compiled
+    output)."""
+    from kfp.compiler import Compiler
+
+    config = make_config(endpoints_wait_seconds=900.0)
+    package = tmp_path / "pipeline.yaml"
+    Compiler().compile(
+        build_fine_tuning_pipeline(config),
+        package_path=str(package),
+        pipeline_name="noka-fine-tuning",
+    )
+    ir = list(yaml.safe_load_all(package.read_text(encoding="utf-8")))[0]
+    args = [str(arg) for arg in container_of(ir, "eval-endpoints-up")["args"]]
+    assert args[args.index("--wait-seconds") + 1] == "900.0"
+
+
+def test_step_timeouts_reject_non_positive_values():
+    """A non-positive cap is unrepresentable: Kubernetes rejects the pod
+    only at admission, hours into a run (APPENG-7150)."""
+    with pytest.raises(ValueError, match="train.*positive"):
+        StepTimeouts(train=0)
+    with pytest.raises(ValueError, match="sdg.*positive"):
+        StepTimeouts(sdg=-1)
+
+
 def test_evals_step_carries_the_gate_contract(compiled):
     """The gate (evals-gate, MLflow mode) reads its contract from env:
     judge metrics are expected-absent (the judge leg is eval-Job-only

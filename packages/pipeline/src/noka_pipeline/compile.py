@@ -109,19 +109,79 @@ def pipeline_name_from_values(values: dict) -> str:
     return (values.get("pipelines") or {}).get("pipelineName") or PIPELINE_NAME
 
 
+# Chart keys of ``pipelines.timeouts`` mapped to their StepTimeouts
+# fields; anything else in the block is a typo the operator must hear
+# about, not a silent fall-back to the packaged default.
+TIMEOUT_KEYS = {
+    "sdgSeconds": "sdg",
+    "trainSeconds": "train",
+    "evalsSeconds": "evals",
+    "endpointsSeconds": "endpoints",
+    "promoteSeconds": "promote",
+}
+
+
 def _step_timeouts(pipelines_values: dict) -> StepTimeouts:
-    """Per-step wall-clock caps from ``pipelines.timeouts`` chart values,
-    each defaulting to the packaged constant when the key is absent
-    (synthetic/minimal values files need not carry the block)."""
+    """Per-step wall-clock caps from ``pipelines.timeouts`` chart values.
+
+    Absent or null keys default to the packaged constant (synthetic/
+    minimal values files need not carry the block; a null value is
+    Helm's "unset"). Unknown keys, non-numeric values, and non-positive
+    values fail loudly here, naming the key — instead of a raw traceback,
+    a silently-ignored typo, or a pod Kubernetes rejects at admission
+    hours into a run."""
     raw = pipelines_values.get("timeouts") or {}
+    unknown = sorted(set(raw) - set(TIMEOUT_KEYS))
+    if unknown:
+        raise SystemExit(
+            f"unknown pipelines.timeouts keys {unknown}; expected {sorted(TIMEOUT_KEYS)}"
+        )
     defaults = StepTimeouts()
-    return StepTimeouts(
-        sdg=int(raw.get("sdgSeconds", defaults.sdg)),
-        train=int(raw.get("trainSeconds", defaults.train)),
-        evals=int(raw.get("evalsSeconds", defaults.evals)),
-        endpoints=int(raw.get("endpointsSeconds", defaults.endpoints)),
-        promote=int(raw.get("promoteSeconds", defaults.promote)),
-    )
+    seconds_by_field = {field: getattr(defaults, field) for field in TIMEOUT_KEYS.values()}
+    for key, field in TIMEOUT_KEYS.items():
+        value = raw.get(key)
+        if value is None:
+            continue
+        try:
+            seconds = int(value)
+        except (TypeError, ValueError):
+            raise SystemExit(
+                f"pipelines.timeouts.{key} must be an integer number of seconds, got {value!r}"
+            ) from None
+        if seconds <= 0:
+            raise SystemExit(f"pipelines.timeouts.{key} must be positive, got {seconds}")
+        seconds_by_field[field] = seconds
+    return StepTimeouts(**seconds_by_field)
+
+
+def _endpoints_wait_seconds(pipelines_values: dict) -> float:
+    """``pipelines.evalEndpointsWaitSeconds`` with the same loud
+    semantics as the timeouts: absent/null/empty means the packaged
+    default; anything else must parse as a positive number of seconds
+    (an explicit 0 is an error, not a silent fall-back to 1800)."""
+    raw = pipelines_values.get("evalEndpointsWaitSeconds")
+    if raw is None or raw == "":
+        return PipelineConfig.endpoints_wait_seconds
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(
+            f"pipelines.evalEndpointsWaitSeconds must be a number of seconds, got {raw!r}"
+        ) from None
+    if seconds <= 0:
+        raise SystemExit(f"pipelines.evalEndpointsWaitSeconds must be positive, got {seconds}")
+    return seconds
+
+
+def _judge_threshold(value) -> str | None:
+    """A gate threshold from ``evals.job.judge.*``: None/empty means "use
+    the gate's packaged defaults" (the baked env stays unset); anything
+    else is string-coerced, so an unquoted YAML float or a
+    ``--set evals.job.judge.correctnessThreshold=0.8`` override does not
+    flow into the baked env as a float."""
+    if value is None or value == "":
+        return None
+    return str(value)
 
 
 def config_from_values(values: dict) -> PipelineConfig:
@@ -182,12 +242,9 @@ def config_from_values(values: dict) -> PipelineConfig:
         hf_token_secret=hf_token_secret,
         name=pipeline_name_from_values(values),
         step_timeouts=_step_timeouts(pipelines_values),
-        endpoints_wait_seconds=float(
-            pipelines_values.get("evalEndpointsWaitSeconds")
-            or PipelineConfig.endpoints_wait_seconds
-        ),
-        judge_correctness_threshold=judge_values.get("correctnessThreshold") or None,
-        judge_refusal_threshold=judge_values.get("refusalThreshold") or None,
+        endpoints_wait_seconds=_endpoints_wait_seconds(pipelines_values),
+        judge_correctness_threshold=_judge_threshold(judge_values.get("correctnessThreshold")),
+        judge_refusal_threshold=_judge_threshold(judge_values.get("refusalThreshold")),
     )
 
 
