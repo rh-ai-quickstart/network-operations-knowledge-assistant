@@ -48,11 +48,9 @@ EVAL_LLM_RUN_ID_LENGTH = 16
 DEFAULT_POLL_INTERVAL_SECONDS = 15.0
 DEFAULT_WAIT_SECONDS = 1800.0
 # vLLM args after --model/--served-model-name when the caller passes none:
-# the chart's llm-service gpt-oss-20b defaults (values.yaml
-# llm-service.models.gpt-oss-20b.args minus the PVC download-dir, which
-# does not apply to a checkpoint served from an emptyDir). Model-specific
-# — a different base model passes its own args (the chart's values
-# convention), because --tool-call-parser openai is gpt-oss only.
+# the chart's llm-service gpt-oss-20b defaults (minus the PVC download-dir).
+# Model-specific — --tool-call-parser openai is gpt-oss only, so another
+# base model passes its own args.
 DEFAULT_VLLM_ARGS = [
     "--tool-call-parser",
     "openai",
@@ -133,11 +131,6 @@ def build_inference_service(
                             "--port",
                             str(VLLM_PORT),
                             "--enable-tokenizer-info-endpoint",
-                            # Model-specific extras (--tool-call-parser,
-                            # --max-model-len, tensor parallelism...) come
-                            # from the caller so a non-gpt-oss base model
-                            # serves with its own args, same convention as
-                            # llm-service.models.<name>.args.
                             *(vllm_args if vllm_args is not None else DEFAULT_VLLM_ARGS),
                         ],
                         "readinessProbe": {

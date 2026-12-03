@@ -64,8 +64,6 @@ def gate_metrics_from_files(
         with open(lm_eval_path, encoding="utf-8") as handle:
             results = json.load(handle)
         if not isinstance(results, dict):
-            # A non-object results JSON (e.g. a bare list) would otherwise die
-            # in AttributeError — outside the CLI's ERROR + exit-1 contract.
             raise ValueError("lm-eval results JSON must be an object")
         task_results = results.get("results", {})
         if not isinstance(task_results, dict):
@@ -73,10 +71,7 @@ def gate_metrics_from_files(
         for task, task_metrics in task_results.items():
             for key in LM_EVAL_ACC_KEYS:
                 if key in task_metrics:
-                    # as_finite_score names the task and key: a null or
-                    # non-finite accuracy would otherwise surface as an
-                    # opaque error the operator cannot act on, or worse,
-                    # log a run that gates on corrupt data.
+                    # as_finite_score names the task and key in its error.
                     metrics[f"{task}/{key.removesuffix(LM_EVAL_AGGREGATION_SUFFIX)}"] = (
                         as_finite_score(task_metrics[key], f"lm-eval metric {task}/{key}")
                     )
@@ -121,11 +116,9 @@ def main(argv: list[str] | None = None) -> int:
         metrics = gate_metrics_from_files(args.lm_eval, args.ragas, args.judge)
         with MlflowEvalsClient.from_env() as client:
             run_id = client.log_finished_run(args.experiment, metrics, run_name=args.run_name)
-    # json.JSONDecodeError is a ValueError; missing/unreadable files are
-    # OSError; TypeError covers any non-numeric metric value the null
-    # guards don't shape — the job's most likely failure mode (a
-    # truncated or malformed results JSON) must hit the ERROR + exit-1
-    # contract, not a raw traceback.
+    # json.JSONDecodeError is a ValueError; missing files are OSError;
+    # TypeError covers non-numeric metric values — all must hit the
+    # ERROR + exit-1 contract, not a traceback.
     except (MlflowResultsError, ValueError, TypeError, OSError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

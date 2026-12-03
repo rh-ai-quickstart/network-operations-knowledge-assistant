@@ -23,15 +23,9 @@ from torch import nn
 
 logger = logging.getLogger(__name__)
 
-# Attention projections: shared across llama-family architectures (llama,
-# mistral, gpt-oss). MLP projections exist as nn.Linear only in DENSE
-# architectures (llama, mistral) — gpt-oss is MoE, where the experts are
-# fused 3D parameters (mlp.experts.gate_up_proj (E, H, 2I) /
-# mlp.experts.down_proj (E, I, H)), not nn.Linear, so on gpt-oss only the
-# attention projections are adapted (attach_adapters warns when that
-# happens). Adapting the fused expert parameters would need a dedicated
-# OsftLinear variant and is deliberately out of scope here. lm_head and
-# embeddings are deliberately not adapted.
+# Attention projections are shared across llama-family models; MLP
+# projections exist as nn.Linear only in dense architectures — gpt-oss
+# experts are fused 3D parameters, so only attention is adapted there.
 ATTENTION_SUFFIXES = ("q_proj", "k_proj", "v_proj", "o_proj")
 MLP_SUFFIXES = ("gate_proj", "up_proj", "down_proj")
 TARGET_SUFFIXES = ATTENTION_SUFFIXES + MLP_SUFFIXES
@@ -46,17 +40,11 @@ class OsftLinear(nn.Module):
         self.base.weight.requires_grad_(False)
         if base.bias is not None:
             self.base.bias.requires_grad_(False)
-        # A: frozen orthonormal rows (rank × in) — the fixed subspace.
-        # A/B must match the base weight's dtype: a bf16 base (e.g.
-        # gpt-oss-20b loaded with dtype="auto") against fp32
-        # adapters crashes the first training step with a dtype
-        # mismatch. The QR itself runs in fp32 (see orthogonal_rows);
-        # only the stored matrices are cast.
+        # A: frozen orthonormal rows. A/B must match the base weight's
+        # dtype: fp32 adapters against a bf16 base crash the first step.
         dtype = base.weight.dtype
         rows = orthogonal_rows(base.in_features, rank, generator)
         self.a = nn.Parameter(rows.to(dtype), requires_grad=False)
-        # B: trainable, zero-initialized (rank × out) — the update starts
-        # as a no-op and only the subspace coefficients learn.
         self.b = nn.Parameter(torch.zeros(rank, base.out_features, dtype=dtype))
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:

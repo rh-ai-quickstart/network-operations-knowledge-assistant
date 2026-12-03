@@ -51,13 +51,11 @@ FILE_COMPLETED = "completed"
 FILE_FAILED = "failed"
 POLL_INTERVAL_SECONDS = 2
 DEFAULT_WAIT_TIMEOUT_SECONDS = 900
-# Ingested S3 prefixes: the demo corpus (bootstrap job writes) and the
-# proprietary documents (operator writes). Both flow through the same
-# single Docling parse.
+# The demo corpus (bootstrap job writes) and the proprietary documents
+# (operator writes); both flow through one Docling parse.
 INGEST_S3_PREFIXES = (CORPUS_S3_PREFIX, DOCUMENTS_S3_PREFIX)
-# parse_markdown is the only format adapter, so only markdown is
-# ingestable today; other formats (e.g. operator PDFs) are skipped with
-# a warning instead of breaking the seed job.
+# parse_markdown is the only format adapter; other formats (e.g. PDFs)
+# are skipped with a warning instead of breaking the seed job.
 INGESTED_EXTENSIONS = (".md",)
 
 
@@ -85,8 +83,8 @@ def seed_corpus(
 
     _wait_for_ogx(ogx)
     store_id = _find_or_create_store(ogx, vector_store_name)
-    # Snapshot of completed attachments: identity for the skip check and
-    # candidates for superseded-file cleanup.
+    # Completed attachments: skip-check identity and superseded-cleanup
+    # candidates.
     store_files = ogx.list_store_files(store_id)
     attached = _completed_filenames(store_files)
 
@@ -101,7 +99,6 @@ def seed_corpus(
     ft_rows: list[dict] = []
     for filename, key in ingest_sources.items():
         content = client.get_object(Bucket=settings.bucket, Key=key)["Body"].read()
-        # The single parse both downstream paths derive from.
         document = parse_markdown(filename, content)
         ft_rows.extend(ft_dataset_rows(document, domain_for(filename)))
         chunk_statuses = _seed_chunks(filename, document, ogx, store_id, attached)
@@ -303,13 +300,11 @@ def _delete_superseded(
             continue
         try:
             # Listed file objects carry the id as "id" (OpenAI vector-store
-            # file schema), not "file_id" (that key only exists in attach
-            # request bodies).
+            # schema), not "file_id" (attach request bodies only).
             ogx.delete_store_file(store_id, file_object["id"])
             logger.info("deleted superseded attachment %s", name)
         except (KeyError, OgxError) as error:
-            # Best effort by contract: one stale embedding degrades recall,
-            # it must not fail the whole seed run.
+            # Best effort by contract: must not fail the whole seed run.
             logger.warning("could not delete superseded attachment %s: %s", name, error)
 
 

@@ -16,12 +16,9 @@ EVENT_CITATIONS = "citations"
 EVENT_DONE = "done"
 EVENT_PING = "ping"
 
-# SSE keepalive: CPU-served models spend minutes between the session event
-# and the first delta (RAG prompt evaluation), and silent streams get cut by
-# every intermediary with an idle timeout — the OpenShift router (30s
-# default, raised via the ui Route annotation), site-to-cluster VPNs and
-# browser proxies (~60s observed). A ping every 15s keeps them all alive;
-# clients ignore event types they do not handle.
+# SSE keepalive: silent streams get cut by intermediaries with idle timeouts
+# (OpenShift router 30s default, VPNs/proxies ~60s); a ping every 15s keeps
+# them alive. Clients ignore event types they do not handle.
 KEEPALIVE_INTERVAL_SECONDS = 15.0
 
 DEP_MODEL = "model"
@@ -71,25 +68,20 @@ class ChatService:
                 for event in self._fallback(checks):
                     yield event
                 return
-            # Moderate the user message BEFORE persisting it: a blocked
-            # message must not enter the session history, where it would
-            # be replayed as context on every followup. The canary in the
-            # gate cannot stand in for this — it proves the rails are
-            # wired, not the verdict for this text.
+            # Moderate BEFORE persisting: a blocked message must not enter
+            # the history, where it would replay as context on every followup.
             try:
                 verdict = await self._guardrails.check_text(message)
             except GuardrailsUnavailableError as error:
-                # Guardrails died between the canary and this check —
-                # same fail-closed handling as the gate.
+                # Guardrails died after the canary — same fail-closed handling.
                 logger.warning("guardrails check failed after canary: %s", error)
                 checks[DEP_GUARDRAILS] = False
                 for event in self._fallback(checks):
                     yield event
                 return
             if verdict["flagged"]:
-                # Not persisted, not proxied to OGX. Guardrails itself is
-                # healthy (the canary passed), so guardrails is not
-                # reported unavailable — model/vector-store still can be.
+                # Not persisted, not proxied. Guardrails itself is healthy,
+                # so it is not reported unavailable — model/vector-store can be.
                 for event in self._blocked(checks):
                     yield event
                 return
@@ -184,9 +176,9 @@ class ChatService:
         ]
 
 
-# Sentinel returned when the wrapped OGX stream finishes. Distinct from None
-# (a legitimate, if unlikely, event) and from StopAsyncIteration (which must
-# not cross a Task boundary — asyncio converts it to RuntimeError).
+# Stream-end sentinel: distinct from None (a legitimate event) and from
+# StopAsyncIteration, which must not cross a Task boundary (asyncio
+# converts it to RuntimeError).
 STREAM_END = object()
 
 

@@ -10,9 +10,8 @@ llm-service:
   models:
     gpt-oss-20b:
       # GPU nodes on the target cluster carry NoSchedule taints keyed by
-      # instance family (g5-gpu = A10G, g6e-gpu = L40S); the subchart's
-      # default toleration only covers nvidia.com/gpu. Tolerate all three
-      # so the predictor can land on any free GPU node.
+      # instance family (g5-gpu = A10G, g6e-gpu = L40S); the subchart
+      # default only covers nvidia.com/gpu.
       tolerations:
         - key: nvidia.com/gpu
           effect: NoSchedule
@@ -23,24 +22,20 @@ llm-service:
         - key: g6e-gpu
           effect: NoSchedule
           operator: Exists
-      # Args and resources are replaced wholesale (Helm lists), so the
-      # GPU overlay restates the base CPU args and adds the GPU ones.
+      # Helm replaces arg lists wholesale — the base CPU args are restated
+      # plus the GPU ones.
       args:
         - --tool-call-parser
         - openai
         - --enable-auto-tool-choice
-        # Context window served by vLLM. OGX derives the completion cap it
-        # sends as provider max_tokens minus prompt tokens, so the effective
-        # total (prompt + completion) equals the maxTokens budget — this must
-        # be at least that budget (see ogx-ai.models.noka-llm.maxTokens
-        # below). The 8k default left no room for generation once
-        # file-search results inflated RAG prompts past ~7k tokens.
+        # Must be >= ogx-ai.models.noka-llm.maxTokens below (OGX derives
+        # the completion cap from it); raised from the 8k CPU default so
+        # generation still fits once RAG prompts inflate past ~7k tokens.
         - --max-model-len
         - "32768"
         - --gpu-memory-utilization
         - "0.9"
-        # Overrides the ServingRuntime's --download-dir /vllm/model so the
-        # HF snapshot lands on the persistent model-cache PVC.
+        # Lands the HF snapshot on the persistent model-cache PVC.
         - --download-dir
         - /model-cache
       resources:
@@ -56,8 +51,8 @@ llm-service:
 ogx-ai:
   models:
     noka-llm:
-      # Must stay <= the vLLM --max-model-len above; the base (CPU) value
-      # is 8192 and is raised here together with the vLLM context window.
+      # Must stay <= the vLLM --max-model-len above; raised here together
+      # with it (the base CPU value is 8192).
       maxTokens: 32768
 
 # bff.modelHealthUrl needs no override: both real serving paths point at

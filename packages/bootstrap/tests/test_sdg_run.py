@@ -131,8 +131,8 @@ def test_run_sdg_raises_when_the_seed_dataset_is_missing():
 
 
 def test_run_sdg_omits_seed_hint_when_the_fetch_fails_for_other_reasons():
-    # AccessDenied means the dataset exists but this fetch failed — the
-    # seed-corpus hint would send the user in the wrong direction.
+    # AccessDenied means the fetch failed, not a missing dataset — the
+    # seed-corpus hint must not appear.
     client = make_client(SEED_ROWS)
 
     def access_denied(Bucket, Key):  # noqa: N803
@@ -174,7 +174,6 @@ def test_run_sdg_raises_when_the_teacher_never_becomes_healthy(monkeypatch):
             teacher=FakeTeacher(healthy=False),
             run_flows=fake_run_flows,
         )
-    # Nothing generated, nothing uploaded.
     assert (BUCKET, SDG_OUTPUT_S3_KEY) not in client.objects
 
 
@@ -230,7 +229,6 @@ def test_run_sdg_refuses_to_overwrite_when_one_flow_generates_zero_rows():
                 "flow-b.yaml": [],
             },
         )
-    # The previous good output is untouched.
     assert client.put_calls == []
     previous = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode("utf-8")
     assert "previous good output" in previous
@@ -265,7 +263,6 @@ def test_run_sdg_refuses_to_overwrite_when_rows_have_empty_completions():
                 ],
             },
         )
-    # The previous good output is untouched.
     assert client.put_calls == []
     previous = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode("utf-8")
     assert "previous good output" in previous
@@ -339,7 +336,6 @@ def test_run_sdg_retries_until_the_teacher_becomes_healthy(monkeypatch):
         run_flows=fake_run_flows,
     )
 
-    # Three failed probes retried, the fourth succeeded.
     assert teacher.models.probes == 4
     assert results == {"flow-a.yaml": len(SEED_ROWS), "flow-b.yaml": 1}
     assert (BUCKET, SDG_OUTPUT_S3_KEY) in client.objects
@@ -360,10 +356,6 @@ def test_run_sdg_names_the_line_of_a_malformed_seed_row():
 
 
 # ─── Real sdg_hub (installed via make setup's --extra sdg) ─────────────
-# These exist because the runner shipped broken against the locked
-# sdg_hub 0.9.3: unit tests only ever exercised run_flows doubles, so the
-# flat-file flow paths, the missing set_client API, and the flows' icl_*
-# column requirements were never hit.
 
 
 def test_flow_names_resolve_to_bundled_flow_yamls():
@@ -520,8 +512,7 @@ def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch
     assert set(generated) == set(FLOW_NAMES)
     assert len(FakeFlow.instances) == len(FLOW_NAMES)
     for flow in FakeFlow.instances:
-        # The flow yaml resolved against the installed package path
-        # (_flow_yaml_path), not the process cwd.
+        # Resolved against the installed package path, not the cwd.
         assert flow.yaml_path.startswith("/fake/sdg_hub/flows/")
         assert flow.model_config == {
             "model": "hosted_vllm/openai/gpt-oss-120b",
@@ -531,15 +522,13 @@ def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch
         }
         assert flow.blocks[0].max_tokens == sdg_run.MIN_LLM_COMPLETION_TOKENS
         assert flow.blocks[0].n == 1
-        # One seed row in, one ICL-broadcast row out: the icl_* columns
-        # the flows require are present next to the seed columns.
+        # The icl_* columns are broadcast next to the seed columns.
         assert len(flow.generated_from.rows) == len(SEED_ROWS)
         assert all(
             row["icl_query_1"] == ICL_EXAMPLE["icl_query_1"] for row in flow.generated_from.rows
         )
         assert all("document" in row for row in flow.generated_from.rows)
-    # The generated rows flow back through Dataset.to_list and carry the
-    # columns run_sdg's output guards check.
+    # Generated rows carry the columns run_sdg's output guards check.
     assert all(
         row["question"] and row["response"] for flow_rows in generated.values() for row in flow_rows
     )

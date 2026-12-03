@@ -1,10 +1,9 @@
 {{- $nginxConf := include "noka.rewriteServiceUrls" (dict "root" . "url" (.Files.Get "files/ui-nginx.conf")) }}
 # The UI's nginx location conf, rendered with the BFF upstream pointing
 # at the (possibly release-prefixed) bff Service. The same file is baked
-# into the UI image (packages/ui/Containerfile) with the unprefixed
-# upstream — the compose/local path; this ConfigMap is mounted over the
-# baked copy, so the chart deploy always follows global.prefixedServiceNames
-# (the rewrite above is a no-op in the default unprefixed mode).
+# into the UI image for compose/local use; this ConfigMap is mounted
+# over the baked copy, so the deploy always follows
+# global.prefixedServiceNames.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -82,10 +81,9 @@ spec:
   selector:
     app: ui
 {{- if .Values.ui.route.enabled }}
-{{- /* Render-time guard: OpenShift route admission rejects
-       insecureEdgeTerminationPolicy on passthrough termination (it is
-       only valid for edge/reencrypt), and Helm cannot know that — the
-       render would succeed and the Route object would never admit. */}}
+{{- /* Route admission rejects insecureEdgeTerminationPolicy on
+       passthrough termination (only valid for edge/reencrypt) — fail
+       the render, Helm cannot know that. */}}
 {{- if and (eq .Values.ui.route.tls.termination "passthrough") .Values.ui.route.tls.insecureEdgeTerminationPolicy }}
 {{- fail "ui.route.tls: insecureEdgeTerminationPolicy is only valid with edge/reencrypt termination — unset it (or switch termination) for passthrough" }}
 {{- end }}
@@ -95,11 +93,9 @@ kind: Route
 metadata:
   name: {{ include "noka.serviceName" (dict "root" . "name" "ui") }}
   annotations:
-    # Chat is SSE: after the session event the stream stays quiet until the
-    # model's first token (prompt eval + retrieval can exceed 30s on
-    # CPU-served clusters). OpenShift's default route timeout is 30s, which
-    # cuts such streams mid-flight (curl exit 18 after only the session
-    # event) — raise it to cover slow generation.
+    # Chat is SSE: the stream stays quiet until the model's first token,
+    # which can exceed OpenShift's default 30s route timeout on CPU-served
+    # clusters — raise it to cover slow generation.
     haproxy.router.openshift.io/timeout: {{ .Values.ui.route.timeout | quote }}
 spec:
   to:

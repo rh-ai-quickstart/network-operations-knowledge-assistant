@@ -1,37 +1,20 @@
 ---
-# In-cluster SDG path (APPENG-7097): enables the SDG Job and its vLLM
-# teacher so synthetic data generation runs in-cluster, no Workbench
-# notebook. Layered on the GPU path:
-#   make deploy-sdg
-# (or make deploy SERVING_DEVICE=gpu HELM_SET="-f chart/values-sdg.yaml" \
-#  HELM_TIMEOUT=4h30m — the SDG hook needs the longer deploy timeout, see
-#  the Makefile's deploy-sdg target).
+# In-cluster SDG path: enables the SDG Job and its vLLM teacher on top of
+# the GPU path. Deploy with `make deploy-sdg` (or make deploy
+# SERVING_DEVICE=gpu HELM_SET="-f chart/values-sdg.yaml" HELM_TIMEOUT=4h30m
+# — the SDG hook needs the longer deploy timeout).
 sdg:
   enabled: true
-  # The teacher is a standalone vLLM Deployment (templates/sdg-teacher.yaml)
-  # with its own PVC — NOT a second llm-service model. The subchart renders
-  # servingRuntime.volumes into every ServingRuntime, so two concurrent
-  # predictors (gpt-oss-20b + teacher) would both mount the ReadWriteOnce
-  # model-cache PVC: RWO attaches to a single node at a time, the chart
-  # enforces no co-location, so on any cluster with more than one GPU node
-  # the second predictor stays stuck in ContainerCreating (Multi-Attach).
-  # The dedicated sdg-teacher-cache PVC removes the shared volume entirely;
-  # per-model volumes are the shared-chart fix (an ai-architecture-charts
-  # change). Image, args, and the GPU resource envelope come from the
-  # sdg.teacher defaults in chart/values.yaml.
+  # Standalone vLLM Deployment with its own PVC — not a second llm-service
+  # model: two concurrent predictors would both mount the shared RWO
+  # model-cache PVC (Multi-Attach deadlock across nodes).
   teacher:
     enabled: true
-    # GPU nodes on the target cluster carry NoSchedule taints keyed by
-    # instance family (g5-gpu = A10G 24GB, g6e-gpu = L40S 48GB) plus the
-    # generic nvidia.com/gpu taint every GPU node carries; tolerating the
-    # generic one is what admits this pod onto GPU nodes at all.
-    # NOTE: placement is NOT enforced by the chart — there is no
-    # nodeSelector or affinity here, and the generic nvidia.com/gpu
-    # toleration also admits g5 A10G nodes, where 2 x 24GB cannot hold
-    # the ~60GB teacher weights and the pod would crash-loop. If the
-    # cluster's GPU nodes carry a family/instance-type label, add a
-    # matching nodeSelector to the sdg-teacher pod template to actually
-    # pin L40S placement.
+    # GPU nodes carry NoSchedule taints keyed by instance family (g5-gpu =
+    # A10G 24GB, g6e-gpu = L40S 48GB). Placement is NOT pinned: the generic
+    # nvidia.com/gpu toleration also admits 24GB A10G nodes, which cannot
+    # hold the ~60GB teacher — add a nodeSelector to pin L40S placement if
+    # the cluster labels GPU nodes by family.
     tolerations:
       - key: nvidia.com/gpu
         effect: NoSchedule

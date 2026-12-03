@@ -1,20 +1,13 @@
 {{- if .Values.sdg.enabled }}
-{{- /* sdg.teacherUrl defaults to the chart-rendered sdg-teacher Service;
-       rewrite that host to the release-prefixed Service when
-       global.prefixedServiceNames is set. An external teacher URL passes
-       through untouched. */}}
+{{- /* Rewrite a chart-rendered sdg-teacher host in teacherUrl when
+       global.prefixedServiceNames is set; external URLs pass through. */}}
 {{- $teacherUrl := include "noka.rewriteServiceUrls" (dict "root" . "url" .Values.sdg.teacherUrl) }}
-# In-cluster SDG (APPENG-7097): replaces the manual
-# notebooks/sdg/knowledge_tuning.ipynb Workbench run. Runs the four SDG
-# Hub knowledge-infusion flows over the seed job's FT dataset
-# (sdg/ft_dataset.jsonl) against the in-cluster vLLM teacher and writes
-# sdg/sdg_output.jsonl to S4 — the object the notebook used to upload by
-# hand, read by the OSFT fine-tuning step (the artifacts fetch deliberately
-# does not download it; see bootstrap artifacts.py).
+# In-cluster SDG: runs the SDG Hub knowledge-infusion flows over the
+# seed job's FT dataset (sdg/ft_dataset.jsonl) against the in-cluster
+# vLLM teacher and writes sdg/sdg_output.jsonl to S4 — read by the OSFT
+# fine-tuning step (the artifacts fetch deliberately does not download it).
 # Runs after the seed job (hook weight 7 > 5); the runner probes the
-# teacher for up to sdg.waitSeconds so it also waits out the teacher's
-# first-start weight download (60 min budget, matching the teacher's
-# startupProbe).
+# teacher for up to sdg.waitSeconds, covering its first-start download.
 apiVersion: batch/v1
 kind: Job
 metadata:

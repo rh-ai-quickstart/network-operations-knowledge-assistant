@@ -398,8 +398,7 @@ def test_sync_skip_check_sees_the_marker_across_pages(tmp_path, monkeypatch):
     )
 
     assert client.upload_calls == []
-    # The skip path still attempts registration (idempotent by source
-    # inside _register_mlflow; the monkeypatch records the attempt).
+    # The skip path still attempts registration.
     assert [source for _lineage, source, _score in registrations] == [f"s3://{BUCKET}/{PREFIX}"]
     assert results == {f"s3://{BUCKET}/{PREFIX}": "(already staged)"}
 

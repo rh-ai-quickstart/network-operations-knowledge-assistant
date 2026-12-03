@@ -36,19 +36,16 @@ from markdown_it import MarkdownIt
 
 logger = logging.getLogger(__name__)
 
-# S3 key of the FT dataset consumed by the SDG notebook (single producer:
-# the seed job; single consumer: notebooks/sdg/knowledge_tuning.ipynb).
+# FT dataset key: single producer (the seed job), single consumer (the
+# SDG stage).
 FT_DATASET_S3_KEY = "sdg/ft_dataset.jsonl"
 DEFAULT_CHUNK_MAX_TOKENS = 512
 DEFAULT_DOMAIN = "general"
 # Chunk-qualified filename ("ran/gnb#chunk-0000-1a2b3c4d.md", 0-based
-# index): one OGX file per HybridChunker chunk, so embedding units align
-# with the single parse. The suffix lives in the stem so the name keeps
-# its ``.md`` extension — OGX routes file processing by type and its
-# docling processor derives the format from the filename extension, so a
-# suffix appended after ``.md`` breaks ingestion. The content digest
-# makes the identity content-aware: an edited chunk gets a new name and
-# is re-ingested instead of being skipped as "already attached".
+# index): one OGX file per HybridChunker chunk. The suffix lives in the
+# stem — OGX derives the format from the filename extension, so a suffix
+# after ``.md`` breaks ingestion. The content digest gives an edited
+# chunk a new name so it is re-ingested instead of skipped.
 CHUNK_FILENAME_INFIX = "#chunk-"
 CHUNK_DIGEST_LENGTH = 8
 

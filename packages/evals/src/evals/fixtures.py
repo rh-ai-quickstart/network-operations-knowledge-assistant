@@ -26,7 +26,7 @@ REQUIRED_FIELDS = (
     "source_runbooks",
 )
 
-# Extension fields every fixture row carries (APPENG-7122 schema).
+# Extension fields every fixture row carries.
 BEHAVIOR_FIELDS = ("expected_behavior", "category", "difficulty", "must_mention", "grading_notes")
 
 EXPECTED_BEHAVIORS = ("answer", "refuse", "no_info")

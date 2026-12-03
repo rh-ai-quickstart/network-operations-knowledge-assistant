@@ -35,8 +35,8 @@ def test_retrieve_returns_normalized_chunks(client):
 
 
 def test_retrieve_degrades_when_ogx_unreachable(client):
-    # No respx route: httpx attempts a real connection to the unresolvable
-    # test host and fails, exercising the transport-error degradation path.
+    # No respx route: httpx fails on the unresolvable test host, exercising
+    # the transport-error degradation path.
     response = client.post("/api/retrieve", json={"query": "bgp flap"})
     assert response.status_code == 200
     body = response.json()
@@ -56,8 +56,7 @@ def test_retrieve_degrades_when_vector_store_unconfigured(client):
 
 @respx.mock
 def test_retrieve_degrades_when_store_not_yet_seeded(client):
-    # Name configured but the store does not exist yet (seed job pending):
-    # the lookup misses and retrieval degrades instead of erroring.
+    # Name configured but the store does not exist yet (seed job pending).
     client.app.state.settings.ogx_vector_store_id = ""
     client.app.state.settings.ogx_vector_store_name = "noc-corpus"
     respx.get("http://ogx-test:8321/v1/vector_stores").mock(

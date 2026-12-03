@@ -1,14 +1,9 @@
-# Corpus seeding: a single Docling parse of the S4 corpus prefixes (demo
-# corpus + proprietary documents) feeds both downstream paths —
-# HybridChunker chunks are embedded into the OGX vector store (one
-# pre-chunked file per attach), and the HierarchicalChunker output is
-# written to S4 as the SDG FT dataset (sdg/ft_dataset.jsonl).
-# Replaces the ingestion-pipeline subchart, which would require a full
-# Data Science Pipeline Application for the Data layer. The decision
-# against a DSPA was scoped to this Data/Inference layer and superseded
-# for the fine-tuning chain by APPENG-7105 (chart/templates/dspa.yaml);
-# this Job stays a hook Job — the Kind E2E runs it on every PR.
-# Runs after the bootstrap job (hook weight 5 > 0).
+# Corpus seeding: a single Docling parse of the S4 corpus prefixes feeds
+# both downstream paths — HybridChunker chunks into the OGX vector store
+# (one pre-chunked file per attach), and the HierarchicalChunker output
+# to S4 as the SDG FT dataset (sdg/ft_dataset.jsonl).
+# Stays a hook Job (the Kind E2E runs it on every PR); runs after the
+# bootstrap job (hook weight 5 > 0).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -36,12 +31,11 @@ spec:
             - name: OGX_BASE_URL
               value: http://ogx-ai:8321
             # Same store the BFF resolves (bff.ogxVectorStoreName): the
-            # seed job creates it, the BFF reads it — one knob for both.
+            # seed job creates it, the BFF reads it.
             - name: OGX_VECTOR_STORE_NAME
               value: {{ .Values.bff.ogxVectorStoreName | quote }}
-            # Embedding model the vector store is created with: same knob
-            # as the OGX run-config's default_embedding_model (values
-            # `embedding.*`), so both stay on one model.
+            # Same model as the OGX run-config's default_embedding_model
+            # (values `embedding.*`), so both stay on one model.
             - name: EMBEDDING_MODEL
               value: {{ printf "sentence-transformers/%s" .Values.embedding.modelId | quote }}
             - name: EMBEDDING_DIMENSION

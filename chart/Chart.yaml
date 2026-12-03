@@ -7,7 +7,7 @@ appVersion: "0.1.0"
 maintainers:
   - name: ori346
 dependencies:
-  # PostgreSQL 16 + pgvector extension — OGX vector_io provider.
+  # PostgreSQL + pgvector — OGX vector_io provider.
   - name: pgvector
     version: 0.5.9
     repository: https://rh-ai-quickstart.github.io/ai-architecture-charts
@@ -24,7 +24,7 @@ dependencies:
     repository: https://rh-ai-quickstart.github.io/ai-architecture-charts
     condition: aws-compatible-storage.enabled
   # vLLM + KServe InferenceService — real serving paths (CPU default,
-  # GPU via values-gpu.yaml). The llama.cpp stack is dev-flag only.
+  # GPU via values-gpu.yaml); llama.cpp is dev-flag only.
   - name: llm-service
     version: 0.5.13
     repository: https://rh-ai-quickstart.github.io/ai-architecture-charts

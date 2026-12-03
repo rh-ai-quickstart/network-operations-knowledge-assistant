@@ -1,9 +1,5 @@
-{{- /* The model health URL (single source of truth: noka.modelHealthUrl)
-       may point at the chart-rendered llama-server Service (the cpu-dev
-       overlay); rewrite that host to the release-prefixed Service when
-       global.prefixedServiceNames is set. Any other URL (the cpu/gpu
-       default targets the llm-service subchart's predictor) passes
-       through untouched. */}}
+{{- /* Rewrite a llama-server host in the health URL when
+       global.prefixedServiceNames is set; other URLs pass through. */}}
 {{- $modelHealthUrl := include "noka.rewriteServiceUrls" (dict "root" . "url" (include "noka.modelHealthUrl" .)) }}
 apiVersion: apps/v1
 kind: Deployment
@@ -21,10 +17,9 @@ spec:
       labels:
         app: bff
       annotations:
-        # global.imageTag is a stable dev tag (re-pushed on rebuilds), so a
-        # manifest-only change would not roll pods. The revision annotation
-        # makes every helm upgrade start a rollout; imagePullPolicy: Always
-        # then picks up the re-pushed image.
+        # Stable dev tag re-pushed on rebuilds: the revision annotation
+        # forces a rollout on every upgrade; imagePullPolicy picks up the
+        # re-pushed image.
         noka.io/helm-revision: {{ .Release.Revision | quote }}
     spec:
       containers:
@@ -39,7 +34,7 @@ spec:
               value: http://ogx-ai:8321
             - name: OGX_MODEL
               # OGX qualifies custom-provider models as "<provider_id>/<id>";
-              # the alias matches the ogx-ai.models key / ogx-run-config provider.
+              # must match the ogx-ai.models key / ogx-run-config provider.
               value: {{ printf "noka-llm/%s" .Values.serving.modelId | quote }}
             - name: OGX_VECTOR_STORE_NAME
               value: {{ .Values.bff.ogxVectorStoreName | quote }}
@@ -60,13 +55,11 @@ spec:
               value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "guardrails")) | quote }}
             - name: GUARDRAILS_CONFIG_ID
               value: {{ .Values.guardrails.configId | quote }}
-            # Model sent in /v1/checks requests (the server requires a
-            # non-empty model): serving.modelId's short name, so a model
-            # swap keeps the BFF and the guardrails config in agreement.
+            # /v1/checks requires a non-empty model; keep in sync with the
+            # guardrails config's main model.
             - name: GUARDRAILS_CHECK_MODEL
               value: {{ include "noka.modelName" . | quote }}
             {{- end }}
-            # CORS_ORIGINS, chat prompt: BFF defaults
           readinessProbe:
             httpGet:
               path: /ready
@@ -85,8 +78,8 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  # Release-prefixed when global.prefixedServiceNames — the UI nginx
-  # upstream (the ui-nginx-conf ConfigMap) follows the same helper.
+  # Release-prefixed when global.prefixedServiceNames; the UI nginx
+  # upstream follows the same helper.
   name: {{ include "noka.serviceName" (dict "root" . "name" "bff") }}
   labels:
     app: bff

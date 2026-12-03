@@ -33,8 +33,8 @@ from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRAINING_ALGORITHM = "osft"
-# Keep each checkpoint file to one streaming GET. S4 can exhaust its file
-# descriptors when large checkpoints are split into hundreds of ranged GETs.
+# One streaming GET per file: ranged multipart GETs on large checkpoints
+# can exhaust S4's file descriptors.
 CHECKPOINT_DOWNLOAD_CONFIG = TransferConfig(multipart_threshold=sys.maxsize)
 
 
@@ -50,8 +50,8 @@ class CheckpointLineage:
     training_algorithm: str = DEFAULT_TRAINING_ALGORITHM
     training_data: str = ""
     training_samples: int = 0
-    # S3 URL of the checkpoint this run resumed from (GAP-05 incremental
-    # chain); empty means the run trained from the base model directly.
+    # S3 URL of the checkpoint this run resumed from; empty means the run
+    # trained from the base model directly.
     parent_checkpoint: str = ""
 
     def to_tags(self, evaluation_score: float) -> dict[str, str]:
@@ -264,16 +264,14 @@ def resolve_training_base(
     )
 
 
-# ─── Raw-prefix promotion seam (GAP-14, APPENG-7105) ───────────────────
+# ─── Raw-prefix promotion seam ──────────────────────────────────────────
 #
-# The in-cluster TrainJob uploads its checkpoint to the RAW S4 prefix
-# (checkpoints/<sanitized-base>/<name>, written by the trainer — see
-# noka_osft.checkpoint_store, the upload-side twin of these helpers; both
-# images need the logic, so it is deliberately mirrored rather than
-# imported). The pipeline consumes that prefix without a local
-# checkpoint directory: the eval endpoint fetches it for serving, and
-# promotion stages it to the gated serving prefix with an S4 server-side
-# copy.
+# The in-cluster TrainJob uploads to the raw prefix
+# checkpoints/<sanitized-base>/<name> — layout mirrored in
+# noka_osft.checkpoint_store (both images need it, deliberately not
+# imported). The pipeline consumes the prefix without a local checkpoint
+# directory: the eval endpoint fetches it, promotion copies it to the
+# gated prefix server-side.
 
 
 def parse_s3_uri(uri: str) -> tuple[str, str]:

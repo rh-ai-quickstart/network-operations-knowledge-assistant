@@ -1,24 +1,16 @@
 {{- if .Values.sdg.teacher.enabled }}
-# vLLM teacher for the in-cluster SDG job (APPENG-7097): a plain
-# Deployment + Service with a dedicated RWO PVC, deliberately NOT an
-# llm-service model. The subchart (0.5.13) renders servingRuntime.volumes
-# / volumeMounts globally into every per-device ServingRuntime, so a
-# second concurrent predictor next to gpt-oss-20b would mount the same
-# ReadWriteOnce model-cache PVC — RWO attaches to one node at a time, the
-# chart enforces no co-location, so on any cluster with more than one GPU
-# node the two predictors land on different nodes and the second stays
-# stuck in ContainerCreating (Multi-Attach error). Per-model volumes are
-# the shared-chart fix (an ai-architecture-charts change); until such a
-# release, the teacher runs standalone here so the two model servers
-# never share a volume. Modeled on llama-server.yaml (the same
-# single-replica-on-RWO-PVC pattern).
+# vLLM teacher for the in-cluster SDG job: a plain Deployment + Service
+# with a dedicated RWO PVC, deliberately NOT an llm-service model — the
+# subchart renders servingRuntime.volumes into every per-device
+# ServingRuntime, so a second predictor would mount the same RWO
+# model-cache PVC and deadlock on Multi-Attach.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: sdg-teacher-cache
   annotations:
-    # Kept on uninstall: re-downloading ~60GB of teacher weights on every
-    # redeploy would blow the SDG job's teacher-wait budget.
+    # Kept on uninstall: re-downloading ~60GB of weights would blow the
+    # SDG job's teacher-wait budget.
     helm.sh/resource-policy: keep
   labels:
     app: sdg-teacher
@@ -38,10 +30,8 @@ metadata:
     app.kubernetes.io/part-of: {{ .Chart.Name }}
 spec:
   replicas: 1
-  # Recreate, not RollingUpdate: single replica on an RWO PVC. A rolling
-  # update deadlocks whenever the new pod schedules on a different node —
-  # the old pod holds the volume until the new pod is ready, and the new
-  # pod cannot attach the volume until the old pod dies (Multi-Attach).
+  # Recreate: single replica on an RWO PVC — a rolling update deadlocks
+  # on Multi-Attach whenever the new pod schedules on a different node.
   strategy:
     type: Recreate
   selector:
@@ -52,8 +42,7 @@ spec:
       labels:
         app: sdg-teacher
       annotations:
-        # Forces a rollout on every helm upgrade (stable dev tag; same
-        # mechanism as bff.yaml / llama-server.yaml).
+        # Forces a rollout on every helm upgrade (see bff.yaml).
         noka.io/helm-revision: {{ .Release.Revision | quote }}
     spec:
       containers:
@@ -63,32 +52,25 @@ spec:
           ports:
             - containerPort: 8080
               protocol: TCP
-          # --model and --served-model-name render from sdg.teacherModel:
-          # the SDG job's TEACHER_MODEL (also sdg.teacherModel) must equal
-          # --served-model-name, so one value feeds both and they cannot
-          # drift apart.
+          # --model, --served-model-name, and the SDG job's TEACHER_MODEL
+          # all render from sdg.teacherModel, so they cannot drift apart.
           args:
             - --model
             - {{ .Values.sdg.teacherModel | quote }}
             - --served-model-name
             - {{ .Values.sdg.teacherModel | quote }}
-            # --port is rendered here, not taken from sdg.teacher.args:
-            # vllm-openai's api_server defaults to 8000 while the
-            # containerPort/probes/Service below all say 8080 — the flag
-            # must survive any args override.
+            # Rendered here, not from sdg.teacher.args: vLLM defaults to
+            # port 8000 while everything below says 8080.
             - --port
             - "8080"
             {{- range .Values.sdg.teacher.args }}
             - {{ . | quote }}
             {{- end }}
           env:
-            # The container runs non-root with HOME=/, which is read-only:
-            # several vLLM paths (transformers' config/speculator fetch,
-            # model-registry info cache, tvm_ffi JIT builds) write to
-            # ~/.cache and crash-loop the pod before any weights download.
-            # --download-dir only covers vLLM's own weight download, not
-            # these. HOME on the writable PVC redirects every ~-relative
-            # cache path; HF_HOME keeps the HF cache off the image layer.
+            # Non-root HOME=/ is read-only: vLLM paths that write to
+            # ~/.cache crash-loop the pod before any weights download.
+            # HOME on the writable PVC redirects every ~-relative cache
+            # path (HF_HOME keeps the HF cache off the image layer).
             - name: HOME
               value: /model-cache
             - name: HF_HOME
@@ -100,12 +82,10 @@ spec:
                   name: hf-token
                   key: HF_TOKEN
             {{- end }}
-          # startupProbe owns the first-start budget: vLLM binds its HTTP
-          # listener only after engine init, so /health fails for the
-          # whole ~60GB weight download. Readiness and liveness start only
-          # after startup succeeds — without this gate the liveness budget
-          # (~10 min) is far shorter than the download budget and the
-          # kubelet would restart-loop the pod mid-download.
+          # vLLM binds its HTTP listener only after engine init, so
+          # /health fails for the whole ~60GB download — the startupProbe
+          # gates liveness (whose ~10 min budget is far shorter) so the
+          # kubelet does not restart-loop the pod mid-download.
           startupProbe:
             httpGet:
               path: /health

@@ -88,8 +88,7 @@ def _from_messages(messages: list) -> ChatSample:
             "conversations are not a supported training shape and all but the last "
             f"turn would be silently dropped: {messages!r}"
         )
-    # Truthy content only: an empty user/assistant turn must be rejected
-    # (ChatSample enforces the same invariant at construction).
+    # Truthy content only: empty turns are rejected (as in ChatSample).
     texts = {
         message.get("role"): message.get("content")
         for message in parsed

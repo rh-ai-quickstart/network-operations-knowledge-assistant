@@ -1,12 +1,10 @@
 {{- if index .Values "llm-service" "enabled" }}
-{{- /* Complement guard: the llm-service subchart renders vllm-chat-templates
-       only when it does NOT already exist (lookup anti-pattern — on upgrades
-       it skips rendering and Helm then deletes the ConfigMap). This template
-       renders it only when it DOES exist, i.e. exactly when the subchart
-       skips. Exactly one copy renders in any cluster state, and this
-       release owns the ConfigMap from the first upgrade onward. Offline
-       renders (helm template/lint, no cluster) fall back to the subchart's
-       copy. */}}
+{{- /* Complement guard: the llm-service subchart renders
+       vllm-chat-templates only when it does NOT already exist (lookup
+       anti-pattern — on upgrades Helm then deletes the ConfigMap). This
+       renders it only when it DOES exist, so exactly one copy renders in
+       any cluster state and this release owns it from the first upgrade
+       on. Offline renders fall back to the subchart's copy. */}}
 {{- $existingChatTemplates := lookup "v1" "ConfigMap" .Release.Namespace "vllm-chat-templates" }}
 {{- if $existingChatTemplates }}
 apiVersion: v1
@@ -16,8 +14,8 @@ metadata:
   labels:
     app: {{ .Release.Name }}
   annotations:
-    # Belt and suspenders: never garbage-collect this even if a future
-    # render omits it — the predictor pod cannot start without it.
+    # Never garbage-collect this even if a future render omits it — the
+    # predictor pod cannot start without it.
     helm.sh/resource-policy: keep
 data:
   tool_chat_template_llama3.2_json.jinja: |-
@@ -35,10 +33,9 @@ metadata:
   labels:
     app: {{ .Release.Name }}
 type: Opaque
-# Empty by default: gpt-oss-20b and the embedding model are ungated. Supply
-# a real token at deploy time (--set serving.hfToken=...) for gated models.
-# The llm-service subchart's own copy stays disabled (secret.enabled: false),
-# so this is the single source.
+# Empty by default (gpt-oss-20b and the embedding model are ungated);
+# supply a real token (--set serving.hfToken=...) for gated models. The
+# subchart's own copy stays disabled (secret.enabled: false).
 data:
   HF_TOKEN: {{ .Values.serving.hfToken | b64enc | quote }}
 {{- end }}

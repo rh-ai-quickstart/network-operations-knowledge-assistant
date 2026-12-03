@@ -72,7 +72,7 @@ class FakeK8sServer:
     def __init__(self, namespace: str = "noka") -> None:
         self.namespace = namespace
         self.objects: dict[tuple[str, str], dict] = {}
-        # Optional hook: next N PATCHes fail with this status (e.g. 403).
+        # Optional hook: the next PATCH fails with this status.
         self.fail_posts_with: int | None = None
         self.requests_seen: list[FakeRequest] = []
 
@@ -102,8 +102,7 @@ class FakeK8sServer:
 
     def _parse_url(self, url: str) -> tuple[str, str]:
         # .../namespaces/<ns>/<plural>/<name>[?query] — plural resolved
-        # back to the Kind so objects key by (kind, name) like the tests
-        # assert.
+        # back to Kind so objects key by (kind, name).
         path = url.split("?")[0].rstrip("/")
         segments = path.split("/")
         plural, name = segments[-2], segments[-1]

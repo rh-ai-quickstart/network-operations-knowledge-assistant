@@ -9,10 +9,8 @@ import argparse
 import math
 from dataclasses import dataclass
 
-# Recommended band for runbook knowledge infusion (see
-# notebooks/osft/osft_finetune.ipynb): low preserves general telecom
-# knowledge (lm-eval MCQ leg), high absorbs more runbook specificity
-# (RAGAS faithfulness leg).
+# Recommended band (notebooks/osft/osft_finetune.ipynb): low preserves
+# general telecom knowledge, high absorbs more runbook specificity.
 RECOMMENDED_RATIO_BAND = (0.2, 0.3)
 
 
@@ -28,20 +26,13 @@ class TrainConfig:
     effective_batch_size: int
     learning_rate: float
     seed: int = 0
-    # Incremental refresh (GAP-05): s3:// URI (or local path) of a
-    # previously uploaded checkpoint to CONTINUE training from —
-    # typically the previous promoted checkpoint, resolved with
-    # bootstrap's checkpoint_sync.resolve_training_base. Empty = fresh
-    # run from base_model. base_model still names the served model id
-    # either way (it keys the raw upload prefix and the metadata), so
-    # it must match the resumed checkpoint's base. The value lands in
-    # train_metadata.json via asdict(config) — the run's lineage.
+    # s3:// URI (or local path) of a previously uploaded checkpoint to
+    # continue from; empty = fresh run from base_model. base_model keys
+    # the upload prefix and metadata, so it must match the resumed
+    # checkpoint's base.
     resume_from_checkpoint: str = ""
-    # In-cluster (the chart's TrainJob passes --upload-required): a run
-    # whose checkpoint cannot reach S4 must fail loudly — the trainer
-    # pod's emptyDir is destroyed on exit, so a green run without an
-    # upload is silent artifact loss. Local/Workbench runs leave it off
-    # and keep the checkpoint on disk.
+    # In-cluster: the pod's emptyDir is destroyed on exit, so a run that
+    # cannot reach S4 must fail loudly rather than exit green.
     upload_required: bool = False
 
     def __post_init__(self) -> None:
@@ -55,9 +46,7 @@ class TrainConfig:
             raise ValueError(f"epochs must be >= 1, got {self.epochs}")
         if self.effective_batch_size < 1:
             raise ValueError(f"effective_batch_size must be >= 1, got {self.effective_batch_size}")
-        # isfinite first: NaN slips through every ordered comparison
-        # (nan <= 0 is False), and a NaN learning rate folds NaN into the
-        # merged weights with a green exit.
+        # isfinite first: NaN slips through every ordered comparison.
         if not math.isfinite(self.learning_rate) or self.learning_rate <= 0:
             raise ValueError(f"learning_rate must be a finite number > 0, got {self.learning_rate}")
 

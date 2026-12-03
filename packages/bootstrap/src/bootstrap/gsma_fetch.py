@@ -37,8 +37,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SOURCES = "3gpp,etsi,oran,itu,tcc"
 DEFAULT_PER_SOURCE = 5
-# The 3GPP mirror spans Rel-8..Rel-20 (~17k specs); subset fetches pull
-# the raw.md twins of one release, newest with full markdown coverage.
+# Newest 3GPP release with full markdown coverage (mirror spans Rel-8..Rel-20).
 DEFAULT_3GPP_RELEASE = "Rel-19"
 RAW_MD_FILENAME = "raw.md"
 PARSE_STATUS_OK = "OK"
@@ -60,10 +59,9 @@ class MirrorSource:
     """One raw.md standards mirror on HuggingFace."""
 
     dataset_id: str
-    # manifest.jsonl path inside the repo; None means the raw.md paths
-    # are enumerated from the repo tree instead (3GPP has no manifest).
+    # None -> raw.md paths are enumerated from the repo tree (3GPP has
+    # no manifest).
     manifest_key: str | None
-    # repo subtree the documents live under
     path_prefix: str = "marked/"
 
 
@@ -154,8 +152,7 @@ def tcc_rows(limit: int, session=None) -> list[dict]:
                 f"datasets-server rows API returned non-JSON for {TCC_DATASET_ID}: {error}"
             ) from error
         if "rows" not in payload:
-            # A malformed 200 must not read as end-of-data (short fetch
-            # reported as success).
+            # A malformed 200 must not read as end-of-data.
             raise GsmaFetchError(
                 f"datasets-server rows API returned a malformed payload for {TCC_DATASET_ID}"
             )
@@ -169,9 +166,8 @@ def tcc_rows(limit: int, session=None) -> list[dict]:
         if not page:
             break
         rows.extend(page[: limit - len(rows)])
-        # Advance by the rows actually returned: the server-declared page
-        # size is only correct for full pages, and a short page (e.g. a
-        # response-size cap) would otherwise skip the unreturned rows.
+        # Advance by rows actually returned: a short page (response-size
+        # cap) would otherwise skip the unreturned rows.
         offset += len(page)
     return rows[:limit]
 
@@ -193,8 +189,8 @@ def fetch_gsma(
     settings = settings or S4Settings.from_env()
     requested = sources if sources is not None else _env_sources()
     if not requested:
-        # An empty source list (e.g. GSMA_SOURCES="" in the chart values)
-        # is a configuration error, not an empty-but-successful fetch.
+        # An empty source list is a configuration error, not an
+        # empty-but-successful fetch.
         raise GsmaFetchError("no GSMA sources requested (GSMA_SOURCES is empty)")
     if per_source_limit is not None:
         limit = per_source_limit
@@ -225,9 +221,8 @@ def fetch_gsma(
             known = sorted([*mirrors, TCC_SOURCE])
             raise GsmaFetchError(f"unknown GSMA source {name!r} (expected one of {known})")
         if limit > 0 and not source_results:
-            # A source that stores nothing while documents were requested is
-            # upstream drift (manifest schema change, mirror restructuring,
-            # empty rows page) — it must not exit 0 with a smaller corpus.
+            # Zero stored docs while documents were requested is upstream
+            # drift — must not exit 0 with a smaller corpus.
             raise GsmaFetchError(f"source {name!r} yielded 0 documents (expected up to {limit})")
         fetched.update(source_results)
     return fetched
@@ -283,10 +278,8 @@ def _store_documents(
         if not content:
             logger.warning("document %s/%s is empty (parses to zero chunks)", source, document_id)
         if f"{source}/{document_id}" in stored:
-            # Two documents of one source mapping to the same S3 key would
-            # silently overwrite each other (e.g. duplicate TCC identifiers
-            # or marked-dir basenames) — refuse like the seed job's
-            # cross-prefix collision check does.
+            # Same-key documents would silently overwrite each other
+            # (duplicate TCC identifiers or marked-dir basenames).
             raise GsmaFetchError(
                 f"duplicate document id {document_id!r} in source {source!r}: "
                 f"both would be stored as {CORPUS_S3_PREFIX}/{source}/{document_id}.md"

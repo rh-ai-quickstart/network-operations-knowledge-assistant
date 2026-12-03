@@ -103,7 +103,6 @@ def test_trigger_passes_none_when_no_params(stub_client):
         params={},
         run_name="run",
     )
-    # No params -> None, so the compiled defaults apply.
     assert StubClient.submitted["params"] is None
 
 

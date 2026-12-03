@@ -1,15 +1,11 @@
 {{- if and .Values.mlflow.enabled .Values.mlflow.rbac.create }}
 # Access to the RHOAI platform MLflow (kubernetes-auth): the server
 # authorizes each request via SelfSubjectAccessReview against
-# mlflow.kubeflow.org resources (experiments, registeredmodels, datasets),
-# so the consuming ServiceAccount needs matching RBAC in this namespace.
-# Jobs also need the service CA to trust the TLS endpoint — mount the
-# openshift-service-ca.crt ConfigMap and set REQUESTS_CA_BUNDLE to it.
-# Skipped entirely when mlflow.rbac.create=false: the objects are then
-# expected pre-provisioned out-of-band (scripts/ci/
-# setup-nightly-namespace.sh mirrors them for the nightly CI namespace,
-# whose namespace-admin token cannot create the ClusterRole-referencing
-# RoleBinding itself — RBAC escalation).
+# mlflow.kubeflow.org resources, so the consuming ServiceAccount needs
+# matching RBAC in this namespace.
+# mlflow.rbac.create=false expects the objects pre-provisioned
+# out-of-band (the nightly CI namespace does this — its namespace-admin
+# token cannot create the ClusterRole-referencing RoleBinding).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -32,13 +28,9 @@ subjects:
     name: {{ .Values.mlflow.serviceAccount }}
     namespace: {{ .Release.Namespace }}
 ---
-# Experiment READS: mlflow-operator-mlflow-edit grants only
-# create/update/delete on mlflow.kubeflow.org experiments — the eval
-# job's first MLflow call is experiments/get-by-name (a GET), which the
-# server authorizes via SelfSubjectAccessReview and rejects with 403
-# PERMISSION_DENIED (verified against the live service). The
-# platform-managed view ClusterRole supplies exactly get/list on
-# experiments (plus datasets/registeredmodels reads).
+# Experiment READS: mlflow-operator-mlflow-edit grants no read verbs on
+# experiments, and the first MLflow call is a GET (get-by-name) — the
+# view ClusterRole supplies the needed get/list.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -54,12 +46,10 @@ subjects:
     name: {{ .Values.mlflow.serviceAccount }}
     namespace: {{ .Release.Namespace }}
 ---
-# Registry READS: the platform MLflow permission-filters its (GET-only)
-# search endpoints per identity, and mlflow-operator-mlflow-edit grants
-# no read verbs on registeredmodels — without this Role those endpoints
-# silently return empty lists, which looks like "model not registered"
-# (verified against the live service). Needed by the bootstrap
-# fetch-artifacts registry resolution on the CPU serving path.
+# Registry READS: without read verbs on registeredmodels the
+# permission-filtered search endpoints silently return empty lists,
+# which looks like "model not registered". Needed by the bootstrap
+# registry resolution on the CPU serving path.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

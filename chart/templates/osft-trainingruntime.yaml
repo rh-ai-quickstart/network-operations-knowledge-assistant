@@ -1,19 +1,9 @@
 {{- if .Values.osft.enabled }}
-{{- /* TrainingRuntime the osft-train TrainJob references (GAP-12).
-
-       Chart-owned instead of a built-in ClusterTrainingRuntime
-       (torch-distributed & co.) because the trainer is a single plain
-       process (python -m noka_osft.train) — no distributed launcher,
-       no PET_* envs — and because pod-level settings the TrainJob
-       trainer step cannot express (imagePullPolicy, volumes) need a
-       home: the trainer.kubeflow.org/v1alpha1 CRD's spec.trainer only
-       carries image/command/args/env/resourcesPerNode (plus
-       numNodes/numProcPerNode for distributed setups), and
-       runtimePatches' ContainerPatch has no imagePullPolicy either.
-
-       The ancestor-step label below is what marks this replicatedJob
-       as the trainer step, so the TrainJob's spec.trainer.* fields are
-       applied to the "node" container. */}}
+{{- /* Chart-owned TrainingRuntime: the trainer is a single plain process,
+       and pod-level settings the TrainJob's flat spec.trainer cannot
+       express (imagePullPolicy, volumes) need a home. The ancestor-step
+       label marks this replicatedJob as the trainer step, so
+       spec.trainer.* fields apply to the "node" container. */}}
 apiVersion: trainer.kubeflow.org/v1alpha1
 kind: TrainingRuntime
 metadata:
@@ -32,26 +22,22 @@ spec:
             spec:
               template:
                 spec:
-                  # GPU-node tolerations (osft.tolerations): the trainer
-                  # spec is flat, so pod-level scheduling concerns live
-                  # here in the runtime both TrainJob paths share —
-                  # without them the trainer pod cannot schedule onto
-                  # NoSchedule-tainted GPU nodes.
+                  # The trainer spec is flat, so pod-level scheduling
+                  # lives here — without these the pod cannot schedule
+                  # onto NoSchedule-tainted GPU nodes.
                   {{- with .Values.osft.tolerations }}
                   tolerations:
                     {{- toYaml . | nindent 20 }}
                   {{- end }}
                   containers:
                     - name: node
-                      # Placeholder image: the TrainJob's spec.trainer.image
-                      # overrides it. Always: the tag is stable and re-pushed
-                      # on rebuilds (same-tag redeploy is the workflow).
+                      # Placeholder image — overridden by the TrainJob's
+                      # spec.trainer.image.
                       image: "{{ include "noka.image" (dict "root" . "component" .Values.osft) }}"
                       imagePullPolicy: Always
                       volumeMounts:
-                        # Base-model snapshot (HF_HOME) + checkpoint output;
-                        # the trainer uploads the finished checkpoint to S4
-                        # before exiting.
+                        # Base-model snapshot (HF_HOME) + checkpoint
+                        # output, uploaded to S4 before exit.
                         - name: scratch
                           mountPath: /scratch
                   volumes:

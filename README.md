@@ -164,7 +164,8 @@ All cluster operations go through Makefile targets; the targets wrap Helm, which
 git clone https://github.com/rh-ai-quickstart/network-operations-knowledge-assistant.git
 cd network-operations-knowledge-assistant
 
-cp .env.example .env    # edit: set IMAGE_REGISTRY to your registry (default: quay.io/rh-ai-quickstart)
+cp .env.example .env
+# For a private build, set IMAGE_REGISTRY in .env before sourcing it.
 set -a; . ./.env; set +a
 ```
 
@@ -173,8 +174,9 @@ The `.env` file also holds optional settings such as `NAMESPACE`, `SERVING_DEVIC
 2. (Only if using your own registry) Build and push the application images:
 
 ```bash
-make containers-build IMAGE_TAG=0.2.4
-make push-all-images REGISTRY=${IMAGE_REGISTRY} VERSION=0.2.4
+export IMAGE_TAG=0.2.4
+make containers-build IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_TAG="$IMAGE_TAG"
+make push-all-images REGISTRY="$IMAGE_REGISTRY" VERSION="$IMAGE_TAG"
 ```
 
 This builds the five application images (`noka-bff`, `noka-ui`, `noka-bootstrap`, `noka-llama-server`, `noka-evals`) and pushes them to your registry. If you enable the fine-tuning path (`osft.enabled`), also build and push its trainer image: `make containers-build-osft containers-push-osft` (same `IMAGE_TAG`).
@@ -185,11 +187,11 @@ This builds the five application images (`noka-bff`, `noka-ui`, `noka-bootstrap`
 make deploy SERVING_DEVICE=gpu NAMESPACE=<your-namespace>
 ```
 
-The target runs `helm upgrade --install`, creates the namespace if needed, pulls subchart dependencies, and waits for post-install jobs (the first install downloads model weights and seeds the corpus, so allow up to 30 minutes on the GPU path). When deploying images you built yourself at a custom tag, pin the chart's image tags to match:
+The target runs `helm upgrade --install`, creates the namespace if needed, pulls subchart dependencies, and waits for post-install jobs (the first install downloads model weights and seeds the corpus, so allow up to 30 minutes on the GPU path). If you built and pushed your own images in step 2, use the same registry and tag when deploying:
 
 ```bash
 make deploy SERVING_DEVICE=gpu NAMESPACE=<your-namespace> \
-  HELM_SET="--set global.imageTag=0.2.4 --set bff.imageTag=0.2.4 --set bootstrap.imageTag=0.2.4"
+  IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_TAG="$IMAGE_TAG"
 ```
 
 #### Model
@@ -228,7 +230,7 @@ On the OGX side, flipping `guardrails.enabled` only rewrites the `ogx-run-config
 
    The `verify-deploy` output prints the UI route host. Open `https://<ui-route-host>/` in a browser and ask an operational question, for example:
 
-   > What is the first step when the RAN alarm R-2003 fires?
+   > A cell site reports SITE_DOWN with three correlated alarms in five minutes. What is the triage procedure?
 
    Expected behavior: the assistant streams an answer grounded in the seeded runbooks, with the source documents cited inline below the reply.
 
@@ -256,7 +258,7 @@ To remove the deployment:
    make undeploy NAMESPACE=<your-namespace>
    ```
 
-2. Persistent volumes created by the release (vector-store data, object store, model cache) are retained after uninstall so a re-deploy can reuse them. To return the cluster fully to its pre-deployment state, delete the project from the OpenShift web console (or with your cluster's standard project-deletion flow), which removes the namespace and everything in it.
+2. Helm keeps the model cache. Uninstall can delete the Helm-managed `s4-data` and `ogx-ai-data` claims. Back up any application data you need before uninstalling. Deleting the project also removes its remaining claims and other namespaced resources.
 
 ## Repository structure
 

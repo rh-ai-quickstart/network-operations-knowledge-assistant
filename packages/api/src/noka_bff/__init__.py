@@ -23,12 +23,9 @@ from noka_bff.version import __version__
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    # Runs after create_app() has populated app.state, so the service
-    # clients exist by startup time.
     yield
-    # Both service clients own an httpx.AsyncClient; without a shutdown
-    # hook their connection pools were never released. try/finally so a
-    # failure closing one does not leak the other's pool.
+    # Close both httpx clients; try/finally so a failure closing one does
+    # not leak the other's pool.
     try:
         await app.state.ogx.aclose()
     finally:

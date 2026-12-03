@@ -22,8 +22,7 @@ def test_question_answer_pairs():
 
 
 def test_knowledge_infusion_document_rows():
-    # The sdg_output.jsonl shape the SDG notebook writes (GAP-11 in-cluster
-    # SDG still deferred): document + generated response.
+    # The sdg_output.jsonl shape the SDG notebook writes.
     sample = sample_from_row({"document": "Runbook text", "response": "Summary of it"})
     assert sample.user == "Runbook text"
     assert sample.assistant == "Summary of it"
@@ -49,10 +48,7 @@ def test_messages_without_system_get_none():
 
 
 def test_multi_turn_messages_are_rejected():
-    # _from_messages keys content by role, so a multi-turn row would
-    # silently keep only the LAST exchange while sample_count still
-    # counted the row — under-reported data loss. Multi-turn is not a
-    # supported training shape: reject it loudly.
+    # Keying content by role would silently keep only the last exchange.
     row = {
         "messages": [
             {"role": "user", "content": "Q1?"},
@@ -78,7 +74,6 @@ def test_messages_with_duplicate_assistant_turn_is_rejected():
 
 
 def test_messages_with_duplicate_system_turn_is_rejected():
-    # Same silent last-wins drop as duplicate user/assistant turns.
     row = {
         "messages": [
             {"role": "system", "content": "First persona."},
@@ -122,8 +117,6 @@ def test_parse_samples_bad_row_reports_line_number():
 
 
 def test_messages_with_empty_user_content_is_rejected():
-    # An empty turn trains nothing and would silently shrink the dataset:
-    # the row must be rejected, not parsed with a "" side.
     row = {
         "messages": [
             {"role": "user", "content": ""},
@@ -146,8 +139,7 @@ def test_messages_with_empty_assistant_content_is_rejected():
 
 
 def test_chat_sample_rejects_empty_content():
-    # The invariant lives on the dataclass so every construction site is
-    # covered, not just the JSONL parser.
+    # The invariant lives on the dataclass, covering every construction site.
     with pytest.raises(ValueError, match="user content"):
         ChatSample(user="", assistant="A.")
     with pytest.raises(ValueError, match="assistant content"):

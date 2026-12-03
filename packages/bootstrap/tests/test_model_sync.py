@@ -540,7 +540,6 @@ def test_single_file_restages_when_marker_present_but_object_missing(tmp_path, m
     uploaded_keys = {key for _bucket, key in client.upload_calls}
     assert uploaded_keys == {"models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"}
     source = f"s3://{BUCKET}/models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"
-    # The registered source must point at an object that exists in S4.
     assert (BUCKET, "models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf") in client.objects
     assert registrations == [("gemma-2-2b-gguf", source)]
 

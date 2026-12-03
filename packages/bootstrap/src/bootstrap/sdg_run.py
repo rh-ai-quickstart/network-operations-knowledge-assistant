@@ -42,48 +42,38 @@ from bootstrap.s4 import S4Settings, s4_client
 
 logger = logging.getLogger(__name__)
 
-# The four knowledge-infusion flows the notebook runs over the FT dataset;
-# concatenated they form the mixed summary + Q&A training set. sdg_hub
-# 0.9.x ships each as <flows root>/<name>/flow.yaml (see _flow_yaml_path).
+# The four knowledge-infusion flows; their concatenated output is the
+# mixed summary + Q&A training set.
 FLOW_NAMES = (
     "knowledge_infusion/enhanced_multi_summary_qa/extractive_summary",
     "knowledge_infusion/enhanced_multi_summary_qa/detailed_summary",
     "knowledge_infusion/enhanced_multi_summary_qa/key_facts",
     "knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",
 )
-# Output object: the notebook's manual upload target, consumed by the OSFT
-# TrainJob only (deliberately absent from artifacts.py DEFAULT_ARTIFACTS —
-# nothing in-cluster other than the TrainJob reads it).
+# Consumed by the OSFT TrainJob only; deliberately absent from
+# artifacts.py DEFAULT_ARTIFACTS.
 SDG_OUTPUT_S3_KEY = "sdg/sdg_output.jsonl"
-# Teacher endpoint: the sdg-teacher Service the chart renders for the
-# teacher (chart value sdg.teacherUrl).
+# The sdg-teacher Service the chart renders (chart value sdg.teacherUrl).
 DEFAULT_TEACHER_API_BASE = "http://sdg-teacher:80/v1"
 TEACHER_API_BASE_ENV = "VLLM_API_BASE"
-# Teacher model: must equal the teacher vLLM's --served-model-name (the
-# chart renders both from the sdg.teacherModel value; the runner verifies
-# it against the endpoint's served ids right after the health probe).
+# Must equal the teacher vLLM's --served-model-name (both come from the
+# chart's sdg.teacherModel); verified against the endpoint's served ids.
 TEACHER_MODEL_ENV = "TEACHER_MODEL"
 DEFAULT_TEACHER_MODEL = "openai/gpt-oss-120b"
-# LiteLLM provider prefix that routes the flows' LLM blocks to an
-# OpenAI-compatible api_base (sdg_hub docs use the same format).
+# LiteLLM provider prefix that routes LLM blocks to an
+# OpenAI-compatible api_base.
 LITELLM_HOSTED_VLLM_PREFIX = "hosted_vllm/"
-# Per-request LiteLLM timeout. LiteLLM's default is 120s, which a busy
-# teacher blows through easily: vLLM runs ~256 requests concurrently and
-# queues the rest, and requests deep in the queue legitimately wait
-# minutes while the GPU works through them — the default makes sdg_hub
-# fail blocks (6 retries, all timed out) against a perfectly healthy
-# teacher. The teacher's own step timeout is 4h; 10min per request is
-# far below that and above any realistic queue wait.
+# LiteLLM's 120s default times out against a busy teacher: vLLM queues
+# requests, and ones deep in the queue legitimately wait minutes. 10min
+# is below the 4h step budget and above any realistic queue wait.
 LITELLM_TIMEOUT_ENV = "SDG_LITELLM_TIMEOUT"
 DEFAULT_LITELLM_TIMEOUT = 600
 MAX_COMPLETIONS_PER_PROMPT_ENV = "SDG_MAX_COMPLETIONS_PER_PROMPT"
-# Completion-token floor for LLM blocks (see _raise_reasoning_budget):
-# reasoning teachers need headroom for the hidden reasoning channel.
+# Completion-token floor: reasoning teachers spend the budget on their
+# hidden reasoning channel before any content.
 MIN_LLM_COMPLETION_TOKENS = 2048
-# In-context-learning example broadcast over every seed row for the three
-# flows that require icl_* columns (all but key_facts): icl_document is a
-# representative excerpt from this corpus's domain (NOC runbooks) and the
-# queries are questions answerable from it.
+# Broadcast over every seed row: three of the four flows require icl_*
+# columns. icl_document is a representative NOC-runbook excerpt.
 ICL_EXAMPLE = {
     "icl_document": (
         "## Triggers\n\n"
@@ -96,26 +86,16 @@ ICL_EXAMPLE = {
     "icl_query_2": "Which AMF queue indicator accompanies high CPU during a registration storm?",
     "icl_query_3": "What reject cause code do retrying UEs carry during a registration storm?",
 }
-# Generated columns every knowledge-infusion flow outputs (see the flows'
-# output_columns) and the OSFT trainer consumes: a row whose question or
-# response is blank means the teacher's completion failed response parsing
-# (sdg_hub 0.9.3's LLMResponseExtractorBlock downgrades a None response to
-# "" with only a warning), which would silently poison the training set.
+# Flows can emit blank question/response when the teacher's completion
+# fails response parsing (sdg_hub downgrades None to "" with only a
+# warning) — that would silently poison the training set.
 REQUIRED_GENERATED_COLUMNS = ("question", "response")
-# Conservative per-flow floor on generated rows, as a fraction of the seed
-# row count. The flows' output can legitimately be smaller than the seed
-# set — sdg_hub 0.9.3's TagParserBlock drops unparseable teacher
-# completions and three of the four knowledge-infusion flows (all but
-# key_facts, which ends at TagParser) end with a ColumnValueFilterBlock
-# faithfulness filter — so a strict >= would be
-# wrong. But a flow that kept almost nothing means the teacher's
-# completions were mostly garbage, and the zero-row/blank-column guards
-# do not catch a shrunken-but-valid remainder (it would quietly train
-# the OSFT step on a sliver of the corpus). Below this fraction of the
-# seed rows the run fails instead.
+# Per-flow floor on generated rows as a fraction of the seed count.
+# Flows legitimately shrink (unparseable completions dropped, faithfulness
+# filter), so >= seed would be wrong — but a near-empty remainder means
+# mostly-garbage teacher completions, so below this fraction the run fails.
 MIN_FLOW_OUTPUT_RATIO = 0.25
-# How long to wait for the teacher to pass /models before giving up
-# (the chart plumbs the same budget via SDG_WAIT_SECONDS).
+# The chart plumbs the same budget via SDG_WAIT_SECONDS.
 DEFAULT_WAIT_TIMEOUT_SECONDS = 3600
 POLL_INTERVAL_SECONDS = 10
 
@@ -151,8 +131,6 @@ def run_sdg(
     counts = {flow_name: len(flow_rows) for flow_name, flow_rows in generated.items()}
     seed_count = len(seed_rows)
     for flow_name, count in counts.items():
-        # Surface the seed → output ratio per flow: the shrinkage signal
-        # the guards below act on.
         logger.info(
             "%s: %d of %d seed rows kept (%.0f%%)",
             flow_name,
@@ -162,9 +140,6 @@ def run_sdg(
         )
     empty_flows = [flow_name for flow_name, count in counts.items() if count == 0]
     if empty_flows:
-        # A single empty flow would silently truncate the training set
-        # (the remaining flows' rows would overwrite the previous output),
-        # so any zero-row flow fails the run.
         raise SdgError(
             f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
             f"with a partial SDG output (zero rows from: {', '.join(empty_flows)})"
@@ -176,9 +151,6 @@ def run_sdg(
         if count < minimum_rows
     ]
     if thin_flows:
-        # Mostly-dropped rows mean mostly-garbage teacher completions
-        # (see MIN_FLOW_OUTPUT_RATIO) — fail instead of training on a
-        # sliver of the corpus.
         raise SdgError(
             f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
             f"with a partial SDG output (flows below the "
@@ -192,8 +164,6 @@ def run_sdg(
         if degenerate_rows:
             degenerate_flows.append(f"{flow_name} ({degenerate_rows} of {len(flow_rows)} rows)")
     if degenerate_flows:
-        # Rows with blank question/response look like healthy counts but
-        # train on empty strings (see REQUIRED_GENERATED_COLUMNS).
         raise SdgError(
             f"refusing to overwrite s3://{settings.bucket}/{SDG_OUTPUT_S3_KEY} "
             f"with degenerate SDG output (blank {'/'.join(REQUIRED_GENERATED_COLUMNS)} "
@@ -217,11 +187,9 @@ def _read_seed_rows(client, bucket: str) -> list[dict]:
     try:
         body = client.get_object(Bucket=bucket, Key=FT_DATASET_S3_KEY)["Body"].read()
     except client.exceptions.ClientError as error:
-        # The seed-corpus hint only fits a dataset that is genuinely
-        # missing; AccessDenied/5xx mean the object exists but this
-        # fetch failed, and the hint would send the user in the wrong
-        # direction. Duck-typed on .response (test doubles may not
-        # carry it) the same way _is_permanent_probe_error is.
+        # The seed-corpus hint fits only a genuinely missing dataset;
+        # AccessDenied/5xx would otherwise send the user the wrong way.
+        # Duck-typed on .response (test doubles may not carry it).
         error_code = getattr(error, "response", {}).get("Error", {}).get("Code")
         hint = " (run 'python -m bootstrap seed-corpus' first)" if error_code == "NoSuchKey" else ""
         raise SdgError(
@@ -314,8 +282,6 @@ def _wait_for_teacher(teacher, timeout_seconds: int | None = None) -> None:
             logger.info("waiting for teacher model ... (%s)", error)
             time.sleep(POLL_INTERVAL_SECONDS)
             continue
-        # The endpoint is up — make sure it serves the model we generate
-        # against (a mismatch is permanent, so no retry).
         _check_served_model(served_models)
         return
 

@@ -1,21 +1,13 @@
 # ═══════════════════════════════════════════════════════════════
-# CI overlay for Kind-based PR E2E (GitHub-hosted runners).
-#
-# Used only by `make helm-install-test`, layered on chart/values-dev.yaml
-# (Kind has no OpenShift AI serving operators, so E2E runs the dev-flag
-# llama.cpp path). Differences from the dev-flag values:
-#   - No OpenShift Routes (Kind has no Route CRD) — tests run in-cluster
-#     via `helm test`.
-#   - No MLflow RBAC (no RHOAI platform MLflow on Kind; the model-sync
-#     hook needs mlflow + the GGUF model registry, so it never renders
-#     here — CI keeps the plain modelUrl download path).
-#   - A small public instruct GGUF (~470MB) instead of gpt-oss-20b
-#     (~13GB): GitHub runners have 16GB RAM and limited disk. Chat
-#     quality is not asserted in CI — the E2E checks wiring: deploy,
-#     seed, OGX embeddings, model registration, helm test.
-#   - Runner-sized llama-server resources and volumes.
-# Image tags are NOT set here: helm-install-test passes them via --set
-# (REGISTRY/VERSION Make variables) so builds and deploy share one tag.
+# CI overlay for Kind-based PR E2E (`make helm-install-test`, layered
+# on chart/values-dev.yaml). Kind has no OpenShift AI operators:
+#   - No OpenShift Routes (tests run in-cluster via `helm test`).
+#   - No MLflow / model registry — plain modelUrl download path;
+#     guardrails and pipelines validated via `helm template --set`.
+#   - A small ~470MB GGUF instead of gpt-oss-20b (~13GB): GitHub
+#     runners have 16GB RAM. E2E checks wiring, not chat quality.
+# Image tags are passed via --set by helm-install-test so builds and
+# deploy share one tag.
 # ═══════════════════════════════════════════════════════════════
 
 ui:
@@ -25,14 +17,12 @@ ui:
 mlflow:
   enabled: false
 
-# No TrustyAI operator on the Kind cluster (same gating pattern as MLflow
-# above); the guardrails chart path is validated locally via
-# `helm template --set guardrails.enabled=true` instead.
+# No TrustyAI on the Kind cluster; validated via
+# `helm template --set guardrails.enabled=true`.
 guardrails:
   enabled: false
 
-# No Data Science Pipelines operator on the Kind cluster either; the DSPA
-# path is validated via `helm template --set pipelines.enabled=true`.
+# No Data Science Pipelines operator on the Kind cluster either.
 pipelines:
   enabled: false
 
@@ -46,7 +36,7 @@ serving:
     cpuRequest: 500m
     cpuLimit: "2"
     modelsVolumeSize: 2Gi
-    # Kind has no RHOAI platform MLflow — plain modelUrl download path.
+    # No RHOAI platform MLflow on Kind — plain modelUrl download path.
     modelRegistry:
       enabled: false
 

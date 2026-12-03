@@ -19,10 +19,9 @@ SSE_DONE_SENTINEL = "data: [DONE]"
 FILE_SEARCH_TOOL_TYPE = "file_search"
 VECTOR_STORES_PATH = "/v1/vector_stores"
 VECTOR_STORE_LIST_PAGE_SIZE = 100
-# Store filenames stamped by the bootstrap seeder carry a chunk suffix
-# ("ran/gnb#chunk-0003-1a2b3c4d.md") — display noise for users, who
-# should see the source runbook name. Mirrors
-# bootstrap.docling_parse.chunk_filename.
+# Seeder-stamped filenames carry a chunk suffix
+# ("ran/gnb#chunk-0003-1a2b3c4d.md") — strip it so users see the source
+# runbook name. Mirrors bootstrap.docling_parse.chunk_filename.
 CHUNK_FILENAME_PATTERN = re.compile(r"^(?P<source>.+)#chunk-\d{4}-[0-9a-f]{8}(?P<extension>\.\w+)$")
 
 
@@ -92,11 +91,9 @@ class OgxClient:
             "model": self._settings.ogx_model,
             "input": messages,
             "stream": True,
-            # Explicit token budget: OGX derives the completion cap it sends
-            # to the model provider as budget minus prompt tokens, so without
-            # this the server-side default (4096) goes negative once
-            # file-search results inflate the prompt. Must stay well above
-            # the largest expected RAG prompt (observed ~11k tokens).
+            # Explicit budget: OGX derives the completion cap as budget minus
+            # prompt tokens, so the server-side default (4096) goes negative
+            # once file-search results inflate the prompt.
             "max_output_tokens": self._settings.ogx_max_output_tokens,
         }
         if vector_store_id:
@@ -107,8 +104,8 @@ class OgxClient:
                 }
             ]
         if self._settings.guardrails_enabled:
-            # OGX moderates only requests that opt in via this extra-body
-            # flag; the moderation endpoint itself is server-side config.
+            # OGX moderates only requests that opt in via this flag; the
+            # moderation endpoint itself is server-side config.
             body["guardrails"] = True
         return body
 
@@ -150,18 +147,15 @@ class OgxClient:
                 if citations:
                     yield {"type": "citations", "citations": citations}
             elif event_type == EVENT_RESPONSE_FAILED:
-                # OGX ends the stream with response.failed when generation
-                # fails server-side after the stream opened (e.g. vLLM
-                # rejecting the token budget); surface it so the chat flow
-                # degrades instead of silently returning an empty answer.
+                # Server-side generation failure after the stream opened —
+                # surface it so chat degrades instead of an empty answer.
                 error = payload.get("response", {}).get("error") or {}
                 raise OgxUnavailableError(
                     f"OGX response failed: {error.get('message') or 'unknown error'}"
                 )
             elif event_type == EVENT_ERROR:
-                # OGX reports request-level failures (e.g. unknown model) as
-                # error events inside an HTTP-200 stream; surface them so the
-                # chat flow degrades instead of silently returning nothing.
+                # Request-level failures (e.g. unknown model) arrive as error
+                # events inside an HTTP-200 stream.
                 raise OgxUnavailableError(f"OGX stream error: {payload.get('message', 'unknown')}")
 
     async def search(self, query: str, top_k: int) -> list[dict]:

@@ -1,5 +1,4 @@
 """Package version."""
 
-# Stable dev version — the single tag the images deploy under (see
-# chart/values.yaml global.imageTag and `make build-and-deploy`).
+# Stable dev tag the images deploy under (chart global.imageTag).
 __version__ = "0.1.0"

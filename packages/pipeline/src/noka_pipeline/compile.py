@@ -47,10 +47,9 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_VALUES = REPO_ROOT / "chart" / "values.yaml"
 DEFAULT_OUTPUT = REPO_ROOT / "chart" / "files" / "pipeline-manifest.yaml"
 
-# Baked into the manifest wherever the deploy namespace belongs; Helm
-# substitutes the release namespace at render time. Keep in sync with the
-# replace() call in chart/templates/pipeline.yaml (test_compile.py pins
-# the two together).
+# Baked into the manifest wherever the namespace belongs; Helm substitutes
+# the release namespace at render time. Keep in sync with the replace() in
+# chart/templates/pipeline.yaml.
 NAMESPACE_PLACEHOLDER = "NAMESPACE"
 
 
@@ -109,9 +108,7 @@ def pipeline_name_from_values(values: dict) -> str:
     return (values.get("pipelines") or {}).get("pipelineName") or PIPELINE_NAME
 
 
-# Chart keys of ``pipelines.timeouts`` mapped to their StepTimeouts
-# fields; anything else in the block is a typo the operator must hear
-# about, not a silent fall-back to the packaged default.
+# Unknown keys are typos that must fail loudly, not fall back to defaults.
 TIMEOUT_KEYS = {
     "sdgSeconds": "sdg",
     "trainSeconds": "train",
@@ -192,14 +189,12 @@ def config_from_values(values: dict) -> PipelineConfig:
     def image(component: dict) -> str:
         return f"{registry}/{component['image']}:{tag}"
 
-    # osft.baseModel defaults to the served model (serving.modelId) in
-    # the chart templates; honor an explicit override the same way.
+    # osft.baseModel defaults to serving.modelId in the chart templates.
     base_model = values["osft"].get("baseModel") or values["serving"].get("modelId")
     if not base_model:
         raise SystemExit("neither osft.baseModel nor serving.modelId is set")
     serving_model = _serving_model(values, base_model)
-    # The chart mounts the HF token Secret only when serving.hfToken is
-    # set (templates/hf-token.yaml); the evals step mirrors that.
+    # The chart mounts the HF token Secret only when serving.hfToken is set.
     hf_token_secret = "hf-token" if values["serving"].get("hfToken") else None
     ragas_judge = values["pipelines"].get("ragasJudge", {})
     judge_url = ragas_judge.get("url", "")
@@ -207,9 +202,7 @@ def config_from_values(values: dict) -> PipelineConfig:
     if bool(judge_url) != bool(judge_model):
         raise SystemExit("set both pipelines.ragasJudge.url and pipelines.ragasJudge.model")
     pipelines_values = values.get("pipelines") or {}
-    # Judge gate thresholds: same values the eval Job honors
-    # (evals.job.judge.*); empty strings mean "use the gate's packaged
-    # defaults", so they map to None (the env stays unset).
+    # evals.job.judge.* values; empty string = the gate's packaged default.
     judge_values = (values.get("evals", {}).get("job", {}) or {}).get("judge") or {}
 
     return PipelineConfig(

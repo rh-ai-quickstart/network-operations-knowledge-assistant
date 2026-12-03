@@ -67,8 +67,7 @@ def experiment_handler(runs_for_search):
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments/get-by-name"):
-            # experiments/get-by-name is a GET-only route (MLflow registers it
-            # with method GET only); the name travels as a query parameter.
+            # get-by-name is GET-only; the name travels as a query parameter.
             assert request.method == "GET"
             assert dict(request.url.params) == {"experiment_name": "noka-evals"}
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
@@ -114,8 +113,8 @@ def test_latest_run_metrics_returns_latest_finished_run():
         body = json.loads(request.content)
         assert body["experiment_ids"] == [EXPERIMENT_ID]
         assert body["order_by"] == ["attributes.start_time DESC"]
-        # The FINISHED predicate is pushed server-side, so the result window
-        # cannot be filled with (and truncated by) non-finished runs.
+        # The FINISHED predicate is server-side, so the result window cannot
+        # fill with (and truncate at) non-finished runs.
         assert body["filter"] == "attributes.status = 'FINISHED'"
         return search_response(
             [
@@ -134,8 +133,7 @@ def test_latest_run_metrics_returns_latest_finished_run():
 
 
 def test_latest_run_metrics_ignores_non_finished_run_despite_filter():
-    # Defense in depth: even if the server ignored the status filter, a
-    # non-finished run must not be consumed.
+    # Defense in depth: even if the server ignored the status filter.
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments/get-by-name"):
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
@@ -146,9 +144,7 @@ def test_latest_run_metrics_ignores_non_finished_run_despite_filter():
 
 
 def test_latest_run_metrics_with_run_name_scores_the_named_run():
-    # The in-cluster eval job gates on the run it just logged (--run-name),
-    # so a newer, differently-named FINISHED run in the experiment (another
-    # operator's job, an EvalHub run) must not be scored instead.
+    # A newer, differently-named FINISHED run must not be scored instead.
     runs = [
         finished_run({"acc": 0.9}, start_time=3, run_name="evals-someone-else"),
         finished_run({"acc": 0.4}, start_time=2, run_name="evals-20261201095900"),
@@ -170,8 +166,7 @@ def test_latest_run_metrics_with_run_name_requires_named_run():
 
 def test_latest_run_metrics_with_run_name_follows_search_pages():
     # The run-name filter is client-side, so the named run can sit beyond
-    # the first search page (25 runs by default) under newer finished
-    # runs — re-gating an older run by name is a documented use.
+    # the first search page under newer finished runs.
     def paged_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments/get-by-name"):
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
@@ -224,9 +219,6 @@ def test_latest_run_metrics_wraps_non_json_body():
 
 
 def test_latest_run_metrics_rejects_non_object_200_body():
-    # A 200 with a valid-JSON non-object body (a gateway/route
-    # misconfiguration answering with a JSON array) used to pass through
-    # _request and die as AttributeError in every caller.
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=[1, 2, 3])
 
@@ -235,8 +227,6 @@ def test_latest_run_metrics_rejects_non_object_200_body():
 
 
 def test_latest_run_metrics_rejects_non_list_runs_value():
-    # A non-list "runs" value used to iterate its keys and die as
-    # AttributeError on the first run lookup.
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments/get-by-name"):
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
@@ -247,8 +237,6 @@ def test_latest_run_metrics_rejects_non_list_runs_value():
 
 
 def test_latest_run_metrics_rejects_non_object_run_entry():
-    # A list "runs" of non-dict elements passes every body/list guard and
-    # used to die as AttributeError on the first run.get.
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/experiments/get-by-name"):
             return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
@@ -259,26 +247,19 @@ def test_latest_run_metrics_rejects_non_object_run_entry():
 
 
 def test_latest_run_metrics_rejects_non_object_info_section():
-    # {"info": "FINISHED", "data": []} — 200, object body, list runs, dict
-    # run — passes every prior guard and used to die as AttributeError on
-    # info.get("status").
     run = {"info": "FINISHED", "data": []}
     with pytest.raises(MlflowResultsError, match="'info' is not an object"):
         make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
 
 
 def test_latest_run_metrics_rejects_non_object_data_section():
-    # A dict run with a dict info but a non-object data section used to die
-    # as AttributeError in _metrics_by_name (and in _run_name_of when a
-    # --run-name read walks the tags first).
     run = {"info": {"status": "FINISHED", "start_time": 1}, "data": []}
     with pytest.raises(MlflowResultsError, match="'data' is not an object"):
         make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
 
 
 def test_latest_run_metrics_with_run_name_rejects_non_object_data_section():
-    # The --run-name path reads data.tags before any metric is touched, so
-    # the data-section guard must fire there too.
+    # The --run-name path reads data.tags before any metric is touched.
     run = {"info": {"status": "FINISHED", "start_time": 1}, "data": "tags"}
     with pytest.raises(MlflowResultsError, match="'data' is not an object"):
         make_client(experiment_handler([run])).latest_run_metrics("noka-evals", run_name="evals-x")
@@ -286,10 +267,6 @@ def test_latest_run_metrics_with_run_name_rejects_non_object_data_section():
 
 @pytest.mark.parametrize("tags", ["abc", 5, [42]])
 def test_latest_run_metrics_with_run_name_rejects_malformed_tags(tags):
-    # A non-list tags value or a non-dict tag entry used to die as
-    # AttributeError/TypeError in _run_name_of — the --run-name path walks
-    # tags for every FINISHED run before any metric is read, so the
-    # traceback escaped both CLIs' error contracts.
     run = {"info": {"status": "FINISHED", "start_time": 1}, "data": {"tags": tags}}
     with pytest.raises(MlflowResultsError, match="malformed tag entry"):
         make_client(experiment_handler([run])).latest_run_metrics("noka-evals", run_name="evals-x")
@@ -304,7 +281,7 @@ def test_from_env_requires_both_env_vars(monkeypatch):
 
 
 def test_from_env_requires_a_token(monkeypatch):
-    # A missing token must fail fast here, not as an opaque HTTP 401 later.
+    # A missing token must fail fast here, not as an opaque HTTP 401.
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
     monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
     monkeypatch.delenv("MLFLOW_TRACKING_TOKEN", raising=False)
@@ -314,8 +291,7 @@ def test_from_env_requires_a_token(monkeypatch):
 
 
 def test_from_env_appends_mlflow_prefix_and_reads_a_run(monkeypatch):
-    # A tracking URI without the static /mlflow prefix must get it appended,
-    # and the resulting client must complete a full experiment read.
+    # A tracking URI without the static /mlflow prefix gets it appended.
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.svc:8443")
     monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")
     monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", "test-token")
@@ -367,8 +343,6 @@ def test_latest_run_metrics_tolerates_dict_shaped_metrics():
 
 
 def test_latest_run_metrics_wraps_malformed_metric_entries():
-    # A metric object missing its value must surface as MlflowResultsError,
-    # not a raw KeyError.
     run = {
         "info": {"status": "FINISHED", "start_time": 1},
         "data": {"metrics": [{"key": "acc"}]},
@@ -378,7 +352,7 @@ def test_latest_run_metrics_wraps_malformed_metric_entries():
 
 
 def test_ssl_context_uses_ca_file(tmp_path, monkeypatch):
-    # MLFLOW_CA_FILE must produce a CA-specific ssl context (never
+    # MLFLOW_CA_FILE must produce a CA-specific context (never
     # SSL_CERT_FILE, which would poison every other TLS client).
     ca_file = tmp_path / "ca.pem"
     ca_file.write_text("dummy")  # never parsed: create_default_context is stubbed
@@ -392,7 +366,6 @@ def test_ssl_context_uses_ca_file(tmp_path, monkeypatch):
     monkeypatch.setattr(mlflow_results.ssl, "create_default_context", fake_create_default_context)
     assert mlflow_results._ssl_context(str(ca_file)) is sentinel
     assert seen["cafile"] == str(ca_file)
-    # The client accepts the CA-specific context as its verification setting.
     with MlflowEvalsClient(BASE_URL, workspace="noka", token="t", ca_file=str(ca_file)):
         pass
 
@@ -421,10 +394,8 @@ JUDGE_METRICS = {"judge/correctness": 0.9, "judge/refusal": 0.95, "judge/contras
 
 
 def test_gate_inputs_from_metrics_rejects_non_finite_metric():
-    # Bare NaN/Infinity literals survive JSON parsing and the float() in
-    # _metrics_by_name: Infinity would gate passed=True on corrupt data,
-    # NaN would fail closed only later and write an invalid-strict-JSON
-    # gate report (and never match itself in duplicate checks).
+    # Bare NaN/Infinity literals survive JSON parsing: Infinity would gate
+    # passed=True; NaN writes an invalid-strict-JSON report.
     with pytest.raises(MlflowResultsError, match="not finite"):
         gate_inputs_from_metrics(
             {"acc": float("inf"), **{name: 1.0 for name in RAGAS_METRICS}, **JUDGE_METRICS}
@@ -512,9 +483,7 @@ def test_gate_inputs_from_metrics_requires_ragas():
 
 
 def test_gate_inputs_composite_not_required_reads_missing_legs_as_empty():
-    # Judge-only run (the Job's mcq/ragas toggles off → it sets
-    # EVAL_COMPOSITE_REQUIRED=false): absent composite metrics read back
-    # as None/{} so the caller gates judge-only.
+    # Judge-only run: absent composite metrics read back as None/{}.
     accuracy, ragas, judge = gate_inputs_from_metrics(JUDGE_METRICS, require_composite=False)
     assert accuracy is None
     assert ragas == {}
@@ -522,9 +491,8 @@ def test_gate_inputs_composite_not_required_reads_missing_legs_as_empty():
 
 
 def test_gate_inputs_composite_not_required_still_reads_partial_legs():
-    # One composite leg ran: its metrics still read through (conflicting
-    # duplicates still error) — the caller decides a partial composite
-    # is not a verdict.
+    # Present legs still read through; the caller decides a partial
+    # composite is not a verdict.
     accuracy, ragas, _ = gate_inputs_from_metrics(
         {"acc": 0.8, **JUDGE_METRICS}, require_composite=False
     )
@@ -533,8 +501,6 @@ def test_gate_inputs_composite_not_required_still_reads_partial_legs():
 
 
 def test_gate_inputs_from_metrics_requires_judge_scores():
-    # Fail-closed: a run without judge metrics predates the judge leg
-    # (or its judge step failed) and must not gate as if it had passed.
     with pytest.raises(MlflowResultsError, match="judge"):
         gate_inputs_from_metrics({"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}})
 
@@ -589,8 +555,7 @@ def test_gate_inputs_from_metrics_accepts_agreeing_judge_duplicates():
 
 
 def test_gate_inputs_from_metrics_without_required_judge_returns_none():
-    # The eval Job's judge toggle off: a run with no judge metrics at
-    # all gates composite-only instead of fail-closing.
+    # The Job's judge toggle off: no judge metrics gates composite-only.
     accuracy, ragas, judge = gate_inputs_from_metrics(
         {"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}},
         require_judge=False,
@@ -614,8 +579,7 @@ def test_gate_inputs_from_metrics_without_required_judge_still_rejects_partial()
 
 
 def test_gate_inputs_from_metrics_without_required_judge_still_reads_present_scores():
-    # Judge metrics present (e.g. an EvalHub run) gate normally even
-    # when this invocation would have tolerated their absence.
+    # Judge metrics present gate normally even when absence was tolerated.
     _, _, judge = gate_inputs_from_metrics(
         {"acc": 0.7, **{name: 1.0 for name in RAGAS_METRICS}, **JUDGE_METRICS},
         require_judge=False,

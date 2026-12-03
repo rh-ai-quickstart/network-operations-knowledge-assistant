@@ -8,17 +8,12 @@
 {{- if and (not (and .Values.evals.job.mcq.enabled .Values.evals.job.ragas.enabled)) (not .Values.evals.job.judge.enabled) }}
 {{- fail "evals.job: the composite gate needs both mcq.enabled and ragas.enabled; with either disabled, judge.enabled must be true (judge-only gating — a run gating on nothing would pass by silence)" }}
 {{- end }}
-# In-cluster eval runner (APPENG-7099): the lm-eval and RAGAS legs run
-# here against in-cluster endpoints — the model-server Service and the
-# BFF Service directly, no CI port-forward. The Job then logs the gating
-# metrics as one finished MLflow run and runs the promotion gate on it,
-# so its exit status IS the gate verdict. The Job name carries runId:
-# bumping it creates a fresh Job (Job specs are immutable), and past runs
-# are kept (helm.sh/resource-policy) so their logs — the evidence the
-# wait script's failure message points at (scripts/ci/
-# run-evals-in-cluster.sh prints the oc logs command) — survive the
-# runId bump and later redeploys. Cleanup is the operator's call:
-# oc delete job/evals-<runId>.
+# In-cluster eval runner: the lm-eval/RAGAS/judge legs run against
+# in-cluster endpoints, the gating metrics are logged as one MLflow run,
+# and the promotion gate runs on it — the Job's exit status IS the gate
+# verdict. The Job name carries runId: Job specs are immutable, so bump
+# it for a fresh run; past Jobs are kept (resource-policy) so their logs
+# survive. Cleanup: oc delete job/evals-<runId>.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -26,17 +21,15 @@ metadata:
   labels:
     app: evals
   annotations:
-    # Without keep, the next upgrade (runId bump, or any redeploy that
-    # resets evals.job.enabled to its default false) deletes the previous
-    # Job from the old release — along with its pods and logs.
+    # Without keep, the next upgrade deletes the previous Job — and its
+    # pods and logs — from the old release.
     helm.sh/resource-policy: keep
 spec:
-  # One attempt: an eval run is expensive, and a transient failure is
-  # better re-triggered deliberately (bump runId) than retried blindly.
+  # One attempt: an eval run is expensive; re-trigger deliberately
+  # (bump runId) rather than retry blindly.
   backoffLimit: 0
-  # Wall-clock cap: a wedged leg (hang, not fail) is killed here so the
-  # Job flips to Failed — the condition make evals-in-cluster waits on —
-  # instead of running forever. Keep make's EVAL_JOB_WAIT above this.
+  # Wall-clock cap so a wedged leg flips the Job to Failed instead of
+  # running forever. Keep make's EVAL_JOB_WAIT above this.
   activeDeadlineSeconds: {{ .Values.evals.job.activeDeadlineSeconds }}
   template:
     metadata:
@@ -44,8 +37,7 @@ spec:
         app: evals
     spec:
       restartPolicy: Never
-      # Platform-MLflow kubernetes-auth (see templates/mlflow-rbac.yaml):
-      # the run-logging and the gate read need the edit permissions.
+      # Platform-MLflow kubernetes-auth (see templates/mlflow-rbac.yaml).
       serviceAccountName: {{ .Values.mlflow.serviceAccount }}
       containers:
         - name: evals
@@ -60,11 +52,9 @@ spec:
               cd /app
               echo "== Wait for model server =="
               # Cold-stack guard: `make deploy` returns before the model
-              # server finishes loading (helm upgrade without --wait), and
-              # lm-eval against unready endpoints fails the leg — a false
-              # gate FAILED on a healthy configuration. Bounded /health
-              # poll, budgeted for a cold model load. httpx (not curl)
-              # because it is a baked runtime dependency of this image.
+              # finishes loading; lm-eval against unready endpoints would
+              # be a false gate FAILED. Bounded /health poll. httpx (not
+              # curl) because it is baked into this image.
               python -c '
               import os, sys, time
               import httpx
@@ -104,11 +94,10 @@ spec:
               {{- end }}
               {{- if .Values.evals.job.judge.enabled }}
               echo "== Judge (correctness + refusal + contrast) =="
-              # Third eval leg (APPENG-7122): grades BFF answers against
-              # ground truths (correctness), checks off-topic refusals,
-              # and tracks over-refusal contrast. The judge endpoint
-              # defaults to the deployed model server (self-judging) via
-              # EVAL_MODEL_* when EVAL_JUDGE_* are unset.
+              # Judge leg: grades BFF answers for correctness, checks
+              # off-topic refusals, tracks over-refusal contrast. Defaults
+              # to the deployed model server (self-judging) when
+              # EVAL_JUDGE_* are unset.
               evals-judge \
                 --bff-url "$BFF_URL" \
                 --register-experiment "$MLFLOW_EXPERIMENT" \
@@ -135,20 +124,16 @@ spec:
                 --experiment "$MLFLOW_EXPERIMENT" \
                 --run-name "evals-{{ .Values.evals.job.runId }}"
               echo "== Promotion gate (deployed configuration) =="
-              # Exit code = gate verdict: this pod failing IS the gate
-              # failing, no CI leg needs to re-derive it. --run-name pins
-              # the gate to the run logged above (same runId tag), so a
-              # concurrent FINISHED run in the experiment (another
-              # operator, an EvalHub run) cannot be scored instead.
+              # Exit code = gate verdict. --run-name pins the gate to the
+              # run logged above so a concurrent FINISHED run in the
+              # experiment cannot be scored instead.
               evals-gate --experiment "$MLFLOW_EXPERIMENT" \
                 --run-name "evals-{{ .Values.evals.job.runId }}" \
                 --output eval-results/gate.json
           env:
             {{- if eq .Values.serving.device "cpu-dev" }}
-            # Device-keyed Service/model-name resolution: llama.cpp
-            # ignores the model field, so it keeps the bare name. The
-            # RAGAS judge targets the same in-cluster model server
-            # (/v1 appended).
+            # llama.cpp ignores the model field, so it keeps the bare
+            # name; the judge targets the same server (/v1 appended).
             - name: MODEL_URL
               value: {{ printf "http://%s:8080" (include "noka.serviceName" (dict "root" . "name" "llama-server")) | quote }}
             - name: MODEL_NAME
@@ -158,15 +143,10 @@ spec:
             - name: EVAL_MODEL_NAME
               value: {{ include "noka.modelName" . | quote }}
             {{- else }}
-            # vLLM validates the requested model name on every call (404
-            # on mismatch), so MODEL_NAME must match the predictor's
-            # --served-model-name. MODEL_NAME renders from
-            # serving.modelId, while --served-model-name renders from the
-            # llm-service.models entry's id and the predictor Service is
-            # named after the map key — both operator-maintained, so a
-            # working deploy requires id == serving.modelId and key ==
-            # the model's short name. The RAGAS judge targets the same
-            # in-cluster model server (/v1 appended).
+            # vLLM 404s on a model-name mismatch: a working deploy needs
+            # llm-service.models id == serving.modelId and key == its
+            # short name (both operator-maintained). The judge targets
+            # the same server (/v1 appended).
             - name: MODEL_URL
               value: {{ printf "http://%s:80" (include "noka.predictorService" .) | quote }}
             - name: MODEL_NAME
@@ -177,31 +157,26 @@ spec:
               value: {{ .Values.serving.modelId | quote }}
             {{- end }}
             # RAGAS pairs come from the BFF Service directly (the CI
-            # runner goes through the UI route's proxy instead).
+            # runner goes through the UI route's proxy).
             - name: BFF_URL
               value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "bff")) | quote }}
             {{- if .Values.evals.job.judge.enabled }}
-            # Judge leg (APPENG-7122): an empty url/model means
-            # self-judging — the judge falls back to the model server
-            # resolved above (EVAL_MODEL_API_URL / EVAL_MODEL_NAME). Set
-            # evals.job.judge.url/.model to point the judge at a
+            # Empty url/model means self-judging (falls back to
+            # EVAL_MODEL_*). Set evals.job.judge.url/.model for a
             # different OpenAI-compatible endpoint.
             - name: EVAL_JUDGE_URL
               value: {{ .Values.evals.job.judge.url | quote }}
             - name: EVAL_JUDGE_MODEL
               value: {{ .Values.evals.job.judge.model | quote }}
             {{- with .Values.evals.job.judge.apiKey }}
-            # Bearer token for authenticated judge endpoints; the default
-            # "EMPTY" (the vLLM/llama-server convention) covers in-cluster
-            # endpoints that ignore auth entirely.
+            # Default "EMPTY" (vLLM/llama-server convention) covers
+            # in-cluster endpoints that ignore auth.
             - name: EVAL_JUDGE_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: eval-judge-key
                   key: EVAL_JUDGE_API_KEY
             {{- end }}
-            # Gate thresholds, chart-configurable (evals.job.judge.*
-            # in values.yaml) and per-deployment overridable via HELM_SET.
             {{- with .Values.evals.job.judge.correctnessThreshold }}
             - name: EVAL_JUDGE_CORRECTNESS_THRESHOLD
               value: {{ . | quote }}
@@ -211,30 +186,25 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- else }}
-            # Judge leg disabled (evals.job.judge.enabled=false): this
-            # run logs no judge metrics, so tell the gate that their
-            # absence is expected — without this env it fail-closes on
-            # any run lacking judge/<metric> (pre-judge runs must not
-            # gate as a pass).
+            # Judge disabled: tell the gate the absence of judge metrics
+            # is expected — without this env it fail-closes on any run
+            # lacking them.
             - name: EVAL_JUDGE_REQUIRED
               value: "false"
             {{- end }}
-            # Composite legs: both MCQ and RAGAS must run for the
-            # composite gate. When either is skipped the run gates
-            # judge-only, and this env tells the gate that the absent
-            # MCQ/RAGAS metrics are expected (without it, the gate
-            # fail-closes on any run lacking them).
+            # Both MCQ and RAGAS must run for the composite gate; when
+            # either is skipped this tells the gate their absence is
+            # expected (it fail-closes otherwise).
             - name: EVAL_COMPOSITE_REQUIRED
               value: {{ ternary "true" "false" (and .Values.evals.job.mcq.enabled .Values.evals.job.ragas.enabled) | quote }}
-            # Per-read-gap timeout for the BFF stream in pairs.py; see
-            # evals.job.requestTimeoutSeconds in values.yaml.
+            # Per-read-gap timeout for the BFF stream in pairs.py.
             - name: REQUEST_TIMEOUT_SECONDS
               value: {{ .Values.evals.job.requestTimeoutSeconds | quote }}
             # The baked image has lm_eval on PATH (no uv at runtime).
             - name: LM_EVAL_CMD
               value: lm_eval
-            # lm-eval's dataset pull caches under HF_HOME; keep it on the
-            # image's writable /app instead of the uid's home dir.
+            # Keep the lm-eval dataset cache on the writable /app instead
+            # of the uid's (read-only) home dir.
             - name: HF_HOME
               value: /app/hf-cache
             - name: MLFLOW_EXPERIMENT
@@ -247,9 +217,8 @@ spec:
             - name: MLFLOW_CA_FILE
               value: /etc/mlflow-ca/service-ca.crt
             {{- with .Values.serving.hfToken }}
-            # lm-eval pulls the GSMA/ot-lite dataset; the token is mounted
-            # only into serving/ingestion/eval workloads, never the BFF
-            # or UI.
+            # lm-eval pulls the GSMA/ot-lite dataset; the token is never
+            # mounted into the BFF or UI.
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:

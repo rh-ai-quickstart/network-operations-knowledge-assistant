@@ -1,33 +1,15 @@
 {{- if .Values.pipelines.enabled }}
-# Data Science Pipeline Application (DSPA) — the platform orchestration
-# vehicle for the fine-tuning chain (APPENG-7105): SDG → OSFT TrainJob →
-# evals (EvalHub) → promotion gate → MLflow registry promotion, to run as
-# a versioned KFP pipeline once the chain steps land (GAP-08/11/12/14).
-# Scheduling, retries, artifact lineage, and the run UI come from the
-# platform instead of hand-wired hook Jobs and scripts.
+# Data Science Pipeline Application: the platform orchestration vehicle
+# for the fine-tuning chain (SDG → OSFT TrainJob → evals → promotion).
 #
 # PREREQUISITE (needs cluster approval, do not apply silently): the Data
-# Science Pipelines operator (RHOAI cluster with `dsp` enabled on the
-# DataScienceCluster). The Kind CI cluster has no DSPO and keeps
-# pipelines disabled (chart/values-ci.yaml); `helm template --set
-# pipelines.enabled=true` renders this path without a cluster.
+# Science Pipelines operator. The Kind CI cluster has no DSPO and keeps
+# pipelines disabled (chart/values-ci.yaml).
 #
-# Object storage reuses the existing S4 (aws-compatible-storage
-# subchart) — the same s4-credentials Secret and bucket the bootstrap/
-# seed/model-sync jobs use — so no extra MinIO deployment is needed.
-# Pipeline artifacts land in the shared bucket under the `pipelines`
-# basePath. Namespace footprint: enabling this has the DSPO deploy the
-# DSPA control plane into the namespace — seven Deployments: api-server,
-# persistenceagent, scheduledworkflow, and workflow-controller (each has
-# a `deploy` flag in the CRD if the footprint must shrink), plus the
-# operator-managed MariaDB backing the metadata database and the
-# metadata-envoy/metadata-grpc pair serving it. MLMD metadata cannot be
-# turned off: it is a required DSPO component (the controller forces
-# Deploy: true when the field is omitted and rejects an explicit disable
-# with MlmdIsRequired), so this CR simply leaves it at its forced
-# default. MariaDB is the only additional stateful/backing service;
-# object storage is external S4, so no MinIO comes with it. The pipeline
-# run UI is the OpenShift AI console, not a deployment in this namespace.
+# Object storage reuses S4 (same s4-credentials Secret and bucket as the
+# hook Jobs); artifacts land under the `pipelines` basePath. Enabling
+# this deploys the DSPA control plane (api-server, agents,
+# workflow-controller, MariaDB, MLMD) into the namespace.
 apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
 kind: DataSciencePipelinesApplication
 metadata:
@@ -40,31 +22,19 @@ spec:
     # The Iris sample pipeline is demo noise in a purpose-built namespace.
     enableSamplePipeline: false
     # Kubernetes-native pipeline store: Pipeline/PipelineVersion CRs
-    # (rendered by templates/pipeline.yaml from the compiled manifest)
-    # instead of the api-server's database — the versioned-artifact
-    # packaging for the fine-tuning chain (APPENG-7105). Runs are
-    # submitted via the kfp REST API against the operator-created
-    # ds-pipeline Route.
+    # (templates/pipeline.yaml) instead of the api-server's database.
     pipelineStore: kubernetes
-    # The Route is cluster-visible; OAuth delegates every API request's
-    # authn/authz to the Kubernetes token (TokenReview/
-    # SubjectAccessReview) — the trigger token needs pipeline RBAC, and
-    # run pods talk to in-cluster resources under their own SA, not
-    # through this Route. Verified shape: the telco-agent DSPA on the
-    # shared dev cluster runs this exact combination.
+    # OAuth delegates authn/authz to the Kubernetes token: the trigger
+    # token needs pipeline RBAC; run pods use their own SA, not this Route.
     enableOauth: true
   database:
-    # Operator-managed MariaDB (the DSPA metadata store).
     mariaDB: {}
   objectStorage:
     externalStorage:
-      # S4 serves on port 7480 in this namespace, plain HTTP, dev
-      # credentials from the subchart's s4-credentials Secret. The host
-      # must be the namespace FQDN, not the bare short name the hook
-      # Jobs use (noka.s4Env): the DSPO runs its object-store
-      # connectivity check from the operator's namespace, where a bare
-      # "s4" does not resolve and the DSPA wedges in
-      # ObjectStoreAvailable=FailingToDeploy.
+      # The host must be the namespace FQDN, not the bare short name the
+      # hook Jobs use: the DSPO's object-store connectivity check runs
+      # from the operator's namespace, where bare "s4" does not resolve
+      # and the DSPA wedges in ObjectStoreAvailable=FailingToDeploy.
       host: s4.{{ .Release.Namespace }}.svc.cluster.local
       port: "7480"
       scheme: http

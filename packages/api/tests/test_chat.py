@@ -81,8 +81,8 @@ def test_chat_returns_session_history_on_followup(client):
 
 
 def test_chat_degrades_when_ogx_unreachable(client):
-    # No respx route: httpx attempts a real connection to the unresolvable
-    # test host and fails, exercising the transport-error degradation path.
+    # No respx route: httpx fails on the unresolvable test host, exercising
+    # the transport-error degradation path.
     response = client.post("/api/chat", json={"message": "anything"})
     assert response.status_code == 200
     events = parse_sse(response.text)
@@ -112,8 +112,7 @@ def test_chat_degrades_when_model_unconfigured(client):
 @respx.mock
 def test_chat_degrades_when_ogx_streams_error_event(client):
     # OGX reports request-level failures (unknown model) as error events
-    # inside an HTTP-200 SSE stream — the fallback reply must engage
-    # instead of an empty answer.
+    # inside an HTTP-200 SSE stream.
     body = "\n".join(
         [
             'data: {"type": "response.created"}',
@@ -135,10 +134,8 @@ def test_chat_degrades_when_ogx_streams_error_event(client):
 
 @respx.mock
 def test_chat_degrades_when_ogx_streams_response_failed(client):
-    # OGX ends the stream with response.failed when generation fails
-    # server-side (e.g. vLLM rejecting a negative token budget after
-    # file-search result injection) — the fallback reply must engage
-    # instead of an empty answer.
+    # OGX ends the stream with response.failed on server-side generation
+    # failure.
     body = "\n".join(
         [
             'data: {"type": "response.created"}',
@@ -162,9 +159,9 @@ def test_chat_degrades_when_ogx_streams_response_failed(client):
 
 @respx.mock
 def test_chat_request_sends_explicit_max_output_tokens(client):
-    # The BFF must send its own token budget: OGX derives the completion
-    # cap as budget minus prompt tokens, so the server-side default goes
-    # negative once file-search results inflate the prompt.
+    # OGX derives the completion cap as budget minus prompt tokens, so the
+    # server-side default goes negative once file-search results inflate
+    # the prompt.
     route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
     client.post("/api/chat", json={"message": "budget check"})
     sent_body = json.loads(route.calls.last.request.content)
@@ -173,10 +170,6 @@ def test_chat_request_sends_explicit_max_output_tokens(client):
 
 @respx.mock
 def test_chat_system_prompt_carries_off_topic_refusal_instruction(client):
-    # APPENG-7111: without an explicit scope/refusal instruction in the
-    # system prompt the model answered off-topic questions (e.g. "best
-    # hotel in NYC") from parametric knowledge. Pin that the shipped
-    # default prompt tells the model to decline and re-scope.
     route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
     client.post("/api/chat", json={"message": "What is the best hotel in NYC?"})
     sent_body = json.loads(route.calls.last.request.content)
@@ -188,10 +181,8 @@ def test_chat_system_prompt_carries_off_topic_refusal_instruction(client):
 
 
 async def test_chat_emits_keepalive_pings_during_generation_gaps(monkeypatch):
-    # CPU-served models stall for minutes between the session event and the
-    # first delta; idle SSE streams are killed by intermediaries (~30s
-    # router default, ~60s VPN). The stream must keep emitting pings while
-    # the model works, then the real events, with done last.
+    # Idle SSE streams get killed by intermediaries (~30s router default,
+    # ~60s VPN); pings must keep flowing while the model works.
     from types import SimpleNamespace
 
     import noka_bff.services.chat_service as chat_service_module

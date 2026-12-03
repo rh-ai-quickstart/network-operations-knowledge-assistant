@@ -1,31 +1,16 @@
 {{- if index .Values "ogx-ai" "enabled" }}
-{{- /* Render-time consistency guard (APPENG-7137): on the real serving
-       paths (llm-service enabled) the ogx-ai.models.noka-llm.url value
-       cannot be derived from serving.modelId — it lives in values and
-       feeds the ogx-ai subchart directly (which fabricates a URL for
-       empty values and probes the raw value in its wait-for-models init
-       container), so the parent chart cannot template it. A model swap
-       that forgets to repoint it fails loudly but painfully: the
-       ogx-ai wait-for-models init container curls the raw URL in an
-       unbounded retry loop, so a stale URL hangs the OGX pod in
-       Init:0/1 — visible, but a hung init container is far harder to
-       diagnose than a render failure. The guard catches it before
-       deploy.
+{{- /* Render-time model-swap guard: ogx-ai.models.noka-llm.url cannot be
+       templated by this chart (the subchart probes the raw value in its
+       wait-for-models init container, and a stale URL hangs the OGX pod
+       in an unbounded retry loop), so a swap that forgets to repoint it
+       fails here instead.
 
-       Heuristic (APPENG-7149): the URL is treated as pointing at an
-       llm-service predictor when its host's FIRST DNS LABEL (scheme
-       stripped, so the FQDN spelling
-       http://<name>-vllm.<ns>.svc.cluster.local:80/v1 and the
-       scheme-less <name>-vllm:80/v1 are matched too) ends in -vllm and
-       differs from the predictor serving.modelId renders
-       (noka.predictorService). That alone would false-fail a custom
-       in-cluster endpoint whose host happens to end in -vllm
-       (http://shared-vllm:8000/v1), so the mismatch must also name a
-       predictor this chart actually renders (an enabled
-       llm-service.models key) or use the in-cluster predictor port
-       (:80, or no port — HTTP's default): anything else passes
-       through untouched (llama-server dev path, custom external
-       endpoint). */}}
+       Heuristic: the URL targets an llm-service predictor when its
+       host's first DNS label (scheme stripped) ends in -vllm and
+       differs from noka.predictorService, AND it names a predictor this
+       chart renders (an enabled llm-service.models key) or uses port
+       :80/no port. Anything else (llama-server, custom endpoint, other
+       ports) passes through. */}}
 {{- if index .Values "llm-service" "enabled" }}
 {{- $llmHost := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://" (index .Values "ogx-ai" "models" "noka-llm" "url") "" }}
 {{- $llmLabel := regexFind "^[^.:/]+" $llmHost }}
@@ -41,27 +26,15 @@
 {{- fail (printf "ogx-ai.models.noka-llm.url host %q names an llm-service predictor that serving.modelId (%s) does not render (it renders %q) — repoint the url at the swapped model's predictor or a custom endpoint so OGX registers the served model" $llmLabel .Values.serving.modelId $predictor) }}
 {{- end }}
 {{- end }}
-{{- /* ogx-ai.models.noka-llm.url may point at the chart-rendered
-       llama-server Service (the cpu-dev overlay); rewrite that host to
-       the release-prefixed Service when global.prefixedServiceNames is
-       set. Any other URL (the cpu/gpu default targets the llm-service
-       subchart's predictor) passes through untouched. */}}
+{{- /* Rewrite a llama-server host in the model URL when
+       global.prefixedServiceNames is set; other URLs pass through. */}}
 {{- $llmBaseUrl := include "noka.rewriteServiceUrls" (dict "root" . "url" (index .Values "ogx-ai" "models" "noka-llm" "url")) }}
-{{- /* Full OGX run-config, rendered by the parent chart instead of the
-       ogx-ai subchart's own "run-config" ConfigMap (which stays rendered
-       but unmounted). Reason: the subchart (0.8.7, latest upstream) has
-       no values hook for the apis list or extra providers, and its
-       config omits the file_processors API that OGX's vector-store
-       attach flow requires — openai_attach_file_to_vector_store raises
-       "FileProcessor API is required ... not configured" without it.
-       The stanza below mirrors the ogxai/distribution-starter image's
-       own starter run-config (provider inline::auto routes by file
-       type to the bundled docling/markitdown/pypdf processors).
-
-       This template tracks this quickstart's pinned ogx-ai values
-       (single noka-llm model, pgvector, brave/tavily/mcp tool
-       runtime); changing those toggles in ogx-ai values requires
-       updating it here too. */}}
+{{- /* Rendered by the parent chart because the ogx-ai subchart has no
+       values hook for the apis list or extra providers, and its config
+       omits the file_processors API OGX's vector-store attach flow
+       requires. Mirrors the distribution-starter image's run-config;
+       tracks this quickstart's pinned ogx-ai values — changing those
+       toggles requires updating this template too. */}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -91,15 +64,12 @@ data:
           max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
           tls_verify: {{ index .Values "ogx-ai" "models" "noka-llm" "tlsVerify" | default false }}
       {{- if .Values.pipelines.enabled }}
-      # Tuned-checkpoint provider for the fine-tuning pipeline's eval
-      # legs (APPENG-7105): the fixed-name bridge Service that the
-      # per-run eval endpoints repoint at each run's InferenceService
-      # (packages/bootstrap eval_endpoints.py). Inert outside a pipeline
-      # run — nothing selects it unless a BFF sets
-      # OGX_MODEL=noka-llm-tuned/<id> (the per-run eval BFF does).
-      # Remote providers are lazy: no connection is made to the (often
-      # nonexistent) bridge until a request routes through it. Same
-      # max_tokens budget as noka-llm: it serves the same model, tuned.
+      # Tuned-checkpoint provider for the pipeline's eval legs: the
+      # fixed-name bridge Service that per-run eval endpoints repoint at
+      # each run's InferenceService (packages/bootstrap eval_endpoints.py).
+      # Inert outside a pipeline run — remote providers are lazy, so no
+      # connection is made to the (often nonexistent) bridge until a
+      # request routes through it.
       - provider_id: noka-llm-tuned
         provider_type: remote::vllm
         config:
@@ -138,15 +108,13 @@ data:
         provider_type: inline::builtin
         config:
           {{- if .Values.guardrails.enabled }}
-          # OpenAI-compatible moderations adapter on the BFF (routes/
-          # moderations.py), translating to NeMo Guardrails /v1/checks.
-          # OGX only moderates requests whose body sets guardrails: true —
-          # the BFF adds that flag when guardrails are enabled.
+          # OpenAI-compatible moderations adapter on the BFF,
+          # translating to NeMo Guardrails /v1/checks. OGX only moderates
+          # requests whose body sets guardrails: true (the BFF adds it).
           moderation_endpoint: {{ printf "http://%s:8000/moderations" (include "noka.serviceName" (dict "root" . "name" "bff")) }}
           {{- else }}
-          # Unset unless MODERATION_ENDPOINT is set in the ogx-ai env.
-          # (`${env.X:+}` always resolves empty; `:=` uses the env value
-          # when set, so deploy-time overrides work without chart changes.)
+          # `${env.X:=}` resolves empty when the env var is unset, so
+          # deploy-time overrides work without chart changes.
           moderation_endpoint: ${env.MODERATION_ENDPOINT:=}
           {{- end }}
           persistence:

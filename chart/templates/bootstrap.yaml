@@ -1,8 +1,6 @@
-# One-shot bootstrap: uploads the demo corpus (baked into the image) to S4;
-# when corpus.gsma.enabled it also fetches GSMA telecom-standards subsets
-# into the S4 corpus prefix; on the cpu-dev path it also fetches pre-built
-# artifacts (model GGUF) onto the shared models volume. Runs as a Helm hook
-# on install and upgrade.
+# One-shot hook: uploads the demo corpus to S4, optionally fetches GSMA
+# subsets, and on cpu-dev fetches pre-built artifacts (model GGUF) onto the
+# shared models volume.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -20,8 +18,7 @@ spec:
     spec:
       restartPolicy: Never
       {{- if include "noka.cpuModelRegistry" . }}
-      # Authenticates to the platform MLflow for registry resolution (see
-      # mlflow-rbac.yaml: edit ClusterRole + registry-read Role).
+      # Platform-MLflow registry access (see mlflow-rbac.yaml).
       serviceAccountName: {{ .Values.mlflow.serviceAccount }}
       {{- end }}
       containers:
@@ -54,18 +51,14 @@ spec:
             {{- if eq .Values.serving.device "cpu-dev" }}
             - name: ARTIFACTS_DIR
               value: /artifacts
-            # Where the served GGUF lands on the shared volume (relative
-            # to /artifacts). Derived from modelPath (itself derived from
-            # serving.modelId when unset) so a changed model relocates
-            # both the file and its S3 key/registry source; the path must
-            # stay under /artifacts — that is the only mounted volume.
+            # Where the served GGUF lands (relative to /artifacts, the
+            # only mounted volume).
             - name: SERVED_MODEL_PATH
               value: {{ trimPrefix "/artifacts/" (include "noka.cpuModelPath" .) | quote }}
             {{- end }}
             {{- if include "noka.cpuModelRegistry" . }}
-            # Registry resolution for the served GGUF (artifacts.py):
-            # MLFLOW_MODEL_NAME switches fetch-artifacts to the registry
-            # path — resolve the version's s3:// source, or self-stage
+            # MLFLOW_MODEL_NAME switches fetch-artifacts to registry
+            # resolution: use the version's s3:// source, or self-stage
             # from MODEL_URL once on a fresh cluster.
             - name: MLFLOW_TRACKING_URI
               value: {{ .Values.mlflow.trackingUrl | quote }}

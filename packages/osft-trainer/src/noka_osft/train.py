@@ -126,11 +126,8 @@ def _resolve_model_source(config: TrainConfig) -> str | Path:
     if not resume:
         return config.base_model
     if resume.startswith("s3://"):
-        # mkdtemp, not TemporaryDirectory: the staged files must still
-        # exist when _build_setup loads from them, and from_pretrained
-        # may keep them mapped after loading — deleting the dir on scope
-        # exit is not safe. In-cluster the pod's emptyDir reclaims it on
-        # exit; locally a stale dir is a few GB, not lost state.
+        # mkdtemp, not TemporaryDirectory: from_pretrained may keep the
+        # staged files mapped after loading, so deleting on exit is unsafe.
         staged = Path(tempfile.mkdtemp(prefix="noka-osft-resume-"))
         logger.info("staging resume checkpoint %s to %s", resume, staged)
         download_checkpoint(resume, staged)
@@ -147,8 +144,8 @@ def _build_setup(config: TrainConfig) -> _TrainingSetup:
 
     random.seed(config.seed)
     torch.manual_seed(config.seed)
-    # Resolve the device once: without placement a ~21B model trains on
-    # CPU despite the TrainJob's GPU request (OOM or a multi-day crawl).
+    # Without explicit placement a ~21B model trains on CPU despite the
+    # TrainJob's GPU request.
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("training on %s", device.type)
 
@@ -162,9 +159,7 @@ def _build_setup(config: TrainConfig) -> _TrainingSetup:
         config.effective_batch_size,
     )
 
-    # No pad-token fallback: the training loop uses a micro-batch of one
-    # (no padding), so tokenizer.pad_token is never read. Revisit when
-    # real batching exists.
+    # Micro-batch of one (no padding): tokenizer.pad_token is never read.
     model_source = _resolve_model_source(config)
     tokenizer = AutoTokenizer.from_pretrained(model_source)
     model = AutoModelForCausalLM.from_pretrained(model_source, dtype="auto")
@@ -309,12 +304,8 @@ def _upload_or_keep_local(config: TrainConfig, settings: S4Settings, output_dir:
         output_dir, config.base_model, checkpoint_name=checkpoint_name, settings=settings
     )
     if not result.uploaded:
-        # The preflight refused reused names BEFORE training; a marker at
-        # upload time means a concurrent run took the name while this one
-        # trained (the marker-skip refusal here, and the conditional
-        # marker-write refusal in checkpoint_store, are the two points
-        # that catch the race). Skipping would discard this run's
-        # checkpoint with a green exit — fail instead.
+        # The preflight already refused reused names: a marker here means
+        # a concurrent run took the name while this one trained.
         raise CheckpointUploadError(
             f"checkpoint name {checkpoint_name!r} was completed by a concurrent run "
             f"while this one trained ({result.uri}) — refusing to discard this run's "

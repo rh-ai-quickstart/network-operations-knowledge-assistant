@@ -46,10 +46,8 @@ async def moderations(request: ModerationRequest, app_request: Request) -> dict:
     try:
         verdict = await app_request.app.state.guardrails.check_text(text)
     except GuardrailsUnavailableError as error:
-        # Non-200 so fail-closed OGX builds (v1.1.0+) block the content.
-        # The pinned OGX (v1.0.2, fail-open) ignores this error — the
-        # chat-time health gate in ChatService is what enforces moderation
-        # there.
+        # Non-200 so fail-closed OGX builds block the content; the pinned
+        # fail-open build ignores it (the chat-time gate enforces there).
         logger.warning("moderation check failed: %s", error)
         raise HTTPException(status_code=502, detail=str(error)) from error
     return {"results": [verdict]}

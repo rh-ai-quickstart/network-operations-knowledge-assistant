@@ -26,8 +26,8 @@ from bootstrap.k8s import K8sClient, K8sError
 logger = logging.getLogger(__name__)
 
 TRAINING_RUNTIME_NAME = "osft-trainer"
-# Training Operator JobCondition types (trainer.kubeflow.org/v1alpha1);
-# "Complete" is reported by the Trainer on dev02.
+# Training Operator JobCondition types; dev02's Trainer reports
+# "Complete", not "Succeeded".
 SUCCESS_CONDITIONS = ("Complete", "Succeeded")
 TERMINAL_CONDITIONS = (*SUCCESS_CONDITIONS, "Failed")
 DEFAULT_POLL_INTERVAL_SECONDS = 30.0
@@ -80,9 +80,8 @@ def build_trainjob_manifest(
                     f"--effective-batch-size={effective_batch_size}",
                     f"--learning-rate={learning_rate}",
                     f"--resume-from-checkpoint={resume_from_checkpoint}",
-                    # In-cluster the checkpoint MUST reach S4: without this
-                    # flag an unset S4 env would exit 0 with the checkpoint
-                    # lost to the emptyDir pod.
+                    # Without this flag an unset S4 env would exit 0 with
+                    # the checkpoint lost to the emptyDir pod.
                     "--upload-required",
                 ],
                 "resourcesPerNode": resources or {},
@@ -90,9 +89,8 @@ def build_trainjob_manifest(
                     {"name": "HOME", "value": "/tmp"},
                     {"name": "CHECKPOINT_NAME", "value": checkpoint_name},
                     {"name": "CHECKPOINT_S3_PREFIX", "value": checkpoint_s3_prefix},
-                    # hf-xet's chunk cache would double-count the ~13GB
-                    # snapshot against the scratch emptyDir's sizeLimit
-                    # budget (see osft-trainingruntime.yaml).
+                    # hf-xet's chunk cache would double-count the snapshot
+                    # against the scratch emptyDir's sizeLimit budget.
                     {"name": "HF_HUB_DISABLE_XET", "value": "1"},
                     {"name": "S4_ENDPOINT", "value": "http://s4:7480"},
                     {"name": "S4_SECURE", "value": "false"},

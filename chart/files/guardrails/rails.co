@@ -1,7 +1,6 @@
 # Colang v1.0 rails for the NOKA chat flow. A rail blocks the checked
-# text by calling `stop`; the guardrails /v1/checks API reports it as
-# status "blocked" and the BFF moderation adapter maps that to an OpenAI
-# moderations "flagged" verdict (OGX then refuses the content).
+# text by calling `stop`; the guardrails /v1/checks API reports "blocked"
+# and the BFF maps that to a moderations "flagged" verdict (OGX refuses).
 
 define bot refuse sensitive data
   "I can't help with messages that contain personal or subscriber data (for example email addresses, phone numbers, or SIM identifiers). Please redact them and try again."

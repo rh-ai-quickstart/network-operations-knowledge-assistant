@@ -136,9 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"promotion refused: {error}", file=sys.stderr)
         return 1
     except (ModelSyncError, MlflowRegistryError) as error:
-        # Non-gate failures (unreadable checkpoint dir, S4/MLflow outage)
-        # get the same clean stderr + exit-1 shape as gate refusals
-        # instead of a raw traceback.
+        # Non-gate failures get the same clean exit-1 shape as gate
+        # refusals instead of a raw traceback.
         print(f"promotion failed: {error}", file=sys.stderr)
         return 1
     for source, destination in results.items():

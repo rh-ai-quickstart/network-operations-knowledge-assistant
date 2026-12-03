@@ -38,21 +38,14 @@ COMPLETE_MARKER = "_complete"
 DELETE_OBJECTS_CHUNK = 1000
 # Bound the number of parts S4 opens when finalizing a large upload.
 CHECKPOINT_UPLOAD_CONFIG = TransferConfig(multipart_chunksize=128 * 1024 * 1024)
-# Why a conditional (IfNoneMatch) marker put failed, by S3 error code.
-# AWS S3 spells "IfNoneMatch collided with an existing object" as
-# PreconditionFailed (412) and "collided with an in-flight operation"
-# as ConditionalRequestConflict (409) — the second is exactly the
-# concurrent-run scenario this guard targets. The "no conditional
-# writes here" spellings vary across AWS S3 and Ceph RGW.
+# IfNoneMatch failure codes: PreconditionFailed (412) = collided with an
+# existing object, ConditionalRequestConflict (409) = in-flight operation.
 CONDITIONAL_WRITE_CONFLICT_CODES = frozenset({"PreconditionFailed", "ConditionalRequestConflict"})
 CONDITIONAL_WRITE_UNSUPPORTED_CODES = frozenset(
     {"NotImplemented", "NotImplementedException", "NotImplementedError"}
 )
-# S3-compatible servers that answer a non-XML error body defeat
-# botocore's XML error parser, which then reports Code as the bare
-# stringified HTTP status ("412", "501" — botocore parsers.py
-# _parse_error_from_http_status): classification must honor the numeric
-# status alongside the symbolic codes, or those stores miss both sets.
+# Some S3-compatible servers answer non-XML error bodies, so botocore
+# reports Code as the bare HTTP status ("412", "501") — honor both forms.
 CONDITIONAL_WRITE_CONFLICT_STATUSES = frozenset({412})
 CONDITIONAL_WRITE_UNSUPPORTED_STATUSES = frozenset({501})
 
@@ -304,9 +297,8 @@ def upload_checkpoint(
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
     checkpoint_dir = Path(checkpoint_dir)
-    # Only None falls back to the dir name: an explicit "" (the
-    # --output-dir . case) must reach checkpoint_s3_prefix and be
-    # refused there, not be silently replaced.
+    # Only None falls back to the dir name: an explicit "" must reach
+    # checkpoint_s3_prefix and be refused there.
     if checkpoint_name is None:
         checkpoint_name = checkpoint_dir.name
     files = sorted(path for path in checkpoint_dir.rglob("*") if path.is_file())

@@ -43,8 +43,8 @@ def test_composite_fails_below_threshold():
 
 
 def test_composite_without_judge_keeps_legacy_shape():
-    # Pre-APPENG-7122 callers (bootstrap promote, checkpoint-sync) read
-    # only composite/passed: no judge block, no changed semantics.
+    # Legacy callers (bootstrap promote, checkpoint-sync) read only
+    # composite/passed.
     report = composite_score(lm_eval_accuracy=0.8, ragas_scores=perfect_ragas())
     assert "judge" not in report
     assert report["passed"] is True
@@ -111,9 +111,8 @@ def test_composite_judge_missing_gating_metric_raises():
 
 
 def test_judge_only_passes_when_thresholds_clear():
-    # Judge-only verdict (composite legs skipped): the judge thresholds
-    # alone decide, and the report never carries a composite —
-    # promote-checkpoint must refuse it (a smoke run must not promote).
+    # The report never carries a composite — promote-checkpoint must
+    # refuse it (a smoke run must not promote).
     report = judge_only_score(perfect_judge())
     assert report["passed"] is True
     assert "composite" not in report
@@ -201,9 +200,8 @@ def test_composite_requires_known_ragas_metric():
 
 
 def test_composite_surfaces_missing_ragas_metrics():
-    # Partial RAGAS sets keep the pre-existing "at least one metric"
-    # semantics, but the report names the absent legs so a pass carried
-    # by one metric is auditable instead of silent.
+    # Partial sets keep "at least one metric" semantics but name the
+    # absent legs.
     report = composite_score(lm_eval_accuracy=0.8, ragas_scores={"faithfulness": 1.0})
     assert report["missing_ragas_metrics"] == [
         name for name in RAGAS_METRICS if name != "faithfulness"
@@ -250,8 +248,6 @@ def test_load_ragas_scores_filters_to_known_metrics(tmp_path: Path):
 
 @pytest.mark.parametrize("payload", ["[]", '{"results": []}'])
 def test_load_lm_eval_accuracy_rejects_non_object_json(tmp_path: Path, payload):
-    # A non-object results JSON (or a non-object "results" value) used to
-    # die in AttributeError — file mode has no catch for it.
     path = tmp_path / "results.json"
     path.write_text(payload, encoding="utf-8")
     with pytest.raises(ValueError, match="must be an object"):
@@ -260,9 +256,6 @@ def test_load_lm_eval_accuracy_rejects_non_object_json(tmp_path: Path, payload):
 
 @pytest.mark.parametrize("task_value", [5, "acc", ["acc"], None])
 def test_load_lm_eval_accuracy_rejects_non_object_task_value(tmp_path: Path, task_value):
-    # A non-object task value inside "results" used to die as TypeError at
-    # `key in task_metrics` / `task_metrics[key]` — outside file mode's
-    # (OSError, ValueError) catch, so it escaped as a traceback.
     path = tmp_path / "results.json"
     path.write_text(json.dumps({"results": {"telecom_qa": task_value}}), encoding="utf-8")
     with pytest.raises(ValueError, match="must map to an object"):
@@ -284,9 +277,7 @@ def test_load_lm_eval_accuracy_rejects_non_numeric_metric(tmp_path: Path):
 
 
 def test_load_lm_eval_accuracy_rejects_non_finite_metric(tmp_path: Path):
-    # A bare Infinity literal parses via json.load and used to pass
-    # through uncoerced — a gate that exits 0 with passed=True on corrupt
-    # data.
+    # A bare Infinity literal parses via json.load.
     path = tmp_path / "results.json"
     path.write_text('{"results": {"telecom_qa": {"acc,none": Infinity}}}', encoding="utf-8")
     with pytest.raises(ValueError, match="not finite"):
@@ -294,8 +285,7 @@ def test_load_lm_eval_accuracy_rejects_non_finite_metric(tmp_path: Path):
 
 
 def test_load_ragas_scores_rejects_non_finite_metric(tmp_path: Path):
-    # A bare NaN literal parses via json.load and used to pass through —
-    # a gate report that is invalid strict JSON.
+    # A bare NaN literal parses via json.load.
     path = tmp_path / "ragas.json"
     path.write_text('{"faithfulness": NaN}', encoding="utf-8")
     with pytest.raises(ValueError, match="not finite"):
@@ -311,8 +301,6 @@ def test_load_judge_scores_rejects_non_finite_metric(tmp_path: Path):
 
 @pytest.mark.parametrize("value", [[], {}, ["0.8"]])
 def test_as_finite_score_rejects_non_numeric_containers(value):
-    # The TypeError arm: float() raises TypeError (not ValueError) for
-    # list/dict values — the file-based non-numeric tests all hit the
-    # ValueError arm via strings, leaving this arm uncovered.
+    # float() raises TypeError (not ValueError) for list/dict values.
     with pytest.raises(ValueError, match="is not a number"):
         as_finite_score(value, "ragas metric faithfulness")

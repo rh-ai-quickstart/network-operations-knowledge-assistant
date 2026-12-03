@@ -1,8 +1,7 @@
 # Kind-based PR E2E: deploys the dev-flag llama.cpp path with the CI
-# overlay (chart/values-ci.yaml layered on chart/values-dev.yaml — no
-# Routes, small public GGUF, no MLflow; Kind has no serving operators)
-# into a Kind cluster with a local registry, then runs the in-cluster
-# smoke (`make test-short-e2e`). Needs no repository secrets or variables.
+# overlay (values-ci.yaml on values-dev.yaml — no Routes, small public
+# GGUF, no MLflow) into a Kind cluster with a local registry, then runs
+# the in-cluster smoke. Needs no repository secrets or variables.
 name: Pull Request - Integration + End to End Tests
 
 on:
@@ -31,10 +30,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.ref || github.ref }}
 
-      # Image builds are self-contained Containerfiles (no host uv/pnpm
-      # needed); helm and kubectl ship on the ubuntu-latest runner. The
-      # llama-server image compiles llama.cpp from source, so the build
-      # is slow — hence the generous deploy timeout.
+      # Self-contained Containerfiles (no host uv/pnpm); helm and kubectl
+      # ship on the runner. llama-server compiles llama.cpp from source,
+      # hence the 45m timeout.
       - name: Setup and deploy
         uses: ./.github/actions/setup-and-deploy
         timeout-minutes: 45

@@ -117,9 +117,9 @@ class MlflowEvalsClient:
         is still found.
         """
         experiment_id = self._experiment_id(experiment_name)
-        # The run-name filter is client-side, so the search must walk
-        # every page: a named run older than one page (25 newer finished
-        # runs) is a documented re-gate use and must still be found.
+        # The run-name filter is client-side, so every page must be walked:
+        # a named run older than one page (25 newer finished runs) must
+        # still be found.
         page_token: str | None = None
         while True:
             json_body: dict = {
@@ -133,15 +133,9 @@ class MlflowEvalsClient:
             response = self._request("POST", RUNS_SEARCH, json_body=json_body)
             runs = response.get("runs", [])
             if not isinstance(runs, list):
-                # A non-list "runs" value (e.g. an object) would otherwise
-                # iterate its keys and die as AttributeError — outside both
-                # CLIs' error contracts.
                 raise MlflowResultsError(f"MLflow {RUNS_SEARCH} returned a non-list 'runs' value")
             for run in runs:
                 if not isinstance(run, dict):
-                    # A non-object run entry (e.g. a bare string) passes the
-                    # list guard above but dies as AttributeError on the
-                    # first .get — outside both CLIs' error contracts.
                     raise MlflowResultsError(
                         f"MLflow {RUNS_SEARCH} returned a non-object run entry: {run!r}"
                     )
@@ -160,19 +154,15 @@ class MlflowEvalsClient:
         raise MlflowResultsError(f"no finished run in experiment {experiment_name!r}")
 
     def _experiment_id(self, experiment_name: str) -> str:
-        # experiments/get-by-name is a GET-only route in MLflow's service
-        # registration; POSTing it fails with HTTP 405 on a real server.
+        # get-by-name is a GET-only route in MLflow; POST fails with 405.
         response = self._request(
             "GET", EXPERIMENT_BY_NAME, params={"experiment_name": experiment_name}
         )
         experiment = response.get("experiment") or {}
         experiment_id = experiment.get("experiment_id")
         if not experiment_id:
-            # HTTP 200 with no experiment body is the other not-found
-            # dialect (some MLflow fronts normalize 404s into it). Carry
-            # RESOURCE_DOES_NOT_EXIST so _get_or_create_experiment's
-            # create path is reachable for this dialect too, not just
-            # the structured-404 one.
+            # Some MLflow fronts normalize 404s into 200 + empty body;
+            # carry the error code so the create path stays reachable.
             raise MlflowResultsError(
                 f"MLflow experiment not found: {experiment_name!r}",
                 error_code=RESOURCE_DOES_NOT_EXIST,
@@ -250,11 +240,8 @@ class MlflowEvalsClient:
         try:
             response = self._request("POST", EXPERIMENT_CREATE, json_body={"name": experiment_name})
         except MlflowResultsError as error:
-            # Two concurrent first-ever writers can race on experiment
-            # creation: the loser of experiments/create gets HTTP 400
-            # RESOURCE_ALREADY_EXISTS. The winner's experiment now
-            # exists, so one lookup retry resolves the race instead of
-            # failing the job with a confusing error.
+            # Concurrent first writers race: the create loser gets
+            # RESOURCE_ALREADY_EXISTS; one lookup retry resolves it.
             if error.error_code != RESOURCE_ALREADY_EXISTS:
                 raise
             try:
@@ -262,12 +249,8 @@ class MlflowEvalsClient:
             except MlflowResultsError as retry_error:
                 if retry_error.error_code != RESOURCE_DOES_NOT_EXIST:
                     raise
-                # MLflow reserves the names of soft-deleted experiments:
-                # get-by-name says the name is free (RESOURCE_DOES_NOT_EXIST),
-                # create says it is taken (RESOURCE_ALREADY_EXISTS), and the
-                # retry lookup 404s again. Without this wrap the operator
-                # sees "experiment not found" right after "already exists"
-                # with no hint the name is held by a deleted experiment.
+                # MLflow reserves soft-deleted experiment names: lookup says
+                # free, create says taken, retry lookup 404s again.
                 raise MlflowResultsError(
                     f"MLflow experiment {experiment_name!r} cannot be created or "
                     "found: the name is likely held by a soft-deleted experiment "
@@ -299,10 +282,8 @@ class MlflowEvalsClient:
         except httpx.TransportError as error:
             raise MlflowResultsError(f"MLflow {path} request failed: {error}") from error
         except httpx.InvalidURL as error:
-            # A malformed MLFLOW_TRACKING_URI (e.g. 'https://[::1' — a
-            # typo'd helm-set value) fails at Request construction, not
-            # send(): InvalidURL is not a TransportError, so without this
-            # catch it escapes both CLIs' error contracts as a traceback.
+            # InvalidURL is raised at Request construction and is not a
+            # TransportError; without this catch it escapes the error contract.
             raise MlflowResultsError(
                 f"MLflow {path} has a malformed URL — check MLFLOW_TRACKING_URI: {error}"
             ) from error
@@ -316,11 +297,6 @@ class MlflowEvalsClient:
         except ValueError as error:
             raise MlflowResultsError(f"MLflow {path} returned a non-JSON body") from error
         if not isinstance(body, dict):
-            # A 200 with a valid-JSON non-object body (e.g. a gateway/route
-            # misconfiguration answering with a JSON array) would otherwise
-            # pass through and die as AttributeError in every caller —
-            # outside both CLIs' error contracts. Closing it here covers
-            # every caller at the seam.
             raise MlflowResultsError(f"MLflow {path} returned a non-object JSON body")
         return body
 

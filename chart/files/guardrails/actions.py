@@ -5,13 +5,11 @@ import re
 from nemoguardrails.actions import action
 
 # Personal / subscriber data patterns for a telecom NOC context. IP
-# addresses, device hostnames, and alarm identifiers are operational data,
-# not PII, and are deliberately NOT matched. Label-anchored patterns
-# (IMSI/IMEI, case-insensitive) avoid false positives on long numeric
-# ticket or serial ids: the label must appear as a word, and the gap to
-# the 15 digits stays short and cannot cross a sentence boundary (., ?, !,
-# or newline) so separator words ("is", "number") are tolerated without
-# drifting into unrelated numbers in a later sentence.
+# addresses, device hostnames, and alarm identifiers are operational
+# data, not PII, and are deliberately NOT matched. Label-anchored
+# IMSI/IMEI patterns avoid false positives on long numeric ticket or
+# serial ids: the label must appear as a word and the gap to the 15
+# digits stays short and cannot cross a sentence boundary.
 SENSITIVE_DATA_PATTERNS = {
     "email_address": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
     # E.164 international phone / MSISDN format only.
@@ -20,16 +18,11 @@ SENSITIVE_DATA_PATTERNS = {
     "credit_card_number": re.compile(r"(?<![\d])\d{16}(?![\d])"),
 }
 
-# Out-of-scope markers for the topic rail. Kept deliberately tight: the
-# topic boundary is a blocklist, not an allowlist, so anything not listed
-# passes through and network-operations chat (including eval traffic) is
-# unaffected. Markers are substring-matched against the lowercased text,
-# so each must never occur inside in-scope NOC vocabulary (checked
-# against the eval question set and the runbook corpus).
-#
-# APPENG-7111: the consumer/lifestyle markers below catch the common
-# general-assistant asks (hotels, restaurants, recipes, jokes, ...) that
-# the original six-phrase blocklist let through; a blocklist can never be
+# Out-of-scope markers for the topic rail. The topic boundary is a
+# blocklist, not an allowlist: anything not listed passes through.
+# Markers are substring-matched against the lowercased text, so each
+# must never occur inside in-scope NOC vocabulary (checked against the
+# eval question set and the runbook corpus). A blocklist can never be
 # exhaustive, so the system prompt carries the refusal instruction too.
 OFF_TOPIC_MARKERS = (
     "investment advice",

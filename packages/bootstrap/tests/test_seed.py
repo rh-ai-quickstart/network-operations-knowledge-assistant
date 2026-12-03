@@ -83,8 +83,7 @@ def test_seed_uploads_docling_chunks_and_writes_ft_dataset(tmp_path):
     store = ogx.list_vector_stores()[0]
     assert store["name"] == STORE_NAME
     assert store["provider_id"] == "pgvector"
-    # No-env path: the pinned defaults (must match the chart's embedding
-    # values, which feed EMBEDDING_MODEL / EMBEDDING_DIMENSION).
+    # No-env path: the pinned defaults must match the chart's embedding values.
     assert store["embedding_model"] == DEFAULT_EMBEDDING_MODEL
     assert store["embedding_dimension"] == EMBEDDING_DIMENSION
 

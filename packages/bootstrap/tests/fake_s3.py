@@ -27,13 +27,12 @@ class FakeS3Client:
         self.download_calls: list[tuple[str, str]] = []
         self.buckets: set[str] = set()
         self.create_bucket_calls: list[str] = []
-        # When set, list_objects_v2 returns at most this many keys per
-        # call and paginates via IsTruncated/NextContinuationToken,
-        # mirroring real S3's 1000-key pages.
+        # When set, list_objects_v2 paginates via
+        # IsTruncated/NextContinuationToken, mirroring real S3's 1000-key
+        # pages.
         self.page_size = page_size
-        # When set, the first listing page claims IsTruncated without a
-        # NextContinuationToken — the malformed response _list_keys must
-        # refuse rather than return a partial listing.
+        # First page claims IsTruncated with no NextContinuationToken —
+        # the malformed response _list_keys must refuse.
         self.truncate_without_token = truncate_without_token
 
     def head_bucket(self, Bucket: str) -> None:  # noqa: N803
@@ -64,8 +63,8 @@ class FakeS3Client:
     def get_object(self, Bucket: str, Key: str) -> dict:  # noqa: N803
         content = self.objects.get((Bucket, Key))
         if content is None:
-            # Real S3 answers a GetObject miss with NoSuchKey (head
-            # requests synthesize "404"); callers branch on that code.
+            # Real S3 answers a GetObject miss with NoSuchKey; callers
+            # branch on that code.
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         return {"Body": _BytesBody(content)}
 

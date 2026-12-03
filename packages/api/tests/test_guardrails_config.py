@@ -40,8 +40,6 @@ def _action_names() -> set[str]:
 
 
 def test_config_input_flows_match_rails_subflows():
-    # Every configured input flow must resolve to a defined subflow —
-    # otherwise the rail is silently skipped and checks always pass.
     flows = _input_flows()
     assert flows, "config.yaml wires no input flows"
     missing = set(flows) - _subflow_names()
@@ -49,30 +47,24 @@ def test_config_input_flows_match_rails_subflows():
 
 
 def test_rails_subflows_are_all_wired_in_config():
-    # And conversely: a subflow nothing references is dead rail code.
     unwired = _subflow_names() - set(_input_flows())
     assert not unwired, f"subflows never referenced by config.yaml: {sorted(unwired)}"
 
 
 def test_execute_references_match_action_names():
-    # Every `execute <name>` in rails.co needs an @action(name="<name>")
-    # in actions.py, or the execution fails / silently no-ops at runtime.
     missing = _execute_names() - _action_names()
     assert not missing, f"execute references without an action: {sorted(missing)}"
 
 
 def test_actions_are_all_executed_by_rails():
-    # Conversely: an action nothing executes is dead code in the image.
     unused = _action_names() - _execute_names()
     assert not unused, f"actions never executed by rails.co: {sorted(unused)}"
 
 
 def test_main_model_matches_bff_check_model_default():
-    # The config's main model is rewritten at render time from
-    # serving.modelId's short name (chart/templates/guardrails.yaml),
-    # keyed on this literal; the BFF's packaged default check model
-    # (packages/api config.py) must name the same model so the two
-    # defaults cannot drift apart.
+    # The chart rewrites config.yaml's main model from serving.modelId
+    # keyed on this literal; the BFF's default must name the same model
+    # so the two cannot drift apart.
     from noka_bff.config import DEFAULT_GUARDRAILS_CHECK_MODEL
 
     config = yaml.safe_load(CONFIG_PATH.read_text())

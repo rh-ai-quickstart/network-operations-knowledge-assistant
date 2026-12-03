@@ -29,10 +29,8 @@ CHAT_TEMPLATE = (
     "{% if add_generation_prompt %}assistant: {% endif %}"
 )
 
-# A template whose full rendering does NOT start with the generation-
-# prompt rendering (the prompt branch emits a different prefix token):
-# prompt-masking is impossible, tokenize_sample must fall back to
-# full-sequence loss.
+# A template whose full rendering does not extend the prompt rendering:
+# prompt-masking is impossible, so tokenize_sample must fall back.
 NON_PREFIX_TEMPLATE = (
     "{% if add_generation_prompt %}<prompt> {% else %}<full> {% endif %}"
     "{% for message in messages %}"
@@ -116,15 +114,13 @@ def test_tokenization_masks_prompt_tokens(tmp_path):
     )
     assert example["input_ids"]
     assert len(example["labels"]) == len(example["input_ids"])
-    assert example["labels"][0] == -100  # prompt tokens are masked
+    assert example["labels"][0] == -100
     assert example["full_loss_fallback"] is False
     trainable = [label for label in example["labels"] if label != -100]
     assert trainable, "assistant tokens must be trainable"
     assert trainable == example["input_ids"][-len(trainable) :]
 
-    # System-prompt branch: the system turn is part of the prompt, so it
-    # must be masked like the user turn (longer masked prefix, still no
-    # fallback).
+    # The system turn is part of the prompt: masked like the user turn.
     def masked_prefix_length(tokenized):
         return next(index for index, label in enumerate(tokenized["labels"]) if label != -100)
 
@@ -139,10 +135,6 @@ def test_tokenization_masks_prompt_tokens(tmp_path):
 
 
 def test_tokenization_falls_back_to_full_sequence_loss(tmp_path):
-    # Template whose full rendering is not an extension of the prompt
-    # rendering: prompt-masking is impossible; the sample must fall back
-    # to full-sequence loss (flagged, so the run reports it once and
-    # train_metadata.json counts it).
     base_dir = build_tiny_base_model(tmp_path, chat_template=NON_PREFIX_TEMPLATE)
     from transformers import AutoTokenizer
 
@@ -158,7 +150,6 @@ def test_tokenization_falls_back_to_full_sequence_loss(tmp_path):
 def test_run_training_produces_hf_checkpoint(tmp_path, monkeypatch):
     base_dir = build_tiny_base_model(tmp_path)
     output_dir = tmp_path / "output" / "model"
-    # No S4 env: the checkpoint must stay local, upload skipped.
     for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
         monkeypatch.delenv(name, raising=False)
 
@@ -178,7 +169,6 @@ def test_run_training_produces_hf_checkpoint(tmp_path, monkeypatch):
     )
     run_training(config)
 
-    # Vanilla HF checkpoint: safetensors weights, tokenizer, metadata.
     files = {path.name for path in output_dir.iterdir()}
     assert "model.safetensors" in files
     assert "config.json" in files
@@ -189,13 +179,12 @@ def test_run_training_produces_hf_checkpoint(tmp_path, monkeypatch):
     assert metadata["full_sequence_loss_samples"] == 0
     assert metadata["upload_required"] is False
 
-    # It is the base model with the learned update folded in — the merged
-    # checkpoint loads as a plain model and its weights actually moved.
+    # The merged checkpoint loads as a plain model and its weights moved.
     after = AutoModelForCausalLM.from_pretrained(output_dir)
     assert not torch.equal(after.model.layers[0].self_attn.q_proj.weight, before_weight)
 
 
-# ─── incremental refresh (GAP-05): --resume-from-checkpoint ────────
+# ─── incremental refresh: --resume-from-checkpoint ────────
 
 
 def resolve_config(resume_from_checkpoint=""):
@@ -214,7 +203,6 @@ def resolve_config(resume_from_checkpoint=""):
 
 
 def test_resolve_model_source_defaults_to_the_base_model():
-    # Empty flag: fresh run, weights come from the hub id.
     config = resolve_config()
     assert _resolve_model_source(config) == "openai/gpt-oss-20b"
 
@@ -226,8 +214,6 @@ def test_resolve_model_source_passes_local_paths_through(tmp_path):
 
 
 def test_resolve_model_source_stages_s3_checkpoints(monkeypatch):
-    # An s3:// URI is staged via download_checkpoint (marker-gated) to a
-    # fresh scratch dir; from_pretrained then reads the staged copy.
     staged = {}
 
     def fake_download(uri, destination):
@@ -243,11 +229,8 @@ def test_resolve_model_source_stages_s3_checkpoints(monkeypatch):
 
 
 def test_run_training_resumes_from_a_previous_checkpoint(tmp_path, monkeypatch):
-    # The incremental-refresh path: a second run starts from the first
-    # run's checkpoint (a local path here — the s3:// staging is covered
-    # by the _resolve_model_source tests) and records the lineage in
-    # train_metadata.json. Weights must move relative to BOTH the base
-    # model and the resumed checkpoint.
+    # Weights must move relative to both the base model and the resumed
+    # checkpoint.
     for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
         monkeypatch.delenv(name, raising=False)
     base_dir = build_tiny_base_model(tmp_path)
@@ -284,12 +267,9 @@ def test_run_training_resumes_from_a_previous_checkpoint(tmp_path, monkeypatch):
 
 
 def test_run_training_flushes_accumulated_gradient_at_epoch_end(tmp_path, monkeypatch):
-    # Fewer samples than effective_batch_size (the chart default is 32;
-    # an early hand-curated sdg_output.jsonl can be smaller — GAP-11):
-    # the end-of-epoch flush is the ONLY optimizer step of the epoch.
-    # Without the `step == len(order)` clause B never updates, the merged
-    # checkpoint is byte-identical to the base model, and the run still
-    # exits 0 (and would upload the useless checkpoint).
+    # Fewer samples than effective_batch_size: the end-of-epoch flush is
+    # the only optimizer step — without it B never updates and the run
+    # still exits 0.
     for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
         monkeypatch.delenv(name, raising=False)
     base_dir = build_tiny_base_model(tmp_path)
@@ -321,9 +301,6 @@ def test_run_training_flushes_accumulated_gradient_at_epoch_end(tmp_path, monkey
 
 
 def test_run_training_counts_full_sequence_fallback_in_metadata(tmp_path, monkeypatch):
-    # The path the TrainJob actually takes when the chat template breaks
-    # prefix-extension: the fallback is counted once per run in
-    # train_metadata.json, not logged per sample.
     for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
         monkeypatch.delenv(name, raising=False)
     base_dir = build_tiny_base_model(tmp_path, chat_template=NON_PREFIX_TEMPLATE)
@@ -343,9 +320,6 @@ def test_run_training_counts_full_sequence_fallback_in_metadata(tmp_path, monkey
 
 
 def test_run_training_uploads_checkpoint_when_s4_configured(tmp_path, monkeypatch):
-    # The TrainJob's actual wiring: chart sets the S4_* env (via
-    # noka.s4Env) and CHECKPOINT_NAME; the trainer resolves the name from
-    # the env and uploads the finished checkpoint to the raw prefix.
     for name, value in [
         ("S4_ENDPOINT", "http://s4:7480"),
         ("S4_ACCESS_KEY", "k"),
@@ -360,8 +334,7 @@ def test_run_training_uploads_checkpoint_when_s4_configured(tmp_path, monkeypatc
         uploads.append((str(output_dir), base_model, checkpoint_name))
         return UploadResult(uri="s3://noka-artifacts/checkpoints/x/run-42", uploaded=True)
 
-    # No S3 traffic from the test: the preflight marker probe is stubbed
-    # out (it has its own tests in test_s4_and_store.py).
+    # The preflight marker probe has its own tests in test_s4_and_store.py.
     monkeypatch.setattr("noka_osft.train.uploaded_checkpoint_uri", lambda *a, **k: None)
     monkeypatch.setattr("noka_osft.train.upload_checkpoint", fake_upload_checkpoint)
 
@@ -381,9 +354,7 @@ def test_run_training_uploads_checkpoint_when_s4_configured(tmp_path, monkeypatc
 
 
 def test_run_training_refuses_reused_checkpoint_name(tmp_path, monkeypatch):
-    # A completed upload under the same name would make the upload a
-    # silent no-op and discard the fresh run — the trainer must refuse
-    # BEFORE training starts (no model download, no GPU time).
+    # Must refuse before training starts (no model download, no GPU time).
     for name, value in [
         ("S4_ENDPOINT", "http://s4:7480"),
         ("S4_ACCESS_KEY", "k"),
@@ -412,9 +383,6 @@ def test_run_training_refuses_reused_checkpoint_name(tmp_path, monkeypatch):
 
 
 def test_upload_required_without_s4_env_fails_fast(tmp_path, monkeypatch):
-    # In-cluster contract: --upload-required with an unset S4 env (e.g.
-    # s4-credentials secret with empty keys) must fail loudly — a green
-    # run would lose the checkpoint with the emptyDir pod.
     for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
         monkeypatch.delenv(name, raising=False)
 
@@ -434,12 +402,6 @@ def test_upload_required_without_s4_env_fails_fast(tmp_path, monkeypatch):
 
 
 def test_run_training_fails_when_a_concurrent_run_took_the_name(tmp_path, monkeypatch):
-    # The preflight passed (name was free), then a concurrent run
-    # completed the same name while this one trained: the upload becomes
-    # a marker-skip no-op. Silently returning would discard this run's
-    # checkpoint with a green exit — the run must fail instead, after
-    # having saved its checkpoint locally (nothing is lost, the operator
-    # bumps the name and re-runs).
     for name, value in [
         ("S4_ENDPOINT", "http://s4:7480"),
         ("S4_ACCESS_KEY", "k"),
@@ -469,16 +431,11 @@ def test_run_training_fails_when_a_concurrent_run_took_the_name(tmp_path, monkey
     )
     with pytest.raises(CheckpointUploadError, match="concurrent run"):
         run_training(config)
-    # Training completed and the checkpoint is safe on disk — only the
-    # upload was refused.
+    # Training completed; only the upload was refused.
     assert (output_dir / METADATA_FILENAME).exists()
 
 
 def test_run_training_refuses_non_finite_loss(tmp_path, monkeypatch):
-    # A NaN loss means the run diverged: without the guard the NaN folds
-    # into the merged weights, the checkpoint uploads, the _complete
-    # marker lands, and the run exits 0 — poisoning the name for future
-    # runs. The guard fires before backward() and before any save.
     for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(
@@ -501,11 +458,8 @@ def test_run_training_refuses_non_finite_loss(tmp_path, monkeypatch):
 
 
 def test_run_training_refuses_path_like_checkpoint_name(tmp_path, monkeypatch):
-    # CHECKPOINT_NAME="model-1/" with S4 configured: the shifted prefix
-    # boundary would make the upload's stale sweep delete the completed
-    # model-1 checkpoint (its marker included) and exit 0 — the name
-    # validation in checkpoint_s3_prefix must refuse in the preflight,
-    # before any training.
+    # A "/" in the name shifts the sweep boundary onto a completed
+    # sibling checkpoint.
     for name, value in [
         ("S4_ENDPOINT", "http://s4:7480"),
         ("S4_ACCESS_KEY", "k"),
@@ -530,9 +484,7 @@ def test_run_training_refuses_path_like_checkpoint_name(tmp_path, monkeypatch):
 
 
 def test_run_training_refuses_empty_checkpoint_name(tmp_path, monkeypatch):
-    # --output-dir . with no CHECKPOINT_NAME env: Path(".").name == ""
-    # — the sweep boundary would widen to every checkpoint of the base
-    # model. Also refused by the preflight, before any work.
+    # An empty name widens the sweep to every checkpoint of the base model.
     for name, value in [
         ("S4_ENDPOINT", "http://s4:7480"),
         ("S4_ACCESS_KEY", "k"),
@@ -556,12 +508,8 @@ def test_run_training_refuses_empty_checkpoint_name(tmp_path, monkeypatch):
 
 
 def test_run_training_refuses_non_finite_weights(tmp_path, monkeypatch):
-    # The loss guard fires BEFORE backward() and is not enough: a finite
-    # loss with inf gradients (bf16 backward overflow) makes
-    # clip_grad_norm_'s scale zero, and inf * 0 = NaN lands in the
-    # weights on the FINAL optimizer step — after the last loss check,
-    # with no further forward pass to catch it. The post-merge weight
-    # sweep must refuse before any save.
+    # A finite loss can still produce inf gradients (bf16 overflow) that
+    # land as NaN weights on the final step, after the last loss check.
     for name in ("S4_ENDPOINT", "S4_ACCESS_KEY", "S4_SECRET_KEY", "S4_BUCKET"):
         monkeypatch.delenv(name, raising=False)
     base_dir = build_tiny_base_model(tmp_path)
@@ -579,9 +527,8 @@ def test_run_training_refuses_non_finite_weights(tmp_path, monkeypatch):
         output_dir=str(tmp_path / "output" / "model"),
         unfreeze_rank_ratio=0.5,
         epochs=1,
-        # > the 3 samples, so the ONLY optimizer step is the end-of-epoch
-        # flush: no forward pass follows the NaN landing in the weights,
-        # which is exactly the hole the sweep exists to close.
+        # > the 3 samples: the only optimizer step is the epoch-end flush,
+        # so no forward pass follows the NaN.
         effective_batch_size=32,
         learning_rate=1e-2,
     )

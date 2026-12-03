@@ -46,9 +46,7 @@ def test_gradient_accumulation_matches_effective_batch():
         ("--effective-batch-size=0", "effective_batch_size"),
         ("--learning-rate=0", "learning_rate"),
         ("--learning-rate=-1", "learning_rate"),
-        # NaN slips through every ordered comparison (nan <= 0 is False):
-        # without isfinite it folds NaN into the merged weights with a
-        # green exit. inf is rejected for the same reason.
+        # NaN slips through ordered comparisons; isfinite also rejects inf.
         ("--learning-rate=nan", "learning_rate"),
         ("--learning-rate=inf", "learning_rate"),
     ],
@@ -71,9 +69,7 @@ def test_upload_required_flag_defaults_off_and_parses():
 
 
 def test_resume_from_checkpoint_defaults_empty_and_parses():
-    # Empty = fresh run from the base model; the chart renders the flag
-    # unconditionally (osft.resumeFromCheckpoint), so the default must
-    # round-trip through the CLI as "".
+    # The chart renders the flag unconditionally, so "" must round-trip.
     assert TrainConfig.from_cli(TRAIN_ARGS).resume_from_checkpoint == ""
     resume_uri = "s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/osft-20261201"
     config = TrainConfig.from_cli(TRAIN_ARGS + [f"--resume-from-checkpoint={resume_uri}"])

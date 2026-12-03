@@ -1,11 +1,9 @@
 {{- if eq .Values.serving.device "cpu-dev" }}
 # Development flag (serving.device: cpu-dev, chart/values-dev.yaml):
-# llama.cpp llama-server serving the gpt-oss-20b GGUF (MXFP4). Real
-# serving on every path is vLLM + KServe (llm-service subchart); this
-# self-serve stack exists for quick local iteration and the Kind CI E2E,
-# which have no OpenShift AI serving operators. The GGUF comes from the
-# shared models volume, populated by the bootstrap fetch-artifacts job,
-# or falls back to MODEL_URL download.
+# llama.cpp serving the GGUF for local iteration and the Kind CI E2E,
+# which have no OpenShift AI serving operators (real serving is vLLM +
+# KServe). The GGUF comes from the shared models volume (bootstrap
+# fetch-artifacts) or falls back to MODEL_URL download.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -25,10 +23,8 @@ metadata:
     app: llama-server
 spec:
   replicas: 1
-  # Recreate, not RollingUpdate: single replica on an RWO PVC. A rolling
-  # update deadlocks whenever the new pod schedules on a different node —
-  # the old pod holds the volume until the new pod is ready, and the new
-  # pod cannot attach the volume until the old pod dies (Multi-Attach).
+  # Recreate: single replica on an RWO PVC — a rolling update deadlocks
+  # on Multi-Attach whenever the new pod schedules on a different node.
   strategy:
     type: Recreate
   selector:
@@ -50,7 +46,7 @@ spec:
             - containerPort: 8080
               protocol: TCP
           env:
-            # Bootstrap fetch-artifacts writes here (ARTIFACTS_DIR=/artifacts)
+            # Where bootstrap fetch-artifacts stages the GGUF
             - name: MODEL_PATH
               value: {{ include "noka.cpuModelPath" . | quote }}
             {{- with .Values.serving.cpu.modelUrl }}

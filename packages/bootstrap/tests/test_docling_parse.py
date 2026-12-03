@@ -28,9 +28,8 @@ MARKDOWN = (
     b"```python\nprint('code')\n```\n"
 )
 
-# A real runbook with a pipe table and inline markers — pins the
-# deliberate parse-to-text decisions (tables/markers flow through as
-# plain text; see the docling_parse module docstring).
+# Pins the deliberate parse-to-text decisions: tables and inline markers
+# flow through as plain text (see the docling_parse module docstring).
 REAL_RUNBOOK = (
     Path(__file__).parents[3] / "corpus/runbooks/escalation/bts-failure-escalation-criteria.md"
 )

@@ -54,17 +54,15 @@ from kfp.kubernetes import (
 )
 
 PIPELINE_NAME = "noka-fine-tuning"
-# Display name of the compiled Pipeline CR. The KFP API's name-based
-# lookup (Client.get_pipeline_id) filters on display_name, not the CR
-# name — trigger.py and compile.py must agree on this single source.
+# Client.get_pipeline_id filters on display_name, not the CR name —
+# trigger.py and compile.py must agree on this single source.
 PIPELINE_DISPLAY_NAME = "NOKA fine-tuning chain"
 
 RUN_ID_ENV = "NOKA_PIPELINE_RUN_ID"
 RUN_ID_FIELD = "metadata.labels['pipeline/runid']"
 RUN_ID = f"$({RUN_ID_ENV})"
 
-# Object names shared with the chart (bootstrap.eval_endpoints owns the
-# full naming scheme; only the URLs the evals step targets live here).
+# Object names shared with the chart (bootstrap.eval_endpoints owns the scheme).
 BRIDGE_SERVICE_URL = "http://noka-tuned-llm"
 EVAL_BFF_URL = f"http://noka-eval-bff-{RUN_ID}:8000"
 OGX_EMBEDDING_API_URL = "http://ogx-ai:8321/v1"
@@ -100,9 +98,7 @@ class StepTimeouts:
     promote: int = 1800
 
     def __post_init__(self):
-        # Non-positive caps compile into a non-positive
-        # activeDeadlineSeconds that Kubernetes rejects only at pod
-        # admission, hours into a run — make them unrepresentable here.
+        # K8s rejects a non-positive activeDeadlineSeconds only at pod admission.
         for step in ("sdg", "train", "evals", "endpoints", "promote"):
             if getattr(self, step) <= 0:
                 raise ValueError(
@@ -165,14 +161,10 @@ class PipelineConfig:
     gpu_tolerations: list[dict] | None = None
     endpoints_wait_seconds: float = 1800.0
     hf_token_secret: str | None = None
-    # The pipeline's own name (chart value pipelines.pipelineName; the
-    # constant is the packaged default). Baked into the manifest at
-    # compile time — renaming regenerates with `make pipelines-compile`.
+    # Chart value pipelines.pipelineName (the constant is the packaged default).
     name: str = PIPELINE_NAME
     step_timeouts: StepTimeouts = StepTimeouts()
-    # Judge gate thresholds (chart values evals.job.judge.*). None/empty
-    # leaves them unset so the gate applies its packaged defaults — same
-    # emptiness semantics as the eval Job's template.
+    # evals.job.judge.* values; None/empty = the gate's packaged defaults.
     judge_correctness_threshold: str | None = None
     judge_refusal_threshold: str | None = None
 
@@ -223,11 +215,9 @@ def _hf_token(task: dsl.PipelineTask, config: PipelineConfig) -> None:
         )
 
 
-# The evals step's script: both legs + MLflow logging + the gate, against
-# the per-run endpoints. Mirrors chart/templates/eval-job.yaml with the
-# run-scoped values ($1 BFF URL, $2 run id, $3 gate-report output path)
-# passed as positional args for kubelet expansion. evals-gate's exit code IS the gate
-# verdict: a failed gate fails this step, so promotion is skipped.
+# Mirrors chart/templates/eval-job.yaml; $1 BFF URL, $2 run id, $3 gate-report
+# path are positional args the kubelet expands. evals-gate's exit code is the
+# gate verdict: a failed gate fails this step, so promotion is skipped.
 EVALS_SCRIPT = """\
 set -e
 cd /app
@@ -388,19 +378,14 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
         learning_rate: str = "1.0e-4",
         unfreeze_rank_ratio: str = "0.25",
     ):
-        # Teardown runs whether the chain succeeds, fails the gate, or is
-        # killed — the GPU serving the eval endpoint must not outlive the
-        # run (dev02 has no spare capacity to leak). Caching off like every
-        # other step: a cache-hit teardown would skip the delete entirely.
+        # Caching off — a cache-hit teardown would skip the delete and leak the GPU.
         teardown = eval_endpoints_down()
         teardown.set_caching_options(False)
         set_image_pull_policy(teardown, "Always")
         with dsl.ExitHandler(exit_task=teardown):
             sdg_task = sdg()
-            # Step images carry the stable dev tag and are re-pushed on
-            # rebuilds (the repo's same-tag redeploy workflow): without
-            # Always, a node that cached an older build of the same tag
-            # silently runs stale code.
+            # Stable dev tag is re-pushed on rebuilds; without Always a node
+            # that cached the older build runs stale code.
             set_image_pull_policy(sdg_task, "Always")
             sdg_task.set_env_variable("VLLM_API_BASE", config.teacher_url)
             sdg_task.set_env_variable("TEACHER_MODEL", config.teacher_model)
@@ -444,15 +429,9 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                 evals_task.set_env_variable("EVAL_EMBEDDING_MODEL", config.embedding_model)
             evals_task.set_env_variable("LM_EVAL_CMD", "lm_eval")
             evals_task.set_env_variable("HF_HOME", "/app/hf-cache")
-            # The judge leg is eval-Job-only so far (APPENG-7122 wired it
-            # into chart/templates/eval-job.yaml, not this pipeline): the
-            # step runs MCQ + RAGAS, so tell the gate their absence is
-            # expected and the run gates composite-only. Drop this when
-            # the judge leg lands in the pipeline.
+            # The judge leg is eval-Job-only so far; the run gates composite-only.
+            # Drop this when the judge leg lands in the pipeline.
             evals_task.set_env_variable(JUDGE_REQUIRED_ENV, "false")
-            # Judge thresholds from chart values (evals.job.judge.*) —
-            # the same knobs the eval Job honors; inert until the judge
-            # leg runs here, wired now so the knob is honored end to end.
             if config.judge_correctness_threshold:
                 evals_task.set_env_variable(
                     JUDGE_CORRECTNESS_THRESHOLD_ENV, config.judge_correctness_threshold

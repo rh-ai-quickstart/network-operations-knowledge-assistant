@@ -103,8 +103,8 @@ def test_resolve_model_version_picks_highest(monkeypatch):
 
     def fake_request(method, base_url, token, workspace, path, body=None, tolerated_codes=()):
         assert (method, path) == ("GET", "/api/2.0/mlflow/model-versions/search")
-        # Platform quirk: every version in the workspace comes back —
-        # the name filter is the client's job.
+        # Platform quirk: every version in the workspace comes back; the
+        # name filter is the client's job.
         return {
             "model_versions": [
                 {"name": "other-model", "version": "9", "source": "s3://b/other"},
@@ -146,8 +146,7 @@ def test_fetch_artifacts_resolves_model_from_registry(tmp_path, monkeypatch):
     downloaded = tmp_path / "models" / "gpt-oss-20b.gguf"
     assert downloaded.read_bytes() == b"gguf-bytes"
     assert (tmp_path / "data" / "sdg_output.jsonl").read_bytes() == b"{}"
-    # The model entry is keyed by its registry source, not the S3 key,
-    # and is fetched exactly once (no second hardcoded-key download).
+    # Keyed by the registry source, not the S3 key; fetched exactly once.
     assert results[f"s3://{BUCKET}/{SERVED_MODEL_KEY}"] == str(downloaded)
     assert client.download_calls == [
         (BUCKET, "models/gpt-oss-20b.gguf"),
@@ -195,9 +194,8 @@ def test_fetch_artifacts_staging_requires_model_url(tmp_path, monkeypatch):
 
 
 def test_fetch_artifacts_model_key_follows_served_model_path(tmp_path, monkeypatch):
-    # A changed model (make deploy MODEL_URL=.../gemma.gguf): the chart
-    # points SERVED_MODEL_PATH at the derived modelPath, and the S3 key
-    # and registry source must follow — not clobber the default GGUF.
+    # A changed model: the S3 key and registry source follow
+    # SERVED_MODEL_PATH instead of clobbering the default GGUF.
     monkeypatch.setenv("MLFLOW_MODEL_NAME", "gemma")
     monkeypatch.setenv("MODEL_URL", "https://example/gemma")
     monkeypatch.setenv("SERVED_MODEL_PATH", "models/gemma.gguf")
@@ -223,7 +221,6 @@ def test_fetch_artifacts_model_key_follows_served_model_path(tmp_path, monkeypat
     assert client.upload_calls == [(BUCKET, "models/gemma.gguf")]
     assert registrations == [("gemma", f"s3://{BUCKET}/models/gemma.gguf")]
     assert results[f"s3://{BUCKET}/models/gemma.gguf"] == str(downloaded)
-    # The default model's object was never downloaded or overwritten.
     assert (BUCKET, SERVED_MODEL_KEY) not in client.download_calls
 
 
@@ -259,7 +256,7 @@ def test_upload_documents_raises_on_a_missing_directory(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError, match="does not exist"):
         main(["upload-documents", str(tmp_path / "no-such-dir")])
 
-    assert client.upload_calls == []  # nothing was uploaded
+    assert client.upload_calls == []
 
 
 def test_upload_corpus_uploads_and_dedupes(tmp_path):
@@ -272,11 +269,11 @@ def test_upload_corpus_uploads_and_dedupes(tmp_path):
     assert client.objects[(BUCKET, "corpus/ran/gnb.md")] == b"# gnb runbook"
 
     upload_corpus(settings=make_settings(tmp_path), corpus_dir=corpus_dir, client=client)
-    assert len(client.upload_calls) == 2  # unchanged files are not re-uploaded
+    assert len(client.upload_calls) == 2
 
     (corpus_dir / "core.md").write_text("# core runbook v2")
     upload_corpus(settings=make_settings(tmp_path), corpus_dir=corpus_dir, client=client)
-    assert len(client.upload_calls) == 3  # changed file is re-uploaded
+    assert len(client.upload_calls) == 3
 
 
 def test_upload_corpus_creates_missing_bucket(tmp_path):

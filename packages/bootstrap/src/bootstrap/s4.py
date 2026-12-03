@@ -9,12 +9,11 @@ import boto3
 import botocore.client
 
 DEFAULT_BUCKET = "network-operations-knowledge-assistant"
-# S3 key prefix shared by the corpus uploader (write side) and the
-# OGX seeder (read side).
+# S3 key prefix shared by the corpus uploader (write) and the OGX
+# seeder (read).
 CORPUS_S3_PREFIX = "corpus"
-# S3 key prefix for proprietary operator documents: same ingestion
-# (seed job) as the demo corpus, but populated by the operator instead
-# of the bootstrap job.
+# Proprietary operator documents: same seed-job ingestion as the demo
+# corpus, but populated by the operator instead of the bootstrap job.
 DOCUMENTS_S3_PREFIX = "documents"
 READ_CHUNK_BYTES = 1024 * 1024
 

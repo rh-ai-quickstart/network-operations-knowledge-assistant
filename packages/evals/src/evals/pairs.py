@@ -14,12 +14,9 @@ import httpx
 CHAT_ENDPOINT = "/api/chat"
 RETRIEVE_ENDPOINT = "/api/retrieve"
 SSE_DATA_PREFIX = "data: "
-# Default httpx timeout (seconds) for the BFF stream when the
-# REQUEST_TIMEOUT_SECONDS env is unset; the in-cluster eval Job sets that
-# env from .Values.evals.job.requestTimeoutSeconds. httpx applies this as
-# a per-read gap: the BFF's SSE keepalive pings (15s) keep reads flowing
-# while a CPU-served model thinks for minutes, so this is a safety
-# ceiling over a fully silent stream, not the expected chat duration.
+# httpx applies this as a per-read gap, not a total duration: the BFF's
+# SSE keepalive pings (15s) keep reads flowing while a CPU-served model
+# thinks for minutes, so this is a ceiling over a fully silent stream.
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 900.0
 
 

@@ -30,10 +30,8 @@ from noka_pipeline.definition import PIPELINE_DISPLAY_NAME
 def trigger(host: str, token: str, namespace: str, params: dict, run_name: str) -> dict:
     """Submit one run; returns the run's id and resource references."""
     client = Client(host=host, existing_token=token, verify_ssl=False)
-    # get_pipeline_id filters on the pipeline's DISPLAY name (not the CR
-    # name) and, without namespace=, only searches SHARED pipelines — the
-    # chart's Pipeline CR is namespaced, so the namespace must be passed
-    # or the lookup silently misses it.
+    # get_pipeline_id filters on display name and, without namespace=,
+    # searches only shared pipelines — the namespaced CR needs the namespace.
     pipeline_id = client.get_pipeline_id(PIPELINE_DISPLAY_NAME, namespace=namespace)
     if not pipeline_id:
         raise SystemExit(
@@ -42,10 +40,9 @@ def trigger(host: str, token: str, namespace: str, params: dict, run_name: str) 
             " pipelines.enabled (chart/templates/pipeline.yaml applies the"
             " compiled PipelineVersion)?"
         )
-    # No namespace on the create call: the DSPA's KFP backend predates
-    # Run.namespace (400 "unknown field"), and the run's execution
-    # namespace is the DSPA's own regardless — the field only picks the
-    # default experiment, which the shared Default serves fine.
+    # No namespace on the create call: the DSPA backend rejects
+    # Run.namespace (400 "unknown field"); the run executes in the
+    # DSPA's own namespace regardless.
     run = client.run_pipeline(
         pipeline_id=pipeline_id,
         job_name=run_name,

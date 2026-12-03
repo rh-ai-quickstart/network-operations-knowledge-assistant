@@ -101,8 +101,7 @@ def test_caching_disabled_on_every_step(compiled):
     tasks = compiled["ir"]["components"]["comp-exit-handler-1"]["dag"]["tasks"]
     tasks["eval-endpoints-down"] = compiled["ir"]["root"]["dag"]["tasks"]["eval-endpoints-down"]
     for name, task in tasks.items():
-        # enableCache false serializes as an absent key (proto default);
-        # true is explicit. Assert the explicit-true flag is never set.
+        # enableCache=false serializes as an absent key (proto default).
         assert task.get("cachingOptions", {}).get("enableCache") is not True, name
 
 
@@ -121,8 +120,7 @@ def test_train_step_receives_the_checkpoint_and_hyperparameters(compiled):
     container = container_of(compiled["ir"], "osft-train")
     args = [str(arg) for arg in container["args"]]
     assert "--base-model" in args and BASE_MODEL in args
-    # Hyperparameters are pipeline parameters, resolved from the run's
-    # inputs, not baked.
+    # Hyperparameters resolve from the run's inputs, not baked.
     assert any("inputs.parameters" in arg for arg in args)
     assert container["image"] == "registry/noka-bootstrap:tag"
 
@@ -181,7 +179,6 @@ def test_secrets_and_volumes(compiled):
     assert promote["secretAsEnv"][0]["secretName"] == "s4-credentials"
     evals = platform["exec-evals"]
     assert evals["configMapAsVolume"][0]["configMapName"] == "noka-pipeline-service-ca"
-    # Default config has no HF token secret mounted.
     assert all(s["secretName"] != "hf-token" for s in evals.get("secretAsEnv", []))
 
 

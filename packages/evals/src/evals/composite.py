@@ -116,7 +116,6 @@ def _judge_block(
     judge_block = {"thresholds": thresholds}
     for name in JUDGE_GATING_METRICS:
         judge_block[name] = judge_scores[name]
-    # Contrast is optional on read: report it when present, never gate on it.
     if "contrast" in judge_scores:
         judge_block["contrast"] = judge_scores["contrast"]
     passed = all(judge_scores[name] >= thresholds[name] for name in JUDGE_GATING_METRICS)
@@ -184,11 +183,9 @@ def load_ragas_scores(results_path: str) -> dict[str, float]:
             continue
         scores[name] = as_finite_score(results[name], f"ragas metric {name}")
     if not scores:
-        # Empty must be an error, not a silent {}: evals-mlflow-log would
-        # otherwise log a run with no RAGAS metrics and exit 0, and the
-        # failure would first surface two stages later at evals-gate as an
-        # MLflow-pointing "no RAGAS scores" that hides the real cause
-        # (missing/renamed keys in ragas.json).
+        # Error here, not a silent {}: otherwise the failure surfaces two
+        # stages later at evals-gate as an MLflow-pointing error hiding
+        # the real cause (missing/renamed keys in ragas.json).
         raise ValueError("ragas results contain no metrics — no scores were produced")
     return scores
 
@@ -207,7 +204,6 @@ def load_judge_scores(results_path: str) -> dict[str, float]:
                 "produce a complete result (keys: " + f"{sorted(results)})"
             )
         scores[name] = as_finite_score(results[name], f"judge metric {name}")
-    # Contrast is report-only: carry it through when present, ignore absence.
     if results.get("contrast") is not None:
         scores["contrast"] = as_finite_score(results["contrast"], "judge metric contrast")
     return scores

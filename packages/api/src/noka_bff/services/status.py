@@ -29,11 +29,9 @@ SERVICE_GUARDRAILS = "guardrails"
 MLFLOW_HEALTH_PATH = "/mlflow/health"
 
 # TLS verification is relaxed for probes only: cluster-internal services use
-# self-signed certificates (e.g. the platform MLflow), and the probe just
-# checks reachability, never transfers application data.
+# self-signed certificates, and the probe just checks reachability.
 PROBE_TLS_VERIFY = False
-# A health endpoint answering 4xx is not healthy: 404/401/403 mean the probe
-# hit the wrong path or lost access, which must not read as "up".
+# A health endpoint answering 4xx is not healthy (wrong path or lost access).
 HTTP_UNHEALTHY_THRESHOLD = 400
 DETAIL_MAX_LENGTH = 120
 
@@ -86,8 +84,6 @@ async def _probe_guardrails(settings, guardrails) -> dict:
     latency_ms = round((time.monotonic() - started) * 1000)
     if healthy:
         return _entry(SERVICE_GUARDRAILS, STATUS_UP, latency_ms, "canary check passed")
-    # Surface the failure cause (unreachable vs non-200 vs blocked canary)
-    # so the UI status view distinguishes an outage from broken rails.
     return _entry(SERVICE_GUARDRAILS, STATUS_DOWN, latency_ms, f"canary check failed: {reason}")
 
 

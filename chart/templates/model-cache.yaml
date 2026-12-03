@@ -1,15 +1,11 @@
 {{- if index .Values "llm-service" "enabled" }}
-{{- /* Persistent HuggingFace download cache for the vLLM predictor
-       (real serving paths: CPU default and GPU). The subchart's
-       vllm-home volume is an emptyDir, so
-       without this PVC every predictor restart would re-download the
-       ~13GB model from HuggingFace. The predictor's model args append
-       --download-dir /model-cache (argparse last-wins over the
-       ServingRuntime's /vllm/model). The model-sync hook deliberately
-       does NOT mount this volume (see model-sync.yaml) — it fetches its
-       own snapshot from HuggingFace into scratch space. Restoring from
-       S4 is manual (RWO volume races a running predictor) — see README.
-       Never garbage-collected with the release. */}}
+{{- /* Persistent HuggingFace cache for the vLLM predictor: the
+       subchart's vllm-home volume is an emptyDir, so without this PVC
+       every restart re-downloads the ~13GB model. The predictor appends
+       --download-dir /model-cache (argparse last-wins). The model-sync
+       hook deliberately does NOT mount it (see model-sync.yaml); S4
+       restore is manual (RWO races a running predictor) — see README.
+       Kept on uninstall. */}}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

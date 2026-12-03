@@ -130,8 +130,7 @@ def test_plan_rejects_invalid_step_percents():
 
 
 def test_plan_rejects_a_ramp_that_cuts_canary_traffic_back():
-    # Each percent is in range and the ramp ends at 100, but 25 after 100
-    # would cut the canary traffic back mid-roll.
+    # In range and ends at 100, but 25 after 100 cuts traffic back mid-roll.
     with pytest.raises(CanaryPlanError, match="only raise the percent"):
         canary_rollout_plan(MODEL_SOURCE, SERVED_NAME, steps=(50, 100, 25, 100))
 

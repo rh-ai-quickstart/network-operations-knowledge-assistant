@@ -25,9 +25,8 @@ async def ready(request: Request) -> dict:
     checks = {
         "ogx": bool(settings.ogx_base_url),
         "model": bool(settings.ogx_model),
-        # Configured either by explicit id or by name (the seed job
-        # creates the store and OGX assigns the id; the BFF resolves it
-        # by name at runtime).
+        # Configured by explicit id or by name; the BFF resolves the id
+        # by name at runtime.
         "vector-store": settings.vector_store_configured,
     }
     return {"status": "ready", "checks": checks}

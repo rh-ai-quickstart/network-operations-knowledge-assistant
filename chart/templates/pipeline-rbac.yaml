@@ -1,18 +1,11 @@
 {{- if and .Values.pipelines.enabled .Values.pipelines.rbac.create }}
-# RBAC for the pipeline RUN PODS (APPENG-7105). DSPO runs every workflow
-# under its own service account `pipeline-runner-<pipelines.name>` (the
-# operator ships a Role for it covering secrets/configmaps/PVCs only).
-# The fine-tuning chain's steps need more: launch-trainjob applies and
-# polls TrainJobs, eval-endpoints applies/polls/deletes
-# InferenceServices, Deployments, and Services, and the evals + promote
-# steps talk to the platform MLflow (kubernetes-auth: the
-# mlflow-operator-mlflow-edit ClusterRole, same binding the mlflow-client
-# ServiceAccount carries — see templates/mlflow-rbac.yaml).
-#
-# pipelines.rbac.create=false expects these pre-provisioned out-of-band,
-# the same escape hatch mlflow.rbac.create gives the nightly CI
-# namespace (whose namespace-admin token cannot create the
-# ClusterRole-referencing RoleBinding — RBAC escalation check).
+# RBAC for the pipeline RUN PODS. DSPO runs every workflow under its own
+# `pipeline-runner-<pipelines.name>` service account (the operator's Role
+# covers secrets/configmaps/PVCs only); the chain's steps need more:
+# TrainJobs, InferenceServices, Deployments, Services, and platform-MLflow
+# access (see templates/mlflow-rbac.yaml).
+# pipelines.rbac.create=false expects these pre-provisioned out-of-band
+# (same escape hatch as mlflow.rbac.create).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -83,10 +76,8 @@ subjects:
     name: pipeline-runner-{{ .Values.pipelines.name }}
     namespace: {{ .Release.Namespace }}
 ---
-# Platform-MLflow edit for the run pods: evals logs the gating run and
-# promote registers the checkpoint (mlflow.kubeflow.org experiments,
-# registeredmodels). Bound to the same operator ClusterRole the
-# mlflow-client ServiceAccount uses.
+# Platform-MLflow edit for the run pods: evals logs the gating run,
+# promote registers the checkpoint.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -118,10 +109,9 @@ subjects:
     name: pipeline-runner-{{ .Values.pipelines.name }}
     namespace: {{ .Release.Namespace }}
 ---
-# Registry READS: same permission-filtered-search caveat as the
-# mlflow-client Role in templates/mlflow-rbac.yaml — without read verbs
-# on registeredmodels the search endpoints return empty lists and
-# promote's re-registration check would silently re-register every run.
+# Registry READS: same caveat as templates/mlflow-rbac.yaml — without
+# read verbs the search endpoints return empty lists and promote's
+# re-registration check would silently re-register every run.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

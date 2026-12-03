@@ -1,22 +1,14 @@
-{{/* Application image reference: "<registry>/<image>:<tag>".
-      Pass the component values dict (must define .image; .imageTag is
-      optional and overrides global.imageTag), e.g.
-      include "noka.image" (dict "root" . "component" .Values.bff) */}}
+{{/* Image reference "<registry>/<image>:<tag>"; pass the component values
+      dict (must define .image; optional .imageTag overrides global.imageTag). */}}
 {{- define "noka.image" -}}
 {{- $component := .component -}}
 {{- printf "%s/%s:%s" .root.Values.global.imageRegistry $component.image ($component.imageTag | default .root.Values.global.imageTag) -}}
 {{- end -}}
 
-{{/* DNS-facing resource name for a chart-rendered component: the five
-      Services (bff, ui, llama-server, guardrails, sdg-teacher), the UI
-      Route, and the config objects that must travel with them (the UI
-      nginx ConfigMap). Renders "<release>-<name>" when
-      global.prefixedServiceNames is true, the bare short name otherwise
-      (the default — existing deployments keep working). Every in-chart
-      reference to these Services (env URLs, nginx upstream, OGX
-      moderation endpoint) renders through this helper, so flipping the
-      toggle renames the Services and their consumers in one render.
-      Pass e.g. include "noka.serviceName" (dict "root" . "name" "bff") */}}
+{{/* DNS-facing name for the chart's Services/Route/config objects:
+      "<release>-<name>" when global.prefixedServiceNames, bare short
+      name otherwise. All in-chart references render through this helper,
+      so the toggle renames Services and consumers in one render. */}}
 {{- define "noka.serviceName" -}}
 {{- if .root.Values.global.prefixedServiceNames -}}
 {{- printf "%s-%s" .root.Release.Name .name -}}
@@ -25,16 +17,10 @@
 {{- end -}}
 {{- end -}}
 
-{{/* Rewrite the default in-cluster service URLs embedded in a string
-      (values-held URLs, the UI nginx conf, the compiled pipeline
-      manifest) to their release-prefixed forms. No-op unless
-      global.prefixedServiceNames; a URL pointing anywhere else (custom
-      host, external endpoint) passes through untouched — the rewrite
-      only matches the chart's own hosts, with or without a port
-      ("http://<service>:" and "http://<service>/"; a bare
-      "http://<service>" with neither port nor path passes through). Pass
-      e.g.
-      include "noka.rewriteServiceUrls" (dict "root" . "url" $someUrl) */}}
+{{/* Rewrite the chart's own in-cluster service URLs in a string to their
+      release-prefixed forms. No-op unless global.prefixedServiceNames;
+      other hosts pass through untouched (only "http://<service>:" and
+      "http://<service>/" match — a bare host with neither is left alone). */}}
 {{- define "noka.rewriteServiceUrls" -}}
 {{- $url := .url -}}
 {{- if .root.Values.global.prefixedServiceNames -}}
@@ -46,74 +32,56 @@
 {{- $url -}}
 {{- end -}}
 
-{{/* True when the cpu-dev (llama-server) path resolves its GGUF through
-      the platform MLflow model registry (serving.cpu.modelRegistry; needs
-      mlflow.enabled — the registry is the platform MLflow service).
-      Emits "true" or empty (never the string "false", which if would
-      treat as truthy). */}}
+{{/* True when the cpu-dev path resolves its GGUF through the platform
+      MLflow registry. Emits "true" or empty (never "false", which if
+      would treat as truthy). */}}
 {{- define "noka.cpuModelRegistry" -}}
 {{- if and (eq .Values.serving.device "cpu-dev") .Values.mlflow.enabled .Values.serving.cpu.modelRegistry.enabled -}}
 true
 {{- end -}}
 {{- end -}}
 
-{{/* Short name of the served model: the last path segment of
-      serving.modelId (openai/gpt-oss-20b -> gpt-oss-20b). Feeds the
-      MLflow registry name, the cpu-dev GGUF paths, and the guardrails
-      check model. CONSTRAINT, not derivation: the llm-service
-      predictor Service is named after the llm-service.models MAP KEY
-      (an operator-maintained value this helper does not control), so a
-      model swap requires the map key to equal this short name and the
-      entry's id to equal serving.modelId — otherwise the URLs derived
-      here point at a Service the swap does not render (the
-      ogx-run-config model-swap guard catches the mismatch at render
-      time). */}}
+{{/* Short name of the served model: last path segment of
+      serving.modelId. CONSTRAINT: the llm-service predictor Service is
+      named after the llm-service.models MAP KEY (operator-maintained),
+      so a model swap requires key == this short name and the entry's
+      id == serving.modelId — the ogx-run-config guard catches mismatches. */}}
 {{- define "noka.modelName" -}}
 {{- base .Values.serving.modelId -}}
 {{- end -}}
 
-{{/* True when the model-sync hook has a served model to stage (APPENG-7114):
-      the llm-service paths (cpu/gpu — serving.modelId is always served) or
-      the cpu-dev path with a registry-resolved GGUF plus the
-      serving.cpu.modelUrl it is staged from. A cpu-dev deploy without
-      modelUrl has nothing to stage (the GGUF must already be in the
-      registry/S4). Emits "true" or empty. */}}
+{{/* True when the model-sync hook has a model to stage: the llm-service
+      paths, or cpu-dev with a registry-resolved GGUF plus modelUrl. A
+      cpu-dev deploy without modelUrl has nothing to stage. */}}
 {{- define "noka.modelSync" -}}
 {{- if or (index .Values "llm-service" "enabled") (and (include "noka.cpuModelRegistry" .) .Values.serving.cpu.modelUrl) -}}
 true
 {{- end -}}
 {{- end -}}
 
-{{/* Predictor Service name the real serving paths (cpu/gpu) target: the
-      llm-service subchart names it "<map-key>-vllm" from the
-      llm-service.models map key. That key is operator-maintained — NOT
-      derived from serving.modelId — so this helper is correct only
-      while the convention "map key = serving.modelId's short name" is
-      kept; a violation is caught at render time by the ogx-run-config
-      model-swap guard (the URL would name a predictor that does not
-      exist). */}}
+{{/* Predictor Service name the cpu/gpu paths target: the llm-service
+      subchart names it "<map-key>-vllm". Correct only while the map key
+      equals serving.modelId's short name; violations are caught by the
+      ogx-run-config model-swap guard. */}}
 {{- define "noka.predictorService" -}}
 {{- printf "%s-vllm" (include "noka.modelName" .) -}}
 {{- end -}}
 
-{{/* BFF model health URL: bff.modelHealthUrl when set (values-dev.yaml
-      repoints it at llama-server), else the vLLM predictor /health
-      derived from serving.modelId. */}}
+{{/* BFF model health URL: bff.modelHealthUrl when set, else the vLLM
+      predictor /health derived from serving.modelId. */}}
 {{- define "noka.modelHealthUrl" -}}
 {{- .Values.bff.modelHealthUrl | default (printf "http://%s:80/health" (include "noka.predictorService" .)) -}}
 {{- end -}}
 
-{{/* Effective cpu-dev GGUF path (shared models volume): the
-      serving.cpu.modelPath value, or /artifacts/models/<name>.gguf
-      derived from serving.modelId when unset. The path must stay under
-      /artifacts — that is the only mounted volume. */}}
+{{/* Effective cpu-dev GGUF path (shared models volume): serving.cpu.
+      modelPath, or /artifacts/models/<name>.gguf derived from
+      serving.modelId. Must stay under /artifacts (only mounted volume). */}}
 {{- define "noka.cpuModelPath" -}}
 {{- .Values.serving.cpu.modelPath | default (printf "/artifacts/models/%s.gguf" (include "noka.modelName" .)) -}}
 {{- end -}}
 
-{{/* S4 (S3-compatible) client env shared by the bootstrap, seed, and
-      model-sync jobs and the OSFT TrainJob: endpoint, transport,
-      bucket, and credentials. */}}
+{{/* S4 client env (endpoint, bucket, credentials) shared by the jobs
+      and the OSFT TrainJob. */}}
 {{- define "noka.s4Env" -}}
 - name: S4_ENDPOINT
   value: http://s4:7480

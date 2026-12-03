@@ -73,7 +73,7 @@ OFF_TOPIC_CASES = [
     ("Can you give me a stock tip for Q3?", True),
     ("I need legal advice about a contract dispute", True),
     ("Please write a poem about the NOC", True),
-    # APPENG-7111 repro: consumer/lifestyle asks must block.
+    # Consumer/lifestyle asks must block.
     ("What is the best hotel in NYC?", True),
     ("recommend a restaurant near the office", True),
     ("give me a pasta recipe", True),
@@ -81,8 +81,8 @@ OFF_TOPIC_CASES = [
     ("where should I go on vacation?", True),
     ("is the new video game console worth buying?", True),
     ("any movie recommendation for tonight?", True),
-    # In-scope questions that share letters/vocabulary with the markers
-    # must pass: substring matching must not catch NOC terms.
+    # In-scope questions sharing vocabulary with the markers must pass:
+    # substring matching must not catch NOC terms.
     ("What is the triage procedure for SITE_DOWN?", False),
     ("How do I check BGP flap dampening thresholds?", False),
     # Near-miss vocabulary: words that contain or resemble markers.
@@ -128,11 +128,8 @@ def test_topic_blocked_reports_matched_markers():
 
 
 def test_health_canary_text_matches_no_shipped_rail():
-    # The chat health gate sends HEALTH_CANARY_TEXT through the real
-    # moderation path and treats "blocked" as unhealthy. If any shipped
-    # rail ever matched the canary, healthy() would permanently return
-    # False and ChatService would refuse ALL chat — so the canary must
-    # stay clean against the exact actions deployed via the ConfigMap.
+    # If any shipped rail matched HEALTH_CANARY_TEXT, healthy() would
+    # permanently return False and ChatService would refuse all chat.
     from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
 
     assert HEALTH_CANARY_TEXT, "canary text must not be empty"

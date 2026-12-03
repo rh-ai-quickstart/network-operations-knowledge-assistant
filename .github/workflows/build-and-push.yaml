@@ -1,21 +1,7 @@
-# Self-contained image publishing: builds all five application images
-# with the Makefile CI contract (version / build-all-images /
-# push-all-images, REGISTRY + VERSION variables) and tags them with the
-# chart appVersion, the commit SHA, and latest/dev. The osft-trainer
-# image (huge torch base, only the fine-tuning TrainJob needs it) is
-# published by a separate path-filtered job so untouched pushes skip it.
-#
-# Make target contract (resolved from this repo's Makefile):
-#   - `make version`            → prints the chart appVersion
-#   - `make build-all-images`   → builds noka-bff, noka-ui, noka-bootstrap,
-#                                 noka-llama-server, noka-evals at
-#                                 REGISTRY:VERSION
-#   - `make push-all-images`    → pushes the same five repositories
-#   - `make build-osft-images`  → builds noka-osft-trainer at REGISTRY:VERSION
-#   - `make push-osft-images`   → pushes noka-osft-trainer
-# No `build-push-images-needed` target exists in this Makefile, so the
-# five application images are always built and published on push to
-# main/dev; the trainer job applies its own path filter.
+# Builds the five application images via the Makefile CI contract
+# (REGISTRY + VERSION, `make version` / build-all-images / push-all-images)
+# and tags them with the chart appVersion, the commit SHA, and latest/dev.
+# The osft-trainer image is published by a separate path-filtered job below.
 name: Build and push images
 
 on:
@@ -61,9 +47,8 @@ jobs:
     if: github.repository_owner == 'rh-ai-quickstart' && github.event.repository.fork == false
     runs-on: ubuntu-latest
     outputs:
-      # Tag list shared with build-and-push-osft so both jobs publish
-      # under identical tags. Always computed (cheap), even when the
-      # five-image build itself is skipped.
+      # Tag list shared with build-and-push-osft; always computed so the
+      # osft job gets identical tags even when this build is skipped.
       versions: ${{ steps.version.outputs.versions }}
     steps:
       - name: Checkout
@@ -105,9 +90,8 @@ jobs:
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Always runs (not gated on image-check) so the derived tags are
-      # available as a job output for the osft-trainer job even when the
-      # five-image build is skipped.
+      # Always runs (not gated on image-check) so the osft-trainer job
+      # gets the tags even when this build is skipped.
       - name: Extract image tags
         id: version
         env:
@@ -153,8 +137,7 @@ jobs:
           username: ${{ secrets.QUAY_USERNAME }}
           password: ${{ secrets.QUAY_PASSWORD }}
 
-      # No uv/pnpm setup: all five images build from self-contained
-      # Containerfiles (toolchains are installed inside the images).
+      # No uv/pnpm setup: images build from self-contained Containerfiles.
       - name: Build all images
         if: steps.image-check.outputs.needed == 'true'
         run: |
@@ -181,11 +164,10 @@ jobs:
             done
           done
 
-  # OSFT trainer image (GAP-12): the torch image is huge and only the
-  # fine-tuning TrainJob (chart: osft.enabled) needs it, so it is built
-  # and pushed only when the training path changed. Independent of the
-  # five-image job (always() — one image failing must not block the
-  # other), but reuses its derived tags via needs.
+  # Huge torch base, only the fine-tuning TrainJob needs it — built and
+  # pushed only when the training path changed. Independent of the
+  # five-image job (always() — one failing must not block the other),
+  # reusing its derived tags via needs.
   build-and-push-osft:
     needs: build-and-push
     if: always() && github.repository_owner == 'rh-ai-quickstart' && github.event.repository.fork == false && needs.build-and-push.outputs.versions != ''
@@ -213,9 +195,9 @@ jobs:
             echo "needed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # The training path: the trainer package, the pipeline package,
-          # the chart's training wiring (pipeline manifest, TrainJob/DSPA/
-          # SDG templates, values, appVersion), and the build contract.
+          # The training path: trainer/pipeline packages, the chart's
+          # training wiring (manifest, TrainJob/DSPA/SDG templates, values,
+          # appVersion), and the build contract.
           PATTERN='^(packages/osft-trainer/|packages/pipeline/|chart/files/pipeline-manifest\.yaml|chart/templates/(osft-|pipeline|dspa|sdg)|chart/values[^/]*\.yaml|chart/Chart\.yaml|Makefile)'
           if git diff --name-only "${BASE_SHA}" "${GITHUB_SHA}" | grep -Eq "${PATTERN}"; then
             echo "Training path changed; building the trainer image."
@@ -237,8 +219,7 @@ jobs:
           username: ${{ secrets.QUAY_USERNAME }}
           password: ${{ secrets.QUAY_PASSWORD }}
 
-      # No uv/pnpm setup: the image builds from its self-contained
-      # Containerfile (the training toolchain is installed inside).
+      # No uv/pnpm setup: the image builds from a self-contained Containerfile.
       - name: Build trainer image
         if: steps.osft-check.outputs.needed == 'true'
         run: |

@@ -34,16 +34,15 @@ by live traffic.
 
 from dataclasses import dataclass
 
-# POC step-5 5.4: the canary ramp a new model version walks — 10% of the
-# traffic first, raised through 25/50, and 100 retiring the old version.
+# The canary ramp: 10% of traffic first, raised through 25/50; 100
+# retires the old version.
 CANARY_RAMP_STEPS: tuple[int, ...] = (10, 25, 50, 100)
 
 FULL_TRAFFIC_PERCENT = 100
 
-# Flags predictor_model_args builds itself from new_model_source /
-# served_model_name. vLLM's argparse is last-wins (the chart relies on
-# this), so a copy in extra_args would silently override the validated
-# model identity — the plan would record one model and serve another.
+# Built from new_model_source/served_model_name: vLLM's argparse is
+# last-wins, so a copy in extra_args would silently override the model
+# identity.
 RESERVED_MODEL_ARGS = frozenset({"--model", "--served-model-name"})
 
 

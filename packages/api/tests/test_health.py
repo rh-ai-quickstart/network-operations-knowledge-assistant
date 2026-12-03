@@ -98,8 +98,8 @@ def test_app_lifespan_closes_guardrails_when_ogx_close_fails():
     app.state.ogx.aclose = failing_ogx_aclose
     app.state.guardrails.aclose = tracked_guardrails_aclose
 
-    # The OGX close error propagates out of the lifespan — that is fine,
-    # shutdown is already best-effort — but guardrails must still close.
+    # The OGX close error propagates (shutdown is best-effort), but
+    # guardrails must still close.
     with pytest.raises(RuntimeError, match="ogx pool close failed"):
         with TestClient(app):
             pass  # exiting runs the lifespan shutdown

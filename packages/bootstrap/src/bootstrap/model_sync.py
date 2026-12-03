@@ -35,16 +35,13 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_ID = "openai/gpt-oss-20b"
 DEFAULT_SCRATCH_DIR = "/scratch"
-# gpt-oss repos ship TWO full-weight duplicates on top of the ~13.8GB of
-# MXFP4 safetensors that vLLM actually reads: original/ (full-precision
-# BF16, ~13GB) and metal/model.bin (Apple Metal, ~13GB). The full ~27.5GB
-# repo overflows both the sync pod's 20Gi ephemeral-storage limit and the
-# S4 volume — so both duplicates are excluded.
+# gpt-oss repos carry two full-weight duplicates (original/ BF16,
+# metal/model.bin) on top of the MXFP4 safetensors vLLM reads; the full
+# repo overflows the sync pod's ephemeral-storage limit and the S4 volume.
 IGNORE_PATTERNS = ("original/*", "metal/*")
-# Zero-byte completion marker written after the last snapshot file; on
-# the snapshot path its presence is the "already staged" signal, so a
-# job that died mid-upload re-uploads instead of leaving a partial
-# copy behind (single-file mode checks the staged object itself).
+# Written after the last snapshot file; its presence is the "already
+# staged" signal, so a job that died mid-upload re-uploads instead of
+# leaving a partial copy (single-file mode checks the object itself).
 COMPLETE_MARKER = "_complete"
 
 
@@ -179,10 +176,8 @@ def sync_single_file_model(
             raise ModelSyncError(f"download of {model_url} failed: {error}") from error
         if not destination.is_file():
             raise ModelSyncError(f"download produced no file at {destination}")
-        # A stale completion marker (its object deleted underneath it,
-        # e.g. the modelUrl filename changed under the same registry
-        # name) would make upload_snapshot a no-op — clear it so the
-        # re-upload runs.
+        # A stale marker (modelUrl filename changed under the same
+        # registry name) would make upload_snapshot a no-op.
         client.delete_object(Bucket=settings.bucket, Key=f"{prefix}/{COMPLETE_MARKER}")
         upload_snapshot(client, settings.bucket, prefix, stage_dir)
     _register_mlflow(name, source)

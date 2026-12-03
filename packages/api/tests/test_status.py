@@ -71,8 +71,7 @@ def test_status_treats_http_500_as_down(client):
 @respx.mock
 def test_status_mlflow_probes_the_mlflow_health_path(client):
     # The RHOAI platform MLflow 404s at the tracking URL root; only
-    # <base>/mlflow/health answers 200. The probe must use the health path
-    # (a root mock returning 404 proves the root is not what was probed).
+    # <base>/mlflow/health answers 200.
     client.app.state.settings.mlflow_base_url = "http://mlflow-test:8443"
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
@@ -90,7 +89,6 @@ def test_status_mlflow_probes_the_mlflow_health_path(client):
 
 @respx.mock
 def test_status_mlflow_404_is_down(client):
-    # Regression: a 404 from a health endpoint must read as down, not up.
     client.app.state.settings.mlflow_base_url = "http://mlflow-test:8443"
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
@@ -121,8 +119,8 @@ def test_status_mlflow_unconfigured_is_unknown(client):
 
 @respx.mock
 def test_status_probes_guardrails_when_enabled(client):
-    # The status probe uses the canary check (POST /v1/checks), not bare
-    # liveness: /healthz stays green while every check fails.
+    # The probe uses the canary check, not liveness: /healthz stays green
+    # while every check fails.
     client.app.state.settings.guardrails_enabled = True
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
@@ -151,15 +149,13 @@ def test_status_reports_guardrails_down_as_degraded(client):
 
     guardrails = service_entry(body, "guardrails")
     assert guardrails["status"] == "down"
-    # The failure cause is surfaced, not just "canary check failed".
     assert "refused" in guardrails["detail"]
     assert "guardrails" in body["unavailable"]
 
 
 @respx.mock
 def test_status_reports_guardrails_down_when_canary_rejected(client):
-    # Unknown config id: /healthz would answer 200, but every check 422s —
-    # the canary-based probe must read that as down.
+    # Unknown config id: /healthz stays 200 while every check 422s.
     client.app.state.settings.guardrails_enabled = True
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
@@ -179,8 +175,7 @@ def test_status_reports_guardrails_down_when_canary_rejected(client):
 
 @respx.mock
 def test_status_names_the_rail_when_canary_blocked(client):
-    # A canary that gets BLOCKED means the rails are misconfigured — the
-    # probe must say which rail fired, not just "failed".
+    # A blocked canary means misconfigured rails — name the rail that fired.
     client.app.state.settings.guardrails_enabled = True
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
@@ -199,9 +194,8 @@ def test_status_names_the_rail_when_canary_blocked(client):
 
 @respx.mock
 def test_status_reports_guardrails_down_on_invalid_payload(client):
-    # HTTP 200 with a body that is not a check verdict: the fourth
-    # healthy() cause. A ValueError escaping here would turn /api/status
-    # into a 500 instead of a "down" entry.
+    # HTTP 200 with a body that is not a check verdict must read as
+    # down, not a 500.
     client.app.state.settings.guardrails_enabled = True
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
@@ -220,12 +214,6 @@ def test_status_reports_guardrails_down_on_invalid_payload(client):
 
 @respx.mock
 def test_status_reports_guardrails_down_on_non_string_rail(client):
-    # APPENG-7113: a blocked verdict whose rail is unhashable (e.g. a
-    # list) used to raise TypeError from the categories dict construction
-    # — not a ValueError, so it escaped the fail-closed wrapping in
-    # check_text() and turned /api/status into a 500 via asyncio.gather.
-    # The rail must be type-validated into the same "invalid payload →
-    # down entry" envelope.
     client.app.state.settings.guardrails_enabled = True
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
@@ -244,12 +232,6 @@ def test_status_reports_guardrails_down_on_non_string_rail(client):
 
 @respx.mock
 def test_status_reports_guardrails_down_on_unrecognized_status(client):
-    # APPENG-7132: a canary answering a status outside the documented
-    # passed/modified/blocked set (e.g. "error" from a failed rail
-    # execution) means the verdict cannot be trusted. Treating it as
-    # "passed" would report guardrails up while content streams
-    # unmoderated, so the unknown status must land in the same "invalid
-    # payload → down entry" envelope — with the offending value named.
     client.app.state.settings.guardrails_enabled = True
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)

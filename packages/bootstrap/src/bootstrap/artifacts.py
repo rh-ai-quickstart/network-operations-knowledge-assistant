@@ -31,21 +31,17 @@ from bootstrap.s4 import S4Settings, file_md5_etag, remote_etag, s4_client
 logger = logging.getLogger(__name__)
 
 # S3 key -> default local destination (relative to ARTIFACTS_DIR).
-# Every entry must have an in-cluster consumer: the served GGUF is read by
-# llama-server off the shared models volume. sdg/sdg_output.jsonl (SDG
-# notebook output, consumed by the GPU-path TrainJob) and the eval
-# questions (CI reads the fixtures shipped in packages/evals) have none —
-# do not re-add them.
+# Every entry must have an in-cluster consumer — the SDG output (GPU-path
+# TrainJob) and eval questions (CI fixtures) do not; do not re-add them.
 DEFAULT_ARTIFACTS = {
     "models/gpt-oss-20b.gguf": "models/gpt-oss-20b.gguf",
 }
-# The served-model entry of DEFAULT_ARTIFACTS. In registry mode its S3
-# location comes from the registered version's source instead, and the
-# key doubles as the staging location on a fresh cluster.
+# In registry mode the S3 location comes from the registered version's
+# source instead; the key doubles as the staging location on a fresh
+# cluster.
 SERVED_MODEL_KEY = "models/gpt-oss-20b.gguf"
-# Where the served GGUF lands, relative to ARTIFACTS_DIR — the chart sets
-# this from serving.cpu.modelPath so a changed model (make deploy
-# MODEL_URL=.../other.gguf) relocates both the file and its S3 key.
+# The chart sets this from serving.cpu.modelPath, so a changed MODEL_URL
+# relocates both the file and its S3 key.
 SERVED_MODEL_PATH_ENV = "SERVED_MODEL_PATH"
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 
@@ -80,14 +76,9 @@ def fetch_artifacts(
     version_registerer = version_registerer or register_model_version
 
     results: dict[str, str] = {}
-    # The served model is optional in the caller's map (None when absent).
     model_destination = artifacts.pop(SERVED_MODEL_KEY, None)
     registry_name = os.environ.get("MLFLOW_MODEL_NAME", "")
     if registry_name:
-        # Registry mode: the destination follows the chart's
-        # serving.cpu.modelPath (SERVED_MODEL_PATH env) so a changed
-        # MODEL_URL lands the file where llama-server looks, and the
-        # staging S3 key follows the destination's filename.
         destination_rel = _served_model_destination(model_destination)
         model_key = _model_s3_key(destination_rel)
         destination = artifacts_dir / destination_rel
@@ -103,8 +94,7 @@ def fetch_artifacts(
         )
         results[model_uri] = str(destination)
     elif model_destination is not None:
-        # Legacy path: the map's key IS the S3 source — fetch the model
-        # from S4 only when asked to, under the given key.
+        # Legacy path: the map's key is the S3 source.
         artifacts[SERVED_MODEL_KEY] = model_destination
 
     for key, relative_path in sorted(artifacts.items()):

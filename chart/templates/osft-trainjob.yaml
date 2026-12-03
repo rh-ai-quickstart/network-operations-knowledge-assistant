@@ -1,42 +1,26 @@
 {{- if and .Values.osft.enabled .Values.osft.trainJob.enabled }}
-{{- /* Render-time guard: --base-model falls back through
-       osft.baseModel to serving.modelId, and both blank would render
-       "--base-model=" (empty) — the trainer then fails later, inside
-       the cluster, after the Job has been created. Fail the render
-       instead, the same way the pipeline compile path does
-       (packages/pipeline compile.py raises SystemExit when neither
-       osft.baseModel nor serving.modelId is set). */}}
+{{- /* Render-time guard: both blank would render "--base-model=" and
+       the trainer would fail later, inside the cluster — fail the
+       render instead (the pipeline compile path does the same). */}}
 {{- if not (.Values.osft.baseModel | default .Values.serving.modelId) }}
 {{- fail "osft: --base-model would render empty — set osft.baseModel or serving.modelId" }}
 {{- end }}
-{{- /* In-cluster OSFT fine-tuning (GAP-12): TrainJob handled by the Red
-       Hat Training Operator (must be installed cluster-side; the Kind CI
-       cluster has neither the operator nor GPUs, hence disabled by
-       default — `helm template --set osft.enabled=true` renders the path).
+{{- /* In-cluster OSFT fine-tuning: TrainJob handled by the Red Hat
+       Training Operator (must be installed cluster-side; Kind CI has
+       neither the operator nor GPUs — `helm template --set
+       osft.enabled=true` renders the path). The trainer pulls the SDG
+       data from S4, downloads the base model into scratch (no PVCs —
+       the Multi-Attach trap, see model-sync.yaml), and uploads the
+       checkpoint to the raw S4 prefix before exit. Promotion to the
+       serving prefix stays gate-controlled; this job never serves.
 
-       The trainer container (packages/osft-trainer, python -m
-       noka_osft.train) pulls the SDG training data straight from S4 and
-       downloads the base-model snapshot from HuggingFace into scratch
-       (HF_HOME=/scratch/hf, baked into the image) — no PVCs: the
-       model-cache PVC is RWO with node affinity (see model-sync.yaml for
-       the Multi-Attach trap), and the trained checkpoint is uploaded to
-       the raw S4 prefix (osft.checkpointS3Prefix) before the pod exits.
-       Promotion to the serving prefix stays gate-controlled
-       (packages/bootstrap checkpoint_sync): this job never serves.
+       The trainer spec is FLAT (anything beyond
+       image/command/args/env/resourcesPerNode is pruned by the API
+       server); pod-level concerns live in the TrainingRuntime.
 
-       The trainer spec is FLAT (trainer.kubeflow.org/v1alpha1 CRD:
-       image/command/args/env/resourcesPerNode, plus numNodes and
-       numProcPerNode for distributed setups — anything else is
-       silently pruned by the API server); pod-level concerns (volumes,
-       imagePullPolicy) live in the chart-owned TrainingRuntime this
-       TrainJob references.
-
-       Immutable: the TrainJob spec cannot be updated in place — to
-       re-train with new parameters, delete the TrainJob (oc delete
-       trainjob osft-train) and let the chart recreate it. Separately,
-       bump osft.checkpointName per run: an already-uploaded name (S4
-       _complete marker) is refused by the trainer itself before any GPU
-       time is spent. */}}
+       The spec is immutable — delete the TrainJob to re-train. Bump
+       osft.checkpointName per run: an already-uploaded name is refused
+       by the trainer before any GPU time is spent. */}}
 apiVersion: trainer.kubeflow.org/v1alpha1
 kind: TrainJob
 metadata:
@@ -45,8 +29,8 @@ metadata:
     app: osft-train
 spec:
   runtimeRef:
-    # Chart-owned namespaced runtime (osft-trainingruntime.yaml): single
-    # plain trainer process, scratch volume, Always image pull.
+    # Chart-owned runtime (osft-trainingruntime.yaml): scratch volume,
+    # tolerations, image pull policy.
     kind: TrainingRuntime
     name: osft-trainer
   trainer:
@@ -63,14 +47,11 @@ spec:
       - --epochs={{ .Values.osft.epochs }}
       - --effective-batch-size={{ .Values.osft.effectiveBatchSize }}
       - --learning-rate={{ .Values.osft.learningRate }}
-      # Incremental refresh (GAP-05): empty = fresh run from the base
-      # model; an s3:// URI continues from a previously uploaded
-      # checkpoint, which the trainer stages from S4 itself — no PVC
-      # copy (osft.resumeFromCheckpoint).
+      # Empty = fresh run; an s3:// URI resumes from a previously
+      # uploaded checkpoint (staged from S4, no PVC copy).
       - --resume-from-checkpoint={{ .Values.osft.resumeFromCheckpoint }}
-      # In-cluster the checkpoint MUST reach S4: without this flag an
-      # unset S4 env would exit 0 with the checkpoint lost to the
-      # emptyDir pod.
+      # The checkpoint MUST reach S4: without this flag an unset S4 env
+      # would exit 0 with the checkpoint lost to the emptyDir pod.
       - --upload-required
     resourcesPerNode:
       requests:
@@ -85,8 +66,7 @@ spec:
       - name: CHECKPOINT_S3_PREFIX
         value: {{ .Values.osft.checkpointS3Prefix | quote }}
       # hf-xet's chunk cache would double-count the ~13GB snapshot
-      # against the scratch emptyDir's sizeLimit budget (the TrainingRuntime
-      # mounts it at /scratch; see osft-trainingruntime.yaml).
+      # against the scratch emptyDir's sizeLimit.
       - name: HF_HUB_DISABLE_XET
         value: "1"
       {{- include "noka.s4Env" . | nindent 6 }}

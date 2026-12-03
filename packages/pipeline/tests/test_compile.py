@@ -106,17 +106,12 @@ def test_config_from_real_chart_values(values):
     assert config.images.vllm == "vllm/vllm-openai:v0.34.0"
     assert config.base_model == "openai/gpt-oss-20b"
     assert config.bucket == "noka-artifacts"
-    # The model-cache PVC download-dir does not apply to the per-run
-    # InferenceService (emptyDir, no PVC).
+    # The model-cache PVC download-dir does not apply (emptyDir, no PVC).
     assert "--download-dir" not in (config.vllm_args or [])
     assert "--tool-call-parser" in config.vllm_args
     assert config.hf_token_secret is None
-    # The MLflow workspace follows the deploy namespace — the manifest
-    # carries the placeholder and the chart substitutes the release
-    # namespace at render time.
+    # Workspace is the namespace placeholder; the chart substitutes at render.
     assert config.mlflow_workspace == NAMESPACE_PLACEHOLDER
-    # The pipeline's own identity, step deadlines, and gate thresholds
-    # are values-driven (pipelines.*, evals.job.judge.*).
     assert config.name == "noka-fine-tuning"
     assert config.step_timeouts == StepTimeouts()
     assert config.endpoints_wait_seconds == 1800.0
@@ -151,8 +146,7 @@ def test_config_follows_pipelines_knob_overrides():
     )
     assert config.endpoints_wait_seconds == 900.0
     assert config.judge_correctness_threshold == "0.6"
-    # An empty threshold means "gate packaged default" — the env stays
-    # unset, same emptiness semantics as the eval Job's template.
+    # Empty threshold = gate packaged default (env stays unset).
     assert config.judge_refusal_threshold is None
 
 
@@ -357,7 +351,6 @@ def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
     assert version_doc["metadata"]["name"] == f"{PIPELINE_NAME}-test"
     assert version_doc["metadata"]["namespace"] == NAMESPACE_PLACEHOLDER
     assert version_doc["spec"]["pipelineName"] == PIPELINE_NAME
-    # The compiled spec and the platform features both ride the version.
     assert "pipelineSpec" in version_doc["spec"]
     assert "platformSpec" in version_doc["spec"]
     compiled = output.read_text(encoding="utf-8")

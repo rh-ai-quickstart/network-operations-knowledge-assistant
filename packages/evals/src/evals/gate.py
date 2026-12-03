@@ -97,14 +97,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--ragas applies to file mode only; not valid with --experiment")
         if args.judge:
             parser.error("--judge applies to file mode only; not valid with --experiment")
-        # Same contract as evals-mlflow-log: an MLflow miss or transport
-        # failure must print ERROR + exit 1, not a raw traceback — the
-        # in-cluster job's log is the evidence the wait script points at.
-        # OSError: from_env's CA-file handling raises FileNotFoundError
-        # (missing file) or ssl.SSLError (empty/garbage contents) before
-        # any request is made. ValueError: a non-UTF8 SA token file raises
-        # UnicodeDecodeError at token load, and a non-numeric threshold
-        # env raises here. evals-mlflow-log catches the same classes.
+        # Error contract: print ERROR + exit 1, not a traceback (the job's
+        # log is the wait script's evidence). from_env also raises OSError
+        # (CA file) and ValueError (non-UTF8 token, bad threshold env).
         try:
             accuracy, ragas_scores, judge_scores = _mlflow_inputs(args.experiment, args.run_name)
             correctness_threshold, refusal_threshold = _thresholds_from_env()
@@ -123,17 +118,12 @@ def main(argv: list[str] | None = None) -> int:
                 "file mode needs --lm-eval + --ragas (composite gate) and/or --judge "
                 "(judge-only gate), or use --experiment"
             )
-        # Same contract as MLflow mode above: a malformed results file must
-        # print ERROR + exit 1, not end in a traceback. The loaders raise
-        # named ValueErrors (as_finite_score, JSONDecodeError, shape guards);
-        # a missing/unreadable file raises OSError (incl. the non-UTF8
-        # UnicodeDecodeError arm of ValueError at json.load).
+        # Same error contract: loaders raise named ValueErrors; a
+        # missing/unreadable file raises OSError.
         try:
             correctness_threshold, refusal_threshold = _thresholds_from_env()
             accuracy = load_lm_eval_accuracy(args.lm_eval) if args.lm_eval else None
             ragas_scores = load_ragas_scores(args.ragas) if args.ragas else {}
-            # File mode keeps --judge optional so a local composite-only check
-            # stays possible; the in-cluster job always passes it.
             judge_scores = load_judge_scores(args.judge) if args.judge else None
         except (OSError, ValueError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
@@ -153,21 +143,14 @@ def main(argv: list[str] | None = None) -> int:
             composite_threshold=args.composite_threshold,
         )
     elif judge_scores is not None:
-        # Judge-only verdict: the composite legs did not run (chart
-        # evals.job.mcq/ragas disabled → the Job sets
-        # EVAL_COMPOSITE_REQUIRED=false; file mode reaches here via
-        # `evals-gate --judge ...` alone). Partial composite inputs
-        # (one leg ran) are not a verdict — the composite needs both.
+        # Judge-only verdict: composite legs disabled (EVAL_COMPOSITE_REQUIRED=false).
         report = judge_only_score(
             judge_scores,
             correctness_threshold=correctness_threshold,
             refusal_threshold=refusal_threshold,
         )
     else:
-        # Fail-closed backstop: MLflow mode raises earlier when required
-        # metrics are missing, and file mode's argparse guards land here
-        # only with both required envs overridden false — a run that
-        # gates on nothing must not pass by silence.
+        # Fail-closed: a gate with no inputs must not pass by silence.
         print("ERROR: no gate inputs — no composite metrics and no judge metrics", file=sys.stderr)
         return 1
     if args.experiment:
@@ -177,9 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     report.setdefault("source", source)
     print(json.dumps(report, indent=2))
     if args.output:
-        # The in-cluster job passes --output (eval-job.yaml): an unwritable
-        # report path must hit the same ERROR + exit-1 contract, not end
-        # the job's log in a traceback after the verdict already printed.
+        # Same error contract for the report write.
         try:
             with open(args.output, "w", encoding="utf-8") as handle:
                 json.dump(report, handle, indent=2)

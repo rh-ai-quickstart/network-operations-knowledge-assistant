@@ -82,7 +82,7 @@ def register_model_version(
     version_body: dict = {"name": name, "source": source}
     if tags:
         # MLflow's REST API requires tags as a [{"key": ..., "value": ...}]
-        # array; a plain dict is rejected with HTTP 400 INVALID_PARAMETER_VALUE.
+        # array; a plain dict is rejected with HTTP 400.
         version_body["tags"] = [{"key": key, "value": value} for key, value in tags.items()]
     response = _post(tracking_uri, token, workspace, MODEL_VERSIONS_CREATE, version_body)
     version = response["model_version"]["version"]
@@ -108,9 +108,8 @@ def resolve_model_version(
 
     all_versions = _search_model_versions(tracking_uri, token, workspace)
     versions = [v for v in all_versions if v.get("name") == name]
-    # Total vs matched makes a permission-filtered read (0/0 — see the
-    # module docstring) distinguishable from a genuinely empty registry
-    # in hook logs.
+    # Total vs matched distinguishes a permission-filtered read (0/0)
+    # from a genuinely empty registry.
     logger.info(
         "model-versions search: %d versions in the workspace, %d matching %r",
         len(all_versions),

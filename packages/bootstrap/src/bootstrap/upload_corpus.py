@@ -30,8 +30,8 @@ def corpus_files(corpus_dir: str | Path) -> list[Path]:
     """
     root = Path(corpus_dir)
     if not root.is_dir():
-        # rglob on a missing directory silently yields nothing; an operator
-        # pointing upload-documents at a typo'd path must not see success.
+        # rglob on a missing directory silently yields nothing; a typo'd
+        # path must not read as success.
         raise FileNotFoundError(f"corpus directory does not exist: {root}")
     return sorted(path for path in root.rglob(RUNBOOK_GLOB) if path.is_file())
 
@@ -51,8 +51,8 @@ def upload_corpus(
     uploaded: dict[str, str] = {}
     files = corpus_files(corpus_dir)
     if not files:
-        # A tree with no markdown (e.g. operator PDFs) must not read as a
-        # successful no-op upload: nothing would ever reach RAG.
+        # A tree with no markdown must not read as a successful no-op:
+        # nothing would ever reach RAG.
         raise FileNotFoundError(f"no markdown files under {corpus_dir} (supported extensions: .md)")
     for path in files:
         key = f"{prefix}/{path.relative_to(corpus_dir).as_posix()}"
