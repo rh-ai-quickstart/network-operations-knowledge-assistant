@@ -2,11 +2,16 @@
 
 import io
 import json
+import logging
 import urllib.error
 
 import pytest
 from bootstrap import mlflow_registry
-from bootstrap.mlflow_registry import MlflowRegistryError, register_model_version
+from bootstrap.mlflow_registry import (
+    MlflowRegistryError,
+    register_model_version,
+    resolve_model_version,
+)
 
 TRACKING_URI = "https://mlflow.example.svc:8443"
 TOKEN = "sa-jwt"
@@ -194,6 +199,49 @@ def test_register_includes_lineage_tags_on_version(monkeypatch):
     }
 
 
+def test_resolve_model_version_logs_warning_on_empty_workspace(monkeypatch, caplog):
+    """A 0/0 search (workspace total 0, nothing matching) is the RBAC-drift
+    signature the module docstring documents — it must not be lost in
+    info-level hook noise."""
+    fake = FakeUrlopen([FakeResponse({"model_versions": []})])
+    monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
+
+    with caplog.at_level(logging.WARNING, logger="bootstrap.mlflow_registry"):
+        version = resolve_model_version(
+            name="gpt-oss-20b",
+            tracking_uri=TRACKING_URI,
+            token=TOKEN,
+            workspace=WORKSPACE,
+        )
+
+    assert version is None
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "0 versions in the workspace" in warnings[0].message
+
+
+def test_resolve_model_version_keeps_info_level_when_workspace_readable(monkeypatch, caplog):
+    """N/0 (other models readable, this one absent) is unambiguous — the
+    log line stays at info, only registering is correct."""
+    fake = FakeUrlopen(
+        [FakeResponse({"model_versions": [{"name": "other-model", "version": "1"}]})]
+    )
+    monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
+
+    with caplog.at_level(logging.INFO, logger="bootstrap.mlflow_registry"):
+        version = resolve_model_version(
+            name="gpt-oss-20b",
+            tracking_uri=TRACKING_URI,
+            token=TOKEN,
+            workspace=WORKSPACE,
+        )
+
+    assert version is None
+    assert [
+        record.levelno for record in caplog.records if "versions in the workspace" in record.message
+    ] == [logging.INFO]
+
+
 def test_find_model_version_matches_name_and_source(monkeypatch):
     fake = FakeUrlopen(
         [
@@ -224,19 +272,26 @@ def test_find_model_version_matches_name_and_source(monkeypatch):
     assert request["url"] == TRACKING_URI + "/mlflow/api/2.0/mlflow/model-versions/search"
 
 
-def test_find_model_version_returns_none_when_absent(monkeypatch):
+def test_find_model_version_returns_none_when_absent(monkeypatch, caplog):
+    """An empty workspace read on the name+source probe also logs the 0/0
+    warning — the snapshot path consults through find_model_version, so
+    the RBAC-drift signature must be visible there too."""
     fake = FakeUrlopen([FakeResponse({"model_versions": []})])
     monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
 
-    assert (
-        mlflow_registry.find_model_version(
+    with caplog.at_level(logging.WARNING, logger="bootstrap.mlflow_registry"):
+        version = mlflow_registry.find_model_version(
             name="gpt-oss-20b-osft",
             source="s3://bucket/run-1",
             tracking_uri=TRACKING_URI,
             token=TOKEN,
             workspace=WORKSPACE,
         )
-        is None
+
+    assert version is None
+    assert any(
+        record.levelno == logging.WARNING and "0 versions in the workspace" in record.message
+        for record in caplog.records
     )
 
 

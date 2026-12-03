@@ -108,14 +108,18 @@ def resolve_model_version(
 
     all_versions = _search_model_versions(tracking_uri, token, workspace)
     versions = [v for v in all_versions if v.get("name") == name]
-    # Total vs matched distinguishes a permission-filtered read (0/0)
-    # from a genuinely empty registry.
-    logger.info(
-        "model-versions search: %d versions in the workspace, %d matching %r",
-        len(all_versions),
-        len(versions),
-        name,
-    )
+    # Total vs matched distinguishes a readable registry that merely
+    # lacks this model (N/0 — registering is correct) from an ambiguous
+    # 0/0, which _search_model_versions escalates to warning (a
+    # permission-filtered read and a genuinely empty workspace produce
+    # the same counts; see the module docstring).
+    if all_versions:
+        logger.info(
+            "model-versions search: %d versions in the workspace, %d matching %r",
+            len(all_versions),
+            len(versions),
+            name,
+        )
     if not versions:
         return None
     return max(versions, key=lambda version: int(version["version"]))
@@ -146,9 +150,21 @@ def find_model_version(
 
 
 def _search_model_versions(tracking_uri: str, token: str, workspace: str) -> list[dict]:
-    """Every model version in the workspace (name filtering is client-side)."""
+    """Every model version in the workspace (name filtering is client-side).
+
+    An empty result is the RBAC-drift signature the module docstring
+    documents — reads are permission-filtered, not 403-guarded, so a
+    workspace with no read Role is indistinguishable from a genuinely
+    empty one. Escalated to warning so it is not lost in hook noise.
+    """
     response = _request("GET", tracking_uri, token, workspace, MODEL_VERSIONS_SEARCH)
-    return response.get("model_versions", [])
+    versions = response.get("model_versions", [])
+    if not versions:
+        logger.warning(
+            "model-versions search: 0 versions in the workspace "
+            "(read RBAC missing or registry empty — indistinguishable here)"
+        )
+    return versions
 
 
 def _connection(

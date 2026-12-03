@@ -33,11 +33,25 @@ def file_md5_etag(path: Path) -> str:
     return f'"{digest.hexdigest()}"'
 
 
+# head_object error codes that mean "the object is not there"; anything
+# else (403 AccessDenied, 5xx, ...) is a real failure and must surface
+# rather than read as a deleted object.
+MISSING_OBJECT_ERROR_CODES = ("404", "NoSuchKey", "NotFound")
+
+
 def remote_etag(client, bucket: str, key: str) -> str | None:
-    """Remote object ETag, or None when the object does not exist."""
+    """Remote object ETag, or None when the object does not exist.
+
+    Only not-found codes map to None; other ClientError responses
+    propagate so a permission or service failure is not misread as a
+    missing object (which would trigger redundant re-staging).
+    """
     try:
         head = client.head_object(Bucket=bucket, Key=key)
-    except client.exceptions.ClientError:
+    except client.exceptions.ClientError as error:
+        code = error.response.get("Error", {}).get("Code", "")
+        if code not in MISSING_OBJECT_ERROR_CODES:
+            raise
         return None
     return head.get("ETag")
 

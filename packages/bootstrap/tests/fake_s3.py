@@ -75,7 +75,9 @@ class FakeS3Client:
     def head_object(self, Bucket: str, Key: str) -> dict:  # noqa: N803
         content = self.objects.get((Bucket, Key))
         if content is None:
-            raise ClientError({"Code": "404"}, "HeadObject")
+            # Real S3 answers a HeadObject miss with 404; callers branch
+            # on response["Error"]["Code"].
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return {"ContentLength": len(content), "ETag": f'"{_md5(content)}"'}
 
     def upload_file(self, Filename: str, Bucket: str, Key: str) -> None:  # noqa: N803

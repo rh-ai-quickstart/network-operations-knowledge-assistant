@@ -1,5 +1,6 @@
 """Model-sync unit tests (FakeS3Client + fake downloader, no network)."""
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -137,7 +138,7 @@ def test_sync_registers_when_s4_marker_present_but_unregistered(tmp_path, monkey
     set_mlflow_env(monkeypatch, name="gpt-oss-20b")
     downloads: list[str] = []
     registrations: list[tuple[str, str]] = []
-    resolve_calls: list[str] = []
+    find_calls: list[tuple[str, str]] = []
     monkeypatch.setattr(
         model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
     )
@@ -147,19 +148,19 @@ def test_sync_registers_when_s4_marker_present_but_unregistered(tmp_path, monkey
         client=client,
         scratch_dir=tmp_path,
         downloader=make_downloader(tmp_path, downloads),
-        version_resolver=lambda name: resolve_calls.append(name) or None,
+        version_finder=lambda name, source: find_calls.append((name, source)) or None,
     )
 
     assert downloads == []
     assert client.upload_calls == []
-    assert resolve_calls == ["gpt-oss-20b"]
+    assert find_calls == [("gpt-oss-20b", f"s3://{BUCKET}/models/openai/gpt-oss-20b")]
     assert registrations == [("gpt-oss-20b", f"s3://{BUCKET}/models/openai/gpt-oss-20b")]
     assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
 
 
 def test_sync_skips_registration_when_marker_present_and_registered(tmp_path, monkeypatch):
-    """Marker present AND a registry version exists: no duplicate version
-    is created on redeploys."""
+    """Marker present AND a registry version at this source: no duplicate
+    version is created on redeploys."""
     client = FakeS3Client()
     client.buckets.add(BUCKET)
     client._put(BUCKET, "models/openai/gpt-oss-20b/_complete", b"")
@@ -174,11 +175,71 @@ def test_sync_skips_registration_when_marker_present_and_registered(tmp_path, mo
         client=client,
         scratch_dir=tmp_path,
         downloader=make_downloader(tmp_path, []),
-        version_resolver=lambda name: {"version": "2", "source": "s3://old"},
+        version_finder=lambda name, source: {"version": "2", "source": source},
     )
 
     assert registrations == []
     assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
+
+
+def test_sync_registers_when_registered_at_different_source(tmp_path, monkeypatch):
+    """Marker present but the only registry version of this name sits at a
+    DIFFERENT source (e.g. MODEL_ID swapped under a constant
+    MLFLOW_MODEL_NAME): the consult matches name AND source, so the new
+    S4 copy is registered instead of left unregistered."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    client._put(BUCKET, "models/openai/gpt-oss-20b/_complete", b"")
+    set_mlflow_env(monkeypatch, name="gpt-oss-20b")
+    old_source = "s3://old-bucket/models/old-model"
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    def finder(name: str, source: str) -> dict | None:
+        # The workspace holds version 1 of this name at the old source only.
+        if source == old_source:
+            return {"version": "1", "source": old_source}
+        return None
+
+    results = sync_model(
+        settings=make_settings(),
+        client=client,
+        scratch_dir=tmp_path,
+        downloader=make_downloader(tmp_path, []),
+        version_finder=finder,
+    )
+
+    assert registrations == [("gpt-oss-20b", f"s3://{BUCKET}/models/openai/gpt-oss-20b")]
+    assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
+
+
+def test_sync_marker_present_logs_mlflow_skip_when_unconfigured(tmp_path, monkeypatch, caplog):
+    """Marker present + MLflow env unset: the skip is logged here too,
+    mirroring the fresh path's "registration skipped" line instead of
+    returning "(already staged)" in silence."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    client._put(BUCKET, "models/openai/gpt-oss-20b/_complete", b"")
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("MLFLOW_WORKSPACE", raising=False)
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    with caplog.at_level(logging.INFO, logger="bootstrap.model_sync"):
+        results = sync_model(
+            settings=make_settings(),
+            client=client,
+            scratch_dir=tmp_path,
+            downloader=make_downloader(tmp_path, []),
+        )
+
+    assert registrations == []
+    assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
+    assert any("registration skipped" in record.message for record in caplog.records)
 
 
 def test_sync_snapshot_registration_name_honors_mlflow_model_name(tmp_path, monkeypatch):
@@ -224,7 +285,7 @@ def test_registration_failure_stays_failed_across_job_retries(tmp_path, monkeypa
                 client=snapshot_client,
                 scratch_dir=tmp_path,
                 downloader=make_downloader(tmp_path, []),
-                version_resolver=lambda name: None,
+                version_finder=lambda name, source: None,
             )
 
     single_file_client = FakeS3Client()
@@ -565,7 +626,42 @@ def test_single_file_empty_download_fails_closed(tmp_path, monkeypatch):
             version_resolver=lambda name: None,
             url_downloader=silent_downloader,
         )
+    # upload_calls alone would pass without the guard; the marker put
+    # (and the marker delete that precedes it) is the stronger companion.
     assert client.upload_calls == []
+    assert client.put_calls == []
+
+
+def test_single_file_treats_non_s3_source_as_present(tmp_path, monkeypatch):
+    """A registered version whose source is not an s3:// URI cannot be
+    verified with this client and counts as present: no re-download, no
+    duplicate registry version."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch)
+    registered_version = {
+        "version": "3",
+        "source": "hf://openai/gemma-2-2b-it",  # not verifiable via S3 head
+    }
+    downloads: list[tuple[str, str, str]] = []
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    results = sync_single_file_model(
+        settings=make_settings(),
+        client=client,
+        model_url=GGUF_URL,
+        scratch_dir=tmp_path,
+        version_resolver=lambda name: registered_version,
+        url_downloader=make_url_downloader(downloads),
+    )
+
+    assert downloads == []
+    assert client.upload_calls == []
+    assert registrations == []
+    assert results == {registered_version["source"]: "(already registered)"}
 
 
 def test_single_file_passes_hf_token_to_url_downloader(tmp_path, monkeypatch):

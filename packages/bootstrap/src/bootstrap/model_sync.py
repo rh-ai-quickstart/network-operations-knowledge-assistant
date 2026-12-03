@@ -28,13 +28,22 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from bootstrap.artifacts import download_url
-from bootstrap.mlflow_registry import register_model_version, resolve_model_version
+from bootstrap.mlflow_registry import (
+    find_model_version,
+    register_model_version,
+    resolve_model_version,
+)
 from bootstrap.s4 import S4Settings, ensure_bucket, remote_etag, s4_client
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_ID = "openai/gpt-oss-20b"
 DEFAULT_SCRATCH_DIR = "/scratch"
+# Shared by the fresh path (_register_mlflow) and the marker-present
+# branch so both log identically when MLflow is not configured.
+MLFLOW_UNSET_SKIP_MESSAGE = (
+    "MLflow registration skipped (MLFLOW_TRACKING_URI/MLFLOW_WORKSPACE unset)"
+)
 # gpt-oss repos carry two full-weight duplicates (original/ BF16,
 # metal/model.bin) on top of the MXFP4 safetensors vLLM reads; the full
 # repo overflows the sync pod's ephemeral-storage limit and the S4 volume.
@@ -58,6 +67,7 @@ def sync_model(
     model_url: str | None = None,
     version_resolver=None,
     url_downloader=None,
+    version_finder=None,
 ) -> dict[str, str]:
     """Mirror the model into S4 once and register it in MLflow.
 
@@ -68,8 +78,11 @@ def sync_model(
     (completion marker present), but the marker gates only the
     download/upload: a run whose registration failed (or a fresh MLflow
     DB against a surviving S4 bucket) still registers, so a Job retry
-    never exits 0 with the model unregistered. Returns
-    ``{s3_url: local_path}``.
+    never exits 0 with the model unregistered. The registration consult
+    matches on name AND source: a version registered at a different
+    source (e.g. MODEL_ID swapped under a constant MLFLOW_MODEL_NAME)
+    does not count as registered, so the new S4 copy gets its own
+    version. Returns ``{s3_url: local_path}``.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -86,7 +99,7 @@ def sync_model(
     scratch_dir = Path(scratch_dir or os.environ.get("MODEL_SCRATCH_DIR", DEFAULT_SCRATCH_DIR))
     if downloader is None:
         downloader = download_snapshot
-    version_resolver = version_resolver or resolve_model_version
+    version_finder = version_finder or find_model_version
 
     prefix = model_s3_prefix(model_id)
     ensure_bucket(client, settings.bucket)
@@ -95,8 +108,11 @@ def sync_model(
 
     if _s4_has_model(client, settings.bucket, prefix):
         logger.info("model already staged in S4; checking MLflow registration")
-        if _mlflow_configured() and version_resolver(registry_name) is None:
-            _register_mlflow(registry_name, s3_url)
+        if _mlflow_configured():
+            if version_finder(registry_name, s3_url) is None:
+                _register_mlflow(registry_name, s3_url)
+        else:
+            logger.info(MLFLOW_UNSET_SKIP_MESSAGE)
         return {s3_url: "(already staged)"}
 
     snapshot_dir = downloader(model_id, scratch_dir)
@@ -284,7 +300,7 @@ def _mlflow_configured() -> bool:
 def _register_mlflow(name: str, source: str) -> None:
     """Register the S4 copy in the platform MLflow (no-op when unset)."""
     if not _mlflow_configured():
-        logger.info("MLflow registration skipped (MLFLOW_TRACKING_URI/MLFLOW_WORKSPACE unset)")
+        logger.info(MLFLOW_UNSET_SKIP_MESSAGE)
         return
     version = register_model_version(name=name, source=source)
     logger.info("registered MLflow model %s version %s -> %s", name, version, source)
