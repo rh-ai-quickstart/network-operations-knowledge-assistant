@@ -106,9 +106,17 @@ def resolve_model_version(
     """
     tracking_uri, token, workspace = _connection(tracking_uri, token, workspace)
 
-    versions = [
-        v for v in _search_model_versions(tracking_uri, token, workspace) if v.get("name") == name
-    ]
+    all_versions = _search_model_versions(tracking_uri, token, workspace)
+    versions = [v for v in all_versions if v.get("name") == name]
+    # Total vs matched makes a permission-filtered read (0/0 — see the
+    # module docstring) distinguishable from a genuinely empty registry
+    # in hook logs.
+    logger.info(
+        "model-versions search: %d versions in the workspace, %d matching %r",
+        len(all_versions),
+        len(versions),
+        name,
+    )
     if not versions:
         return None
     return max(versions, key=lambda version: int(version["version"]))

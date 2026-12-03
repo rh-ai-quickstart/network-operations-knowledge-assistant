@@ -29,7 +29,7 @@ from urllib.parse import urlparse
 
 from bootstrap.artifacts import download_url
 from bootstrap.mlflow_registry import register_model_version, resolve_model_version
-from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
+from bootstrap.s4 import S4Settings, ensure_bucket, remote_etag, s4_client
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +41,10 @@ DEFAULT_SCRATCH_DIR = "/scratch"
 # repo overflows both the sync pod's 20Gi ephemeral-storage limit and the
 # S4 volume — so both duplicates are excluded.
 IGNORE_PATTERNS = ("original/*", "metal/*")
-# Zero-byte completion marker written after the last snapshot file; its
-# presence is the only "already staged" signal, so a job that died
-# mid-upload re-uploads instead of leaving a partial copy behind.
+# Zero-byte completion marker written after the last snapshot file; on
+# the snapshot path its presence is the "already staged" signal, so a
+# job that died mid-upload re-uploads instead of leaving a partial
+# copy behind (single-file mode checks the staged object itself).
 COMPLETE_MARKER = "_complete"
 
 
@@ -67,7 +68,11 @@ def sync_model(
     the cpu-dev GGUF path (sync_single_file_model); without it the
     HuggingFace snapshot path runs (MODEL_ID). The snapshot path skips
     the download entirely when S4 already holds a complete copy
-    (completion marker present). Returns ``{s3_url: local_path}``.
+    (completion marker present), but the marker gates only the
+    download/upload: a run whose registration failed (or a fresh MLflow
+    DB against a surviving S4 bucket) still registers, so a Job retry
+    never exits 0 with the model unregistered. Returns
+    ``{s3_url: local_path}``.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -84,13 +89,17 @@ def sync_model(
     scratch_dir = Path(scratch_dir or os.environ.get("MODEL_SCRATCH_DIR", DEFAULT_SCRATCH_DIR))
     if downloader is None:
         downloader = download_snapshot
+    version_resolver = version_resolver or resolve_model_version
 
     prefix = model_s3_prefix(model_id)
     ensure_bucket(client, settings.bucket)
     s3_url = f"s3://{settings.bucket}/{prefix}"
+    registry_name = _snapshot_registry_name(model_id)
 
     if _s4_has_model(client, settings.bucket, prefix):
-        logger.info("model already staged in S4; nothing to do")
+        logger.info("model already staged in S4; checking MLflow registration")
+        if _mlflow_configured() and version_resolver(registry_name) is None:
+            _register_mlflow(registry_name, s3_url)
         return {s3_url: "(already staged)"}
 
     snapshot_dir = downloader(model_id, scratch_dir)
@@ -98,7 +107,7 @@ def sync_model(
         raise ModelSyncError(f"downloader returned no snapshot directory: {snapshot_dir}")
     uploaded = upload_snapshot(client, settings.bucket, prefix, snapshot_dir)
     logger.info("model sync complete: %d files at %s", len(uploaded), s3_url)
-    _register_mlflow(_snapshot_registry_name(model_id), s3_url)
+    _register_mlflow(registry_name, s3_url)
     return {s3_url: str(snapshot_dir)}
 
 
@@ -122,9 +131,12 @@ def sync_single_file_model(
     serving.cpu.modelRegistry.modelName). The registry is consulted
     first: a version already staged by another hook (the bootstrap
     fetch-artifacts self-stage, which runs at a lower hook weight)
-    means there is nothing to do, so the two stagers never duplicate
-    work. A run that died between upload and register finds the S4
-    marker and only registers.
+    whose S4 source object still exists means there is nothing to do,
+    so the two stagers never duplicate work; a registered version
+    whose source object is gone (bucket reprovisioned) falls through
+    to re-staging so the durable S4 copy is restored. A run that died
+    between upload and register finds the staged file and only
+    registers.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -139,19 +151,27 @@ def sync_single_file_model(
     if _mlflow_configured():
         version = version_resolver(name)
         if version is not None:
-            logger.info(
-                "MLflow model %s already registered (version %s); nothing to do",
+            if _s4_source_exists(client, version["source"]):
+                logger.info(
+                    "MLflow model %s already registered (version %s); nothing to do",
+                    name,
+                    version["version"],
+                )
+                return {version["source"]: "(already registered)"}
+            logger.warning(
+                "MLflow model %s version %s source %s is missing from S4; re-staging",
                 name,
                 version["version"],
+                version["source"],
             )
-            return {version["source"]: "(already registered)"}
 
     file_name = Path(urlparse(model_url).path).name
     prefix = model_s3_prefix(name)
     ensure_bucket(client, settings.bucket)
     stage_dir = scratch_dir / name
     destination = stage_dir / file_name
-    if not _s4_has_model(client, settings.bucket, prefix):
+    source = f"s3://{settings.bucket}/{prefix}/{file_name}"
+    if not _s4_source_exists(client, source):
         stage_dir.mkdir(parents=True, exist_ok=True)
         try:
             url_downloader(model_url, destination, os.environ.get("HF_TOKEN", ""))
@@ -159,8 +179,12 @@ def sync_single_file_model(
             raise ModelSyncError(f"download of {model_url} failed: {error}") from error
         if not destination.is_file():
             raise ModelSyncError(f"download produced no file at {destination}")
+        # A stale completion marker (its object deleted underneath it,
+        # e.g. the modelUrl filename changed under the same registry
+        # name) would make upload_snapshot a no-op — clear it so the
+        # re-upload runs.
+        client.delete_object(Bucket=settings.bucket, Key=f"{prefix}/{COMPLETE_MARKER}")
         upload_snapshot(client, settings.bucket, prefix, stage_dir)
-    source = f"s3://{settings.bucket}/{prefix}/{file_name}"
     _register_mlflow(name, source)
     return {source: str(destination)}
 
@@ -229,6 +253,21 @@ def _s4_has_model(client, bucket: str, prefix: str) -> bool:
     return f"{prefix}/{COMPLETE_MARKER}" in {entry["Key"] for entry in listed}
 
 
+def _s4_source_exists(client, source: str) -> bool:
+    """True when the S3 object an ``s3://`` source URI points at exists.
+
+    Non-S3 sources cannot be checked with this client and count as
+    present — re-staging one would mint a duplicate registry version on
+    every deploy. A source in a bucket this client cannot see (e.g. an
+    old bucket name) heads as missing and does trigger a re-stage.
+    """
+    parsed = urlparse(source)
+    if parsed.scheme != "s3" or not parsed.netloc or not parsed.path:
+        logger.warning("cannot verify model source %s; treating as present", source)
+        return True
+    return remote_etag(client, parsed.netloc, parsed.path.lstrip("/")) is not None
+
+
 def _snapshot_registry_name(model_id: str) -> str:
     """Registration name for the snapshot path: MLFLOW_MODEL_NAME or the
     model id's short name."""
@@ -238,7 +277,7 @@ def _snapshot_registry_name(model_id: str) -> str:
 def _single_file_registry_name(model_url: str) -> str:
     """Registration name for single-file mode: MLFLOW_MODEL_NAME (the
     chart derives it from serving.cpu.modelRegistry.modelName) or, for
-    direct CLI use, the downloaded file's name."""
+    direct CLI use, the downloaded file's stem (extension stripped)."""
     return os.environ.get("MLFLOW_MODEL_NAME") or Path(urlparse(model_url).path).stem
 
 

@@ -86,6 +86,10 @@ class FakeS3Client:
         self.put_calls.append((Bucket, Key))
         self._put(Bucket, Key, Body)
 
+    def delete_object(self, Bucket: str, Key: str) -> None:  # noqa: N803
+        # Real S3 deletes of missing keys succeed as no-ops.
+        self.objects.pop((Bucket, Key), None)
+
     def copy_object(self, Bucket: str, Key: str, CopySource: dict) -> None:  # noqa: N803
         source = self.objects.get((CopySource["Bucket"], CopySource["Key"]))
         if source is None:

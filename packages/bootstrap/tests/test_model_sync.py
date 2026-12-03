@@ -2,7 +2,9 @@
 
 from pathlib import Path
 
+import pytest
 from bootstrap import model_sync
+from bootstrap.mlflow_registry import MlflowRegistryError
 from bootstrap.model_sync import (
     ModelSyncError,
     download_snapshot,
@@ -124,6 +126,123 @@ def test_sync_skips_download_when_s4_complete(tmp_path, monkeypatch):
     assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
 
 
+def test_sync_registers_when_s4_marker_present_but_unregistered(tmp_path, monkeypatch):
+    """The completion marker gates only the download/upload: a first run
+    whose registration failed (or a fresh MLflow DB against a surviving
+    S4 bucket) still registers — the Job retry must not exit 0 with the
+    model never registered."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    client._put(BUCKET, "models/openai/gpt-oss-20b/_complete", b"")
+    set_mlflow_env(monkeypatch, name="gpt-oss-20b")
+    downloads: list[str] = []
+    registrations: list[tuple[str, str]] = []
+    resolve_calls: list[str] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    results = sync_model(
+        settings=make_settings(),
+        client=client,
+        scratch_dir=tmp_path,
+        downloader=make_downloader(tmp_path, downloads),
+        version_resolver=lambda name: resolve_calls.append(name) or None,
+    )
+
+    assert downloads == []
+    assert client.upload_calls == []
+    assert resolve_calls == ["gpt-oss-20b"]
+    assert registrations == [("gpt-oss-20b", f"s3://{BUCKET}/models/openai/gpt-oss-20b")]
+    assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
+
+
+def test_sync_skips_registration_when_marker_present_and_registered(tmp_path, monkeypatch):
+    """Marker present AND a registry version exists: no duplicate version
+    is created on redeploys."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    client._put(BUCKET, "models/openai/gpt-oss-20b/_complete", b"")
+    set_mlflow_env(monkeypatch, name="gpt-oss-20b")
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    results = sync_model(
+        settings=make_settings(),
+        client=client,
+        scratch_dir=tmp_path,
+        downloader=make_downloader(tmp_path, []),
+        version_resolver=lambda name: {"version": "2", "source": "s3://old"},
+    )
+
+    assert registrations == []
+    assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
+
+
+def test_sync_snapshot_registration_name_honors_mlflow_model_name(tmp_path, monkeypatch):
+    """The snapshot path registers under MLFLOW_MODEL_NAME when set, not
+    the model id's short name."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch, name="noka-llm")
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    sync_model(
+        settings=make_settings(),
+        client=client,
+        scratch_dir=tmp_path,
+        downloader=make_downloader(tmp_path, []),
+    )
+
+    assert registrations == [("noka-llm", f"s3://{BUCKET}/models/openai/gpt-oss-20b")]
+
+
+def test_registration_failure_stays_failed_across_job_retries(tmp_path, monkeypatch):
+    """A failed registration is not swallowed by the S4 marker on either
+    branch: every Job retry (backoffLimit: 3) fails again until MLflow
+    recovers, instead of the release going green with the model never
+    registered."""
+
+    def failing_register(name: str, source: str) -> None:
+        raise MlflowRegistryError("MLflow unreachable")
+
+    monkeypatch.setattr(model_sync, "_register_mlflow", failing_register)
+
+    snapshot_client = FakeS3Client()
+    snapshot_client.buckets.add(BUCKET)
+    snapshot_client._put(BUCKET, "models/openai/gpt-oss-20b/_complete", b"")
+    set_mlflow_env(monkeypatch, name="gpt-oss-20b")
+    for _ in range(2):  # first attempt + one Job retry
+        with pytest.raises(MlflowRegistryError):
+            sync_model(
+                settings=make_settings(),
+                client=snapshot_client,
+                scratch_dir=tmp_path,
+                downloader=make_downloader(tmp_path, []),
+                version_resolver=lambda name: None,
+            )
+
+    single_file_client = FakeS3Client()
+    single_file_client.buckets.add(BUCKET)
+    single_file_client._put(BUCKET, "models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf", b"staged")
+    single_file_client._put(BUCKET, "models/gemma-2-2b-gguf/_complete", b"")
+    for _ in range(2):
+        with pytest.raises(MlflowRegistryError):
+            sync_single_file_model(
+                settings=make_settings(),
+                client=single_file_client,
+                model_url=GGUF_URL,
+                scratch_dir=tmp_path,
+                version_resolver=lambda name: None,
+                url_downloader=make_url_downloader([]),
+            )
+
+
 def test_sync_reuploads_after_partial_upload(tmp_path, monkeypatch):
     """A partial copy (files but no completion marker) is re-uploaded."""
     client = FakeS3Client()
@@ -238,7 +357,8 @@ def test_single_file_stages_uploads_and_registers(tmp_path, monkeypatch):
 
 def test_single_file_skips_when_already_registered(tmp_path, monkeypatch):
     """A version staged by the bootstrap self-stage (lower hook weight)
-    makes this hook a no-op — no download, no upload, no new version."""
+    whose S4 source object still exists makes this hook a no-op — no
+    download, no upload, no new version."""
     client = FakeS3Client()
     client.buckets.add(BUCKET)
     set_mlflow_env(monkeypatch)
@@ -246,6 +366,7 @@ def test_single_file_skips_when_already_registered(tmp_path, monkeypatch):
         "version": "3",
         "source": f"s3://{BUCKET}/models/gemma-2-2b.gguf",
     }
+    client._put(BUCKET, "models/gemma-2-2b.gguf", b"staged by fetch-artifacts")
     resolve_calls: list[str] = []
     downloads: list[tuple[str, str, str]] = []
     registrations: list[tuple[str, str]] = []
@@ -334,6 +455,7 @@ def test_sync_model_dispatches_to_single_file_on_model_url(tmp_path, monkeypatch
     client.buckets.add(BUCKET)
     set_mlflow_env(monkeypatch)
     monkeypatch.setenv("MODEL_URL", GGUF_URL)
+    monkeypatch.setenv("MODEL_ID", MODEL_ID)
     snapshot_downloads: list[str] = []
     url_downloads: list[tuple[str, str, str]] = []
     monkeypatch.setattr(model_sync, "_register_mlflow", lambda name, source: None)
@@ -353,3 +475,117 @@ def test_sync_model_dispatches_to_single_file_on_model_url(tmp_path, monkeypatch
     assert uploaded_keys == {"models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"}
     source = f"s3://{BUCKET}/models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"
     assert results == {source: str(tmp_path / "gemma-2-2b-gguf" / "gemma-2-2b-it-q4_k_m.gguf")}
+
+
+def test_single_file_restages_when_registered_source_missing(tmp_path, monkeypatch):
+    """A registered version whose S4 object was deleted (bucket
+    reprovisioned) must not make the hook a false no-op: the durable S4
+    copy is re-staged and a new version registered at the fresh source."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch)
+    registered_version = {
+        "version": "3",
+        "source": f"s3://{BUCKET}/models/gemma-2-2b.gguf",  # not staged in S4
+    }
+    downloads: list[tuple[str, str, str]] = []
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    results = sync_single_file_model(
+        settings=make_settings(),
+        client=client,
+        model_url=GGUF_URL,
+        scratch_dir=tmp_path,
+        version_resolver=lambda name: registered_version,
+        url_downloader=make_url_downloader(downloads),
+    )
+
+    assert len(downloads) == 1
+    uploaded_keys = {key for _bucket, key in client.upload_calls}
+    assert uploaded_keys == {"models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"}
+    source = f"s3://{BUCKET}/models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"
+    assert registrations == [("gemma-2-2b-gguf", source)]
+    assert results == {source: str(tmp_path / "gemma-2-2b-gguf" / "gemma-2-2b-it-q4_k_m.gguf")}
+
+
+def test_single_file_restages_when_marker_present_but_object_missing(tmp_path, monkeypatch):
+    """Marker present + modelUrl filename changed under the same registry
+    name + registry wiped: the stale marker must not make the upload a
+    no-op — the new filename is downloaded, uploaded (marker rewritten),
+    and registered against an object that exists."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    client._put(BUCKET, "models/gemma-2-2b-gguf/gemma-2-2b-old.gguf", b"old quant")
+    client._put(BUCKET, "models/gemma-2-2b-gguf/_complete", b"")
+    set_mlflow_env(monkeypatch)
+    downloads: list[tuple[str, str, str]] = []
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    sync_single_file_model(
+        settings=make_settings(),
+        client=client,
+        model_url=GGUF_URL,
+        scratch_dir=tmp_path,
+        version_resolver=lambda name: None,
+        url_downloader=make_url_downloader(downloads),
+    )
+
+    assert len(downloads) == 1
+    uploaded_keys = {key for _bucket, key in client.upload_calls}
+    assert uploaded_keys == {"models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"}
+    source = f"s3://{BUCKET}/models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf"
+    # The registered source must point at an object that exists in S4.
+    assert (BUCKET, "models/gemma-2-2b-gguf/gemma-2-2b-it-q4_k_m.gguf") in client.objects
+    assert registrations == [("gemma-2-2b-gguf", source)]
+
+
+def test_single_file_empty_download_fails_closed(tmp_path, monkeypatch):
+    """A downloader that succeeds but writes nothing must fail the sync —
+    otherwise the model would be stranded permanently behind a
+    completion marker pointing at no file."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch)
+    monkeypatch.setattr(model_sync, "_register_mlflow", lambda name, source: None)
+
+    def silent_downloader(url: str, destination: Path, token: str = "") -> None:
+        pass  # succeeds, writes nothing
+
+    with pytest.raises(ModelSyncError, match="produced no file"):
+        sync_single_file_model(
+            settings=make_settings(),
+            client=client,
+            model_url=GGUF_URL,
+            scratch_dir=tmp_path,
+            version_resolver=lambda name: None,
+            url_downloader=silent_downloader,
+        )
+    assert client.upload_calls == []
+
+
+def test_single_file_passes_hf_token_to_url_downloader(tmp_path, monkeypatch):
+    """HF_TOKEN reaches the url downloader (same contract as the
+    llama-server entrypoint) instead of always downloading anonymously."""
+    client = FakeS3Client()
+    client.buckets.add(BUCKET)
+    set_mlflow_env(monkeypatch)
+    monkeypatch.setenv("HF_TOKEN", "hf-secret-token")
+    monkeypatch.setattr(model_sync, "_register_mlflow", lambda name, source: None)
+    downloads: list[tuple[str, str, str]] = []
+
+    sync_single_file_model(
+        settings=make_settings(),
+        client=client,
+        model_url=GGUF_URL,
+        scratch_dir=tmp_path,
+        version_resolver=lambda name: None,
+        url_downloader=make_url_downloader(downloads),
+    )
+
+    assert downloads[0][2] == "hf-secret-token"
