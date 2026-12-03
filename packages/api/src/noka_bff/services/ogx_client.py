@@ -19,6 +19,11 @@ SSE_DONE_SENTINEL = "data: [DONE]"
 FILE_SEARCH_TOOL_TYPE = "file_search"
 VECTOR_STORES_PATH = "/v1/vector_stores"
 VECTOR_STORE_LIST_PAGE_SIZE = 100
+UUID_MARKER_START = "<|"
+UUID_MARKER_LENGTH = len("<|00000000-0000-0000-0000-000000000000|>")
+UUID_MARKER_PATTERN = re.compile(
+    r"<\|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\|>", re.IGNORECASE
+)
 # Seeder-stamped filenames carry a chunk suffix
 # ("ran/gnb#chunk-0003-1a2b3c4d.md") — strip it so users see the source
 # runbook name. Mirrors bootstrap.docling_parse.chunk_filename.
@@ -135,14 +140,20 @@ class OgxClient:
             raise OgxUnavailableError(f"OGX unreachable: {error}") from error
 
     async def _parse_sse(self, response: httpx.Response) -> AsyncIterator[dict]:
+        pending_text = ""
         async for line in response.aiter_lines():
             if not line.startswith(SSE_DATA_PREFIX) or line == SSE_DONE_SENTINEL:
                 continue
             payload = json.loads(line[len(SSE_DATA_PREFIX) :])
             event_type = payload.get("type", "")
             if event_type == EVENT_OUTPUT_TEXT_DELTA:
-                yield {"type": "delta", "text": payload.get("delta", "")}
+                text, pending_text = _filter_uuid_markers(pending_text + payload.get("delta", ""))
+                if text:
+                    yield {"type": "delta", "text": text}
             elif event_type == EVENT_COMPLETED:
+                if pending_text:
+                    yield {"type": "delta", "text": pending_text}
+                    pending_text = ""
                 citations = extract_citations(payload.get("response", {}))
                 if citations:
                     yield {"type": "citations", "citations": citations}
@@ -157,6 +168,8 @@ class OgxClient:
                 # Request-level failures (e.g. unknown model) arrive as error
                 # events inside an HTTP-200 stream.
                 raise OgxUnavailableError(f"OGX stream error: {payload.get('message', 'unknown')}")
+        if pending_text:
+            yield {"type": "delta", "text": pending_text}
 
     async def search(self, query: str, top_k: int) -> list[dict]:
         """Vector search over the configured OGX vector store.
@@ -178,6 +191,20 @@ class OgxClient:
         if response.status_code != httpx.codes.OK:
             raise OgxUnavailableError(f"OGX responded HTTP {response.status_code}")
         return normalize_chunks(response.json().get("data", []))
+
+
+def _filter_uuid_markers(text: str) -> tuple[str, str]:
+    """Return visible text and a suffix that may complete in the next delta."""
+    # Find the suffix before stripping complete markers so text on either side
+    # of a removed marker cannot turn into a new marker across deltas.
+    marker_start = text.rfind(UUID_MARKER_START[0])
+    if marker_start != -1:
+        suffix = text[marker_start:]
+        if len(suffix) < UUID_MARKER_LENGTH and (
+            UUID_MARKER_START.startswith(suffix) or suffix.startswith(UUID_MARKER_START)
+        ):
+            return UUID_MARKER_PATTERN.sub("", text[:marker_start]), suffix
+    return UUID_MARKER_PATTERN.sub("", text), ""
 
 
 def extract_citations(response: dict) -> list[dict]:

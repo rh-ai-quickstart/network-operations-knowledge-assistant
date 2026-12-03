@@ -14,6 +14,11 @@ OGX_SSE_BODY = "\n".join(
     [
         'data: {"type": "response.output_text.delta", "delta": "Check the "}',
         'data: {"type": "response.output_text.delta", "delta": "BGP flap runbook."}',
+        'data: {"type": "response.output_text.delta", "delta": "<"}',
+        'data: {"type": "response.output_text.delta", "delta": "|5e93c309-5b1a-"}',
+        'data: {"type": "response.output_text.delta", "delta": "447d-ac96-13eceb33d5be|>"}',
+        'data: {"type": "response.output_text.delta", "delta": " Use metric < 10."}',
+        'data: {"type": "response.output_text.delta", "delta": " Keep <|example|>."}',
         "data: [DONE]",
         "data: "
         + json.dumps(
@@ -57,7 +62,9 @@ def test_chat_streams_deltas_citations_and_done(client):
     assert events[0]["type"] == "session"
     assert events[0]["session_id"]
     deltas = [e for e in events if e["type"] == "delta"]
-    assert "".join(d["text"] for d in deltas) == "Check the BGP flap runbook."
+    assert "".join(d["text"] for d in deltas) == (
+        "Check the BGP flap runbook. Use metric < 10. Keep <|example|>."
+    )
     citations = [e for e in events if e["type"] == "citations"]
     assert citations[0]["citations"][0]["file_id"] == "file-1"
     done = events[-1]
