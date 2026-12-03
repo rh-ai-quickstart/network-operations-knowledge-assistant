@@ -94,8 +94,9 @@ services:
       context: serving/llama-server
     environment:
       # Served model (packaged default: openai/gpt-oss-20b's GGUF). Swap
-      # via NOKA_MODEL_PATH + NOKA_MODEL_ID (see .env.example) — the OGX
-      # model id below must move with the file.
+      # via NOKA_MODEL_PATH + NOKA_MODEL_ID (both documented in
+      # .env.example) — the OGX model id must move with the file, or the
+      # stack comes up "healthy" serving the old GGUF under the new id.
       MODEL_PATH: ${NOKA_MODEL_PATH:-/artifacts/models/gpt-oss-20b.gguf}
       CTX_SIZE: "8192"
     volumes:

@@ -49,10 +49,12 @@ SERVING_DEVICE ?= cpu
 MODEL_URL ?=
 MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
 # -- Served model identity for the smoke tests (chart value
-# serving.modelId; the /v1/checks bodies need its short name — the last
-# path segment — because the guardrails server matches it against the
-# config's main model). Keep in sync with serving.modelId when swapping
-# the served model.
+# serving.modelId; the /v1/checks bodies carry its short name — the
+# last path segment — because nemoguardrails validates the request as
+# an OpenAI chat completion, which requires a non-empty model). The
+# value is never used to call an LLM and any non-empty string passes
+# (see guardrails_client.py); deriving it from serving.modelId just
+# keeps the smoke tracking the served model on a swap.
 MODEL_ID ?= openai/gpt-oss-20b
 MODEL_SHORT_NAME ?= $(notdir $(MODEL_ID))
 # Extra helm VALUE flags appended to deploy (e.g. HELM_SET=--set foo=bar)
@@ -328,19 +330,40 @@ helm-template: helm-dep
 	# Model-swap consistency guards (APPENG-7137): changing
 	# serving.modelId without repointing ogx-ai.models.noka-llm.url, or
 	# without recompiling chart/files/pipeline-manifest.yaml, must fail
-	# the render — silently succeeding would deploy a chat path whose
-	# OGX provider points at a predictor Service that does not exist and
-	# a fine-tuning chain training the previous base model.
+	# the render — succeeding would deploy a chat path whose OGX pod
+	# hangs in Init:0/1 (the ogx-ai subchart's wait-for-models init
+	# container retries the stale predictor URL forever) and a
+	# fine-tuning chain training the previous base model.
 	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model >/dev/null 2>&1; then \
 		echo "helm-template FAILED: serving.modelId swap with a stale ogx-ai.models.noka-llm.url must be rejected"; exit 1; fi
+	# ogx guard heuristics (APPENG-7149): the URL-shape match must go
+	# through the host's first DNS label, so FQDN and scheme-less
+	# predictor spellings cannot bypass the guard — while a custom
+	# external -vllm host (not a chart-rendered predictor, not the
+	# in-cluster predictor port) still passes untouched.
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model --set-string ogx-ai.models.noka-llm.url=http://gpt-oss-20b-vllm.default.svc.cluster.local:80/v1 >/dev/null 2>&1; then \
+		echo "helm-template FAILED: serving.modelId swap with an FQDN ogx-ai.models.noka-llm.url must be rejected"; exit 1; fi
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model --set-string ogx-ai.models.noka-llm.url=gpt-oss-20b-vllm:80/v1 >/dev/null 2>&1; then \
+		echo "helm-template FAILED: serving.modelId swap with a scheme-less ogx-ai.models.noka-llm.url must be rejected"; exit 1; fi
+	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set-string ogx-ai.models.noka-llm.url=http://shared-vllm:8000/v1 >/dev/null 2>&1; then \
+		echo "helm-template FAILED: a custom external -vllm endpoint must pass the ogx guard"; exit 1; fi
 	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set pipelines.enabled=true --set serving.modelId=org/test-model >/dev/null 2>&1; then \
 		echo "helm-template FAILED: serving.modelId swap with a stale compiled pipeline manifest must be rejected"; exit 1; fi
+	# Pipeline manifest guard anchor (APPENG-7149): a swap to a model id
+	# that is a SUBSTRING of the old one (gpt-oss-20b of
+	# openai/gpt-oss-20b) passed the old bare-substring guard vacuously
+	# against a stale manifest — the anchored checkpoint-prefix check
+	# must reject it.
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set pipelines.enabled=true --set serving.modelId=gpt-oss-20b >/dev/null 2>&1; then \
+		echo "helm-template FAILED: substring-colliding serving.modelId swap with a stale compiled pipeline manifest must be rejected"; exit 1; fi
 	# Positive path: with ogx-ai out of the way (its guard is tested
 	# above), the guardrails-config main model and the BFF's check model
 	# must both follow serving.modelId's short name.
 	MODEL_SWAP="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false \
 		--set guardrails.enabled=true --set serving.modelId=org/test-model)"; \
-	echo "$$MODEL_SWAP" | grep -q "model: test-model" \
+	test -n "$$MODEL_SWAP" \
+		|| { echo "helm-template FAILED: model-swap positive render failed"; exit 1; }; \
+	echo "$$MODEL_SWAP" | grep -q "model: test-model$$" \
 		|| { echo "helm-template FAILED: guardrails config main model does not follow serving.modelId"; exit 1; }; \
 	echo "$$MODEL_SWAP" | grep -A1 "name: GUARDRAILS_CHECK_MODEL" | grep -q '"test-model"' \
 		|| { echo "helm-template FAILED: BFF GUARDRAILS_CHECK_MODEL does not follow serving.modelId"; exit 1; }; \

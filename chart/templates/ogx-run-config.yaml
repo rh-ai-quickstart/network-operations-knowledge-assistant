@@ -5,17 +5,40 @@
        feeds the ogx-ai subchart directly (which fabricates a URL for
        empty values and probes the raw value in its wait-for-models init
        container), so the parent chart cannot template it. A model swap
-       that forgets to repoint it would otherwise fail SILENTLY: OGX
-       would register a provider pointing at a predictor Service that no
-       longer exists (HTTP 404 / connection refused at chat time). The
-       guard matches only URLs shaped like an llm-service predictor
-       (host ending in -vllm); anything else (llama-server dev path,
-       custom external endpoint) passes through untouched. */}}
+       that forgets to repoint it fails loudly but painfully: the
+       ogx-ai wait-for-models init container curls the raw URL in an
+       unbounded retry loop, so a stale URL hangs the OGX pod in
+       Init:0/1 — visible, but a hung init container is far harder to
+       diagnose than a render failure. The guard catches it before
+       deploy.
+
+       Heuristic (APPENG-7149): the URL is treated as pointing at an
+       llm-service predictor when its host's FIRST DNS LABEL (scheme
+       stripped, so the FQDN spelling
+       http://<name>-vllm.<ns>.svc.cluster.local:80/v1 and the
+       scheme-less <name>-vllm:80/v1 are matched too) ends in -vllm and
+       differs from the predictor serving.modelId renders
+       (noka.predictorService). That alone would false-fail a custom
+       in-cluster endpoint whose host happens to end in -vllm
+       (http://shared-vllm:8000/v1), so the mismatch must also name a
+       predictor this chart actually renders (an enabled
+       llm-service.models key) or use the in-cluster predictor port
+       (:80, or no port — HTTP's default): anything else passes
+       through untouched (llama-server dev path, custom external
+       endpoint). */}}
 {{- if index .Values "llm-service" "enabled" }}
-{{- $llmUrlHost := regexReplaceAll "https?://([^:/]+).*" (index .Values "ogx-ai" "models" "noka-llm" "url") "$1" }}
+{{- $llmHost := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://" (index .Values "ogx-ai" "models" "noka-llm" "url") "" }}
+{{- $llmLabel := regexFind "^[^.:/]+" $llmHost }}
+{{- $llmPort := regexFind ":[0-9]+" $llmHost }}
 {{- $predictor := include "noka.predictorService" . }}
-{{- if and (hasSuffix "-vllm" $llmUrlHost) (ne $llmUrlHost $predictor) }}
-{{- fail (printf "ogx-ai.models.noka-llm.url points at the llm-service predictor %q but serving.modelId (%s) renders predictor %q — update the url (or disable llm-service on the cpu-dev path) so OGX registers the served model" $llmUrlHost .Values.serving.modelId $predictor) }}
+{{- $chartPredictors := list }}
+{{- range $key, $model := index .Values "llm-service" "models" }}
+{{- if or (not (hasKey $model "enabled")) $model.enabled }}
+{{- $chartPredictors = append $chartPredictors (printf "%s-vllm" $key) }}
+{{- end }}
+{{- end }}
+{{- if and (hasSuffix "-vllm" $llmLabel) (ne $llmLabel $predictor) (or (has $llmLabel $chartPredictors) (eq $llmPort ":80") (eq $llmPort "")) }}
+{{- fail (printf "ogx-ai.models.noka-llm.url host %q names an llm-service predictor that serving.modelId (%s) does not render (it renders %q) — repoint the url at the swapped model's predictor or a custom endpoint so OGX registers the served model" $llmLabel .Values.serving.modelId $predictor) }}
 {{- end }}
 {{- end }}
 {{- /* ogx-ai.models.noka-llm.url may point at the chart-rendered

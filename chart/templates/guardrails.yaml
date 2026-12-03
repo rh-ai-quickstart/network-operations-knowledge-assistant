@@ -19,14 +19,16 @@ metadata:
     app.kubernetes.io/name: guardrails-config
     app.kubernetes.io/part-of: {{ .Chart.Name }}
 data:
-  config.yaml: |
-    {{/* The config's main-model entry (a defensive placeholder the
+  {{- /* The config's main-model entry (a defensive placeholder the
           pattern-only rails never call — see the file header) follows
           serving.modelId's short name, so a model swap cannot leave the
           guardrails config naming a model the deployment no longer
           serves. The replaced literal is the same default the BFF's
           DEFAULT_GUARDRAILS_CHECK_MODEL pins (test_guardrails_config.py
-          keeps file and BFF defaults from drifting apart). */}}
+          keeps file and BFF defaults from drifting apart). The comment
+          lives OUTSIDE the literal block: rendered inside it, it left a
+          whitespace-only first line in the guardrails config. */}}
+  config.yaml: |
 {{ .Files.Get "files/guardrails/config.yaml" | replace "model: gpt-oss-20b" (printf "model: %s" (include "noka.modelName" .)) | indent 4 }}
   rails.co: |
 {{ .Files.Get "files/guardrails/rails.co" | indent 4 }}

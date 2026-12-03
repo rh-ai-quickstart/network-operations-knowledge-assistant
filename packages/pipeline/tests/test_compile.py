@@ -301,3 +301,26 @@ def test_checked_in_manifest_is_namespace_agnostic():
     )
     for doc in yaml.safe_load_all(DEFAULT_OUTPUT.read_text(encoding="utf-8")):
         assert doc["metadata"]["namespace"] == NAMESPACE_PLACEHOLDER
+
+
+def test_checked_in_manifest_matches_chart_values(values, tmp_path: Path):
+    """Compile-and-diff staleness guard (APPENG-7149): the committed
+    manifest must be exactly what ``make pipelines-compile`` regenerates
+    from the checked-in chart values.
+
+    The Helm render guard in chart/templates/pipeline.yaml anchors on
+    the manifest's baked checkpoint prefix, so it catches model
+    identity drift at deploy time — but only this regeneration diff
+    catches EVERY stale bake (images, teacher URL, vLLM args, S3 keys,
+    resources), including swaps whose model id is a substring of the
+    old one (openai/gpt-oss-20b -> gpt-oss-20b) that a substring guard
+    passes vacuously. Runs in CI via ``make test``."""
+    output = tmp_path / "pipeline-manifest.yaml"
+    compile_pipeline(config_from_values(values), values, output=output)
+    regenerated = output.read_text(encoding="utf-8")
+    committed = DEFAULT_OUTPUT.read_text(encoding="utf-8")
+    assert regenerated == committed, (
+        "chart/files/pipeline-manifest.yaml is stale — it differs from what "
+        "`make pipelines-compile` regenerates from chart/values.yaml; recompile "
+        "and commit the result"
+    )
