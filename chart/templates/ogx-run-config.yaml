@@ -8,13 +8,23 @@
        Heuristic: the URL targets an llm-service predictor when its
        host's first DNS label (scheme stripped) ends in -vllm and
        differs from noka.predictorService, AND it names a predictor this
-       chart renders (an enabled llm-service.models key) or uses port
-       :80/no port. Anything else (llama-server, custom endpoint, other
-       ports) passes through. */}}
+       chart renders (an enabled llm-service.models key) or is an
+       in-cluster-shaped host (:80/no port on a bare single-label
+       Service name or a .svc DNS suffix). Anything else — llama-server,
+       an external -vllm endpoint on any port including 80, any other
+       host — passes through. Residual limit: an external host that is
+       both a single DNS label and port-80/port-less is indistinguishable
+       from an in-cluster Service name and still fails. */}}
 {{- if index .Values "llm-service" "enabled" }}
 {{- $llmHost := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://" (index .Values "ogx-ai" "models" "noka-llm" "url") "" }}
 {{- $llmLabel := regexFind "^[^.:/]+" $llmHost }}
 {{- $llmPort := regexFind ":[0-9]+" $llmHost }}
+{{- /* Port :80/no-port alone must not condemn an external -vllm host
+       (port 80 is a legitimate custom-endpoint port), so the port
+       disjunct also requires an in-cluster-shaped hostname: no dot (a
+       bare Service name) or a .svc DNS suffix. */}}
+{{- $llmHostname := regexReplaceAll ":[0-9]+$" $llmHost "" }}
+{{- $inClusterHostname := or (not (contains "." $llmHostname)) (contains ".svc" $llmHostname) }}
 {{- $predictor := include "noka.predictorService" . }}
 {{- $chartPredictors := list }}
 {{- range $key, $model := index .Values "llm-service" "models" }}
@@ -22,7 +32,7 @@
 {{- $chartPredictors = append $chartPredictors (printf "%s-vllm" $key) }}
 {{- end }}
 {{- end }}
-{{- if and (hasSuffix "-vllm" $llmLabel) (ne $llmLabel $predictor) (or (has $llmLabel $chartPredictors) (eq $llmPort ":80") (eq $llmPort "")) }}
+{{- if and (hasSuffix "-vllm" $llmLabel) (ne $llmLabel $predictor) (or (has $llmLabel $chartPredictors) (and (or (eq $llmPort ":80") (eq $llmPort "")) $inClusterHostname)) }}
 {{- fail (printf "ogx-ai.models.noka-llm.url host %q names an llm-service predictor that serving.modelId (%s) does not render (it renders %q) — repoint the url at the swapped model's predictor or a custom endpoint so OGX registers the served model" $llmLabel .Values.serving.modelId $predictor) }}
 {{- end }}
 {{- end }}

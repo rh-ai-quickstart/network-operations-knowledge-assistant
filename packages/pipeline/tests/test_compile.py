@@ -467,7 +467,7 @@ def test_checked_in_manifest_is_namespace_agnostic():
 def test_checked_in_manifest_matches_chart_values(values, tmp_path: Path):
     """Compile-and-diff staleness guard (APPENG-7149): the committed
     manifest must be exactly what ``make pipelines-compile`` regenerates
-    from the checked-in chart values.
+    from the DEFAULT chart values (chart/values.yaml alone — no overlay).
 
     The Helm render guard in chart/templates/pipeline.yaml anchors on
     the manifest's baked checkpoint prefix, so it catches model
@@ -475,13 +475,24 @@ def test_checked_in_manifest_matches_chart_values(values, tmp_path: Path):
     catches EVERY stale bake (images, teacher URL, vLLM args, S3 keys,
     resources), including swaps whose model id is a substring of the
     old one (openai/gpt-oss-20b -> gpt-oss-20b) that a substring guard
-    passes vacuously. Runs in CI via ``make test``."""
+    passes vacuously. Runs in CI via ``make test``.
+
+    GPU flow: ``make pipelines-compile SERVING_DEVICE=gpu`` layers
+    chart/values-gpu.yaml on top and bakes a GPU-flavored manifest (GPU
+    tolerations, 32k args). That result must NOT be committed — the
+    repo carries one canonical manifest and this test pins it to the
+    default serving shape; a GPU pipeline deploy regenerates locally
+    with the overlay and deploys that artifact (see the compile module
+    docstring)."""
     output = tmp_path / "pipeline-manifest.yaml"
     compile_pipeline(config_from_values(values), values, output=output)
     regenerated = output.read_text(encoding="utf-8")
     committed = DEFAULT_OUTPUT.read_text(encoding="utf-8")
     assert regenerated == committed, (
         "chart/files/pipeline-manifest.yaml is stale — it differs from what "
-        "`make pipelines-compile` regenerates from chart/values.yaml; recompile "
-        "and commit the result"
+        "`make pipelines-compile` regenerates from chart/values.yaml (the "
+        "default serving shape; a SERVING_DEVICE=gpu compile bakes a "
+        "GPU-flavored manifest that is a local deploy artifact, not the "
+        "committed one); recompile with the default SERVING_DEVICE and "
+        "commit the result"
     )

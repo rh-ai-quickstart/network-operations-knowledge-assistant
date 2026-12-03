@@ -27,8 +27,9 @@ BLOCKED_STATUS = "blocked"
 RECOGNIZED_STATUSES = frozenset({"passed", "modified", BLOCKED_STATUS})
 
 # The /v1/checks request is validated as an OpenAI chat completion, so a
-# non-empty ``model`` is REQUIRED (the server returns 422 without it). The
-# value is never used to call an LLM — the noka rails are pattern-only.
+# ``model`` field is REQUIRED (the server 422s when the key is missing; an
+# empty value passes). The value is never used to call an LLM — the noka
+# rails are pattern-only.
 
 # Benign operational text for the health gate: no rail matches it, so a
 # correctly wired deployment answers "passed".

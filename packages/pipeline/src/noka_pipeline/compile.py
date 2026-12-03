@@ -22,6 +22,14 @@ namespace at render time — one manifest serves every namespace. A custom
 registry deployment regenerates with its values:
 ``pipelines-compile HELM_SET=--set global.imageRegistry=...`` style flags
 are not needed — pass the same ``-f``/``--set`` inputs as the deploy.
+
+The committed manifest tracks the DEFAULT chart values (values.yaml
+alone): ``make pipelines-compile SERVING_DEVICE=gpu`` layers
+values-gpu.yaml and bakes a GPU-flavored manifest (GPU tolerations,
+32k args) that is a local deploy artifact for a GPU pipeline deploy —
+committing it fails the compile-and-diff test in tests/test_compile.py
+on purpose, since the repo carries one canonical manifest and it must
+match the default serving shape.
 """
 
 import argparse

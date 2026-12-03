@@ -50,7 +50,8 @@ MODEL_URL ?=
 MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
 # -- Served model identity for the smoke tests (chart value
 # serving.modelId). Only its short name is used, in /v1/checks bodies
-# (nemoguardrails requires a non-empty model); any non-empty string passes.
+# (nemoguardrails requires a model field; the value itself is unused, so
+# any string passes).
 MODEL_ID ?= openai/gpt-oss-20b
 MODEL_SHORT_NAME ?= $(notdir $(MODEL_ID))
 SERVING_CHECKPOINT_URI ?=
@@ -313,42 +314,57 @@ helm-template: helm-dep
 		echo "$$PROMOTED" | grep -q 'name: wait-for-promoted-predictor'; \
 	done
 	# Negative paths: the eval-job template's `fail` guards must reject an
-	# enabled job without a runId or without the MLflow it logs to.
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true >/dev/null 2>&1; then \
-		echo "helm-template FAILED: evals.job.enabled without evals.job.runId must be rejected"; exit 1; fi
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci --set mlflow.enabled=false >/dev/null 2>&1; then \
-		echo "helm-template FAILED: evals.job.enabled without mlflow.enabled must be rejected"; exit 1; fi
+	# enabled job without a runId or without the MLflow it logs to. Each
+	# rejection is asserted through scripts/helm-reject.sh, which greps
+	# stderr for the guard's own message — an unrelated render regression
+	# under the same --set combo cannot make the checks pass vacuously.
+	sh scripts/helm-reject.sh "evals.job.runId must be set when evals.job.enabled=true" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true
+	sh scripts/helm-reject.sh "evals.job.enabled requires mlflow.enabled=true" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci --set mlflow.enabled=false
 	# Negative paths: passthrough TLS and an empty --base-model must fail
 	# the render, not deploy and fail later.
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ui.route.tls.termination=passthrough >/dev/null 2>&1; then \
-		echo "helm-template FAILED: ui.route.tls passthrough with insecureEdgeTerminationPolicy must be rejected"; exit 1; fi
+	sh scripts/helm-reject.sh "insecureEdgeTerminationPolicy is only valid with edge/reencrypt" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ui.route.tls.termination=passthrough
 	# Positive path: passthrough with insecureEdgeTerminationPolicy
 	# explicitly unset must still render (the guard rejects only the
 	# combo) — catches an over-broad guard rejecting all passthrough.
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ui.route.tls.termination=passthrough --set ui.route.tls.insecureEdgeTerminationPolicy=null > /dev/null
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set osft.enabled=true --set serving.modelId="" >/dev/null 2>&1; then \
-		echo "helm-template FAILED: an empty --base-model TrainJob must be rejected"; exit 1; fi
+	sh scripts/helm-reject.sh "osft: --base-model would render empty" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set osft.enabled=true --set serving.modelId=""
 	# Model-swap consistency guards: changing serving.modelId without
 	# repointing ogx-ai.models.noka-llm.url or recompiling the pipeline
 	# manifest must fail the render (otherwise the OGX pod hangs on the
 	# stale predictor URL and the pipeline trains the previous model).
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model >/dev/null 2>&1; then \
-		echo "helm-template FAILED: serving.modelId swap with a stale ogx-ai.models.noka-llm.url must be rejected"; exit 1; fi
+	sh scripts/helm-reject.sh "names an llm-service predictor" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model
 	# ogx guard heuristics: the URL-shape match goes through the host's
-	# first DNS label, so FQDN/scheme-less spellings cannot bypass it
-	# while a custom external -vllm host still passes.
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model --set-string ogx-ai.models.noka-llm.url=http://gpt-oss-20b-vllm.default.svc.cluster.local:80/v1 >/dev/null 2>&1; then \
-		echo "helm-template FAILED: serving.modelId swap with an FQDN ogx-ai.models.noka-llm.url must be rejected"; exit 1; fi
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model --set-string ogx-ai.models.noka-llm.url=gpt-oss-20b-vllm:80/v1 >/dev/null 2>&1; then \
-		echo "helm-template FAILED: serving.modelId swap with a scheme-less ogx-ai.models.noka-llm.url must be rejected"; exit 1; fi
+	# first DNS label, so FQDN/scheme-less/port-less spellings cannot
+	# bypass it while custom external -vllm hosts still pass on any port.
+	sh scripts/helm-reject.sh "names an llm-service predictor" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model --set-string ogx-ai.models.noka-llm.url=http://gpt-oss-20b-vllm.default.svc.cluster.local:80/v1
+	sh scripts/helm-reject.sh "names an llm-service predictor" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model --set-string ogx-ai.models.noka-llm.url=gpt-oss-20b-vllm:80/v1
+	sh scripts/helm-reject.sh "names an llm-service predictor" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model --set-string ogx-ai.models.noka-llm.url=http://gpt-oss-20b-vllm/v1
+	# A non-80 port kills the port disjunct, so this case makes the
+	# chart-rendered-predictor match solely load-bearing; conversely a
+	# predictor name the chart does not render (renamed models key) makes
+	# the no-port disjunct solely load-bearing.
+	sh scripts/helm-reject.sh "names an llm-service predictor" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.modelId=org/test-model --set-string ogx-ai.models.noka-llm.url=http://gpt-oss-20b-vllm:8080/v1
+	sh scripts/helm-reject.sh "names an llm-service predictor" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set-string ogx-ai.models.noka-llm.url=http://old-model-vllm/v1
 	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set-string ogx-ai.models.noka-llm.url=http://shared-vllm:8000/v1 >/dev/null 2>&1; then \
 		echo "helm-template FAILED: a custom external -vllm endpoint must pass the ogx guard"; exit 1; fi
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set pipelines.enabled=true --set serving.modelId=org/test-model >/dev/null 2>&1; then \
-		echo "helm-template FAILED: serving.modelId swap with a stale compiled pipeline manifest must be rejected"; exit 1; fi
+	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set-string ogx-ai.models.noka-llm.url=http://shared-vllm.mycompany.com/v1 >/dev/null 2>&1; then \
+		echo "helm-template FAILED: an external port-80 -vllm endpoint must pass the ogx guard"; exit 1; fi
+	sh scripts/helm-reject.sh "does not match the manifest's checkpoint prefix" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set pipelines.enabled=true --set serving.modelId=org/test-model
 	# Pipeline manifest guard anchor: a model id that is a substring of
 	# the old one must still be rejected (anchored checkpoint-prefix check).
-	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set pipelines.enabled=true --set serving.modelId=gpt-oss-20b >/dev/null 2>&1; then \
-		echo "helm-template FAILED: substring-colliding serving.modelId swap with a stale compiled pipeline manifest must be rejected"; exit 1; fi
+	sh scripts/helm-reject.sh "does not match the manifest's checkpoint prefix" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set pipelines.enabled=true --set serving.modelId=gpt-oss-20b
 	# Pipeline name guard: the KFP name is compile-baked, so a deploy-time
 	# pipelines.pipelineName override diverging from the compiled manifest
 	# must fail the render; one matching the baked name must pass (guards
@@ -584,7 +600,10 @@ evals-in-cluster: helm-dep
 # Fine-tuning pipeline. The chart renders the compiled Pipeline CRs from
 # chart/files/pipeline-manifest.yaml, a build artifact regenerated by
 # pipelines-compile whenever anything it bakes changes. The namespace is
-# substituted at render time. SERVING_DEVICE is honored like deploy.
+# substituted at render time. SERVING_DEVICE is honored like deploy; a
+# SERVING_DEVICE=gpu compile bakes a GPU-flavored manifest for local GPU
+# deploys — the COMMITTED manifest must stay compiled from the default
+# values (test_checked_in_manifest_matches_chart_values enforces it).
 PIPELINE_COMPILE_VALUES := $(if $(filter gpu,$(SERVING_DEVICE)),--values ../../chart/values.yaml --values ../../chart/values-gpu.yaml,)
 # Pipeline parameter overrides for pipeline-run, e.g.
 # PIPELINE_PARAMS="--param epochs=5 --param learning-rate=5e-5"
