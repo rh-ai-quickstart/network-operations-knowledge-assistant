@@ -1,7 +1,9 @@
 # Self-contained image publishing: builds all five application images
 # with the Makefile CI contract (version / build-all-images /
 # push-all-images, REGISTRY + VERSION variables) and tags them with the
-# chart appVersion, the commit SHA, and latest/dev.
+# chart appVersion, the commit SHA, and latest/dev. The osft-trainer
+# image (huge torch base, only the fine-tuning TrainJob needs it) is
+# published by a separate path-filtered job so untouched pushes skip it.
 #
 # Make target contract (resolved from this repo's Makefile):
 #   - `make version`            → prints the chart appVersion
@@ -9,8 +11,11 @@
 #                                 noka-llama-server, noka-evals at
 #                                 REGISTRY:VERSION
 #   - `make push-all-images`    → pushes the same five repositories
-# No `build-push-images-needed` target exists in this Makefile, so images
-# are always built and published on push to main/dev.
+#   - `make build-osft-images`  → builds noka-osft-trainer at REGISTRY:VERSION
+#   - `make push-osft-images`   → pushes noka-osft-trainer
+# No `build-push-images-needed` target exists in this Makefile, so the
+# five application images are always built and published on push to
+# main/dev; the trainer job applies its own path filter.
 name: Build and push images
 
 on:
@@ -49,11 +54,17 @@ env:
   REGISTRY: quay.io/rh-ai-quickstart
   FORCE_BUILD_ALL: ${{ inputs.force_build_all || 'FALSE' }}
   IMAGE_REPOSITORIES: "quay.io/rh-ai-quickstart/noka-bff quay.io/rh-ai-quickstart/noka-ui quay.io/rh-ai-quickstart/noka-bootstrap quay.io/rh-ai-quickstart/noka-llama-server quay.io/rh-ai-quickstart/noka-evals"
+  OSFT_IMAGE_REPOSITORIES: "quay.io/rh-ai-quickstart/noka-osft-trainer"
 
 jobs:
   build-and-push:
     if: github.repository_owner == 'rh-ai-quickstart' && github.event.repository.fork == false
     runs-on: ubuntu-latest
+    outputs:
+      # Tag list shared with build-and-push-osft so both jobs publish
+      # under identical tags. Always computed (cheap), even when the
+      # five-image build itself is skipped.
+      versions: ${{ steps.version.outputs.versions }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -94,9 +105,11 @@ jobs:
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Always runs (not gated on image-check) so the derived tags are
+      # available as a job output for the osft-trainer job even when the
+      # five-image build is skipped.
       - name: Extract image tags
         id: version
-        if: steps.image-check.outputs.needed == 'true'
         env:
           TARGET_BRANCH: ${{ inputs.target_branch || github.ref_name }}
         run: |
@@ -162,6 +175,90 @@ jobs:
           IFS=' ' read -ra VERSIONS <<< "${IMAGE_TAGS}"
           PRIMARY_TAG="${VERSIONS[0]}"
           for IMAGE in ${IMAGE_REPOSITORIES}; do
+            for TAG in "${VERSIONS[@]:1}"; do
+              echo "Tagging ${IMAGE}:${PRIMARY_TAG} as ${IMAGE}:${TAG}"
+              docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:${PRIMARY_TAG}"
+            done
+          done
+
+  # OSFT trainer image (GAP-12): the torch image is huge and only the
+  # fine-tuning TrainJob (chart: osft.enabled) needs it, so it is built
+  # and pushed only when the training path changed. Independent of the
+  # five-image job (always() — one image failing must not block the
+  # other), but reuses its derived tags via needs.
+  build-and-push-osft:
+    needs: build-and-push
+    if: always() && github.repository_owner == 'rh-ai-quickstart' && github.event.repository.fork == false && needs.build-and-push.outputs.versions != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_branch || github.sha }}
+          # Full history: the path check diffs the push range.
+          fetch-depth: 0
+
+      - name: Check whether the trainer image is needed
+        id: osft-check
+        run: |
+          set -euo pipefail
+          if [ "${FORCE_BUILD_ALL}" = "TRUE" ] || [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+            echo "Manual dispatch or force; building the trainer image."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE_SHA="${{ github.event.before }}"
+          if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "Previous push SHA unavailable; building to be safe."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The training path: the trainer package, the pipeline package,
+          # the chart's training wiring (pipeline manifest, TrainJob/DSPA/
+          # SDG templates, values, appVersion), and the build contract.
+          PATTERN='^(packages/osft-trainer/|packages/pipeline/|chart/files/pipeline-manifest\.yaml|chart/templates/(osft-|pipeline|dspa|sdg)|chart/values[^/]*\.yaml|chart/Chart\.yaml|Makefile)'
+          if git diff --name-only "${BASE_SHA}" "${GITHUB_SHA}" | grep -Eq "${PATTERN}"; then
+            echo "Training path changed; building the trainer image."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No training-path change; skipping the trainer image."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        if: steps.osft-check.outputs.needed == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Quay.io
+        if: steps.osft-check.outputs.needed == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      # No uv/pnpm setup: the image builds from its self-contained
+      # Containerfile (the training toolchain is installed inside).
+      - name: Build trainer image
+        if: steps.osft-check.outputs.needed == 'true'
+        run: |
+          IFS=' ' read -ra VERSIONS <<< "${{ needs.build-and-push.outputs.versions }}"
+          VERSION="${VERSIONS[0]}" make build-osft-images CONTAINER_TOOL=docker
+
+      - name: Push trainer image
+        if: steps.osft-check.outputs.needed == 'true'
+        run: |
+          IFS=' ' read -ra VERSIONS <<< "${{ needs.build-and-push.outputs.versions }}"
+          VERSION="${VERSIONS[0]}" make push-osft-images CONTAINER_TOOL=docker
+
+      - name: Tag pushed trainer image
+        if: steps.osft-check.outputs.needed == 'true'
+        env:
+          IMAGE_TAGS: ${{ needs.build-and-push.outputs.versions }}
+        run: |
+          IFS=' ' read -ra VERSIONS <<< "${IMAGE_TAGS}"
+          PRIMARY_TAG="${VERSIONS[0]}"
+          for IMAGE in ${OSFT_IMAGE_REPOSITORIES}; do
             for TAG in "${VERSIONS[@]:1}"; do
               echo "Tagging ${IMAGE}:${PRIMARY_TAG} as ${IMAGE}:${TAG}"
               docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:${PRIMARY_TAG}"

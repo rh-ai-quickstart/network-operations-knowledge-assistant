@@ -124,8 +124,14 @@ UI_PACKAGE := noka-ui
 # Application images built/pushed together (the chart references them all;
 # the eval image backs the optional in-cluster eval Job).
 APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-evals
+# OSFT trainer image (GAP-12), deliberately separate from APP_IMAGES: the
+# torch image is huge and only the fine-tuning TrainJob (chart: osft.enabled)
+# needs it, so the default dev build/push paths skip it. CI publishes it
+# through its own contract (build-osft-images / push-osft-images, wired to a
+# path-filtered job in build-and-push.yaml).
+OSFT_IMAGES := noka-osft-trainer
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster pipelines-compile pipeline-run
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft containers-push-osft clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images build-osft-images push-osft-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster pipelines-compile pipeline-run
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -206,6 +212,20 @@ push-all-images:
 		$(CONTAINER_TOOL) push $(PUSH_EXTRA_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
 	done
 
+## build-osft-images: CI contract — build the osft trainer image at
+## REGISTRY:VERSION. Separate from build-all-images so the default image
+## set stays small; build-and-push.yaml runs this only when the training
+## path changed (path-filtered job).
+build-osft-images:
+	$(MAKE) containers-build-osft IMAGE_REGISTRY=$(REGISTRY) IMAGE_TAG=$(VERSION)
+
+## push-osft-images: CI contract — push the osft trainer image at REGISTRY:VERSION
+push-osft-images:
+	@for img in $(OSFT_IMAGES); do \
+		echo ">> push $(REGISTRY)/$$img:$(VERSION)"; \
+		$(CONTAINER_TOOL) push $(PUSH_EXTRA_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
+	done
+
 containers-build-api:
 	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-bff:$(IMAGE_TAG) -f packages/api/Containerfile packages/api
 
@@ -223,10 +243,14 @@ containers-build-llama-server:
 # OSFT trainer (GAP-12): built on demand for GPU clusters running the
 # TrainJob (chart: osft.enabled). Deliberately NOT part of
 # containers-build / build-all-images — the torch image is huge and only
-# the fine-tuning path needs it. Push with:
-#   $(CONTAINER_TOOL) push $(IMAGE_REGISTRY)/noka-osft-trainer:$(IMAGE_TAG)
+# the fine-tuning path needs it. Push with containers-push-osft (or the
+# CI contract pair build-osft-images / push-osft-images).
 containers-build-osft:
 	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-osft-trainer:$(IMAGE_TAG) -f packages/osft-trainer/Containerfile .
+
+## containers-push-osft: push the osft trainer image
+containers-push-osft:
+	$(CONTAINER_TOOL) push $(IMAGE_REGISTRY)/noka-osft-trainer:$(IMAGE_TAG)
 
 # The eval image builds from the repo root like the bootstrap image: the
 # eval Job's tasks/fixtures are baked in next to the runner venv.
