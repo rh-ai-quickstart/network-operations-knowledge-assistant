@@ -20,11 +20,15 @@
 {{- /* Name guard: the pipeline's KFP name is compile-baked, so a
        deploy-time pipelines.pipelineName override is silently inert —
        when set it must match the baked name. The anchored line match
-       picks the Pipeline CR's name (the PipelineVersion name carries
-       an image-tag suffix; spec.pipelineName is capitalized
-       differently). */}}
+       (a standalone two-space-indented metadata field) is scoped to
+       the manifest's FIRST document, the Pipeline CR: the
+       PipelineVersion's metadata.name carries an image-tag suffix,
+       and its spec.pipelineName reference is preceded by its field
+       name — so neither can satisfy the match for a value that only
+       the Pipeline CR carries. */}}
+{{- $pipelineDoc := splitList "\n---\n" $manifest | first }}
 {{- if .Values.pipelines.pipelineName }}
-{{- if not (contains (printf "\n  name: %s\n" .Values.pipelines.pipelineName) $manifest) }}
+{{- if not (contains (printf "\n  name: %s\n" .Values.pipelines.pipelineName) $pipelineDoc) }}
 {{- fail (printf "pipelines.pipelineName %q does not match the compiled manifest's Pipeline name — the name is baked at compile time; re-run `make pipelines-compile` with the new value and commit the result, or drop the override" .Values.pipelines.pipelineName) }}
 {{- end }}
 {{- end }}

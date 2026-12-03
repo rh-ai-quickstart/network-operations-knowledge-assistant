@@ -176,7 +176,9 @@ def test_checked_in_manifest_matches_a_fresh_compile(values, tmp_path: Path):
 
     assert fresh.read_text(encoding="utf-8") == DEFAULT_OUTPUT.read_text(encoding="utf-8"), (
         "chart/files/pipeline-manifest.yaml drifted from chart/values.yaml — "
-        "run `make pipelines-compile` and commit the result"
+        "run `make pipelines-compile` and commit the result (a kfp SDK upgrade "
+        "changes the serialized bytes too: regenerate the manifest in the same "
+        "PR as the dependency bump)"
     )
 
 
@@ -227,6 +229,40 @@ def test_non_numeric_timeout_fails_loudly_naming_the_key():
         config_from_values(values)
 
 
+def test_boolean_timeout_fails_loudly_naming_the_key():
+    """YAML true/false: int(True) == 1 would bake a 1-second cap while
+    int(False) fails — the asymmetry hides the typo on the true side."""
+    values = minimal_values(pipelines={"timeouts": {"trainSeconds": True}})
+    with pytest.raises(SystemExit, match=r"trainSeconds.*integer.*True"):
+        config_from_values(values)
+
+
+def test_fractional_timeout_fails_loudly_naming_the_key():
+    """int() silently truncates 14400.5 — a half-second-off cap nobody
+    asked for. (A fractional STRING already fails int() parsing.)"""
+    values = minimal_values(pipelines={"timeouts": {"trainSeconds": 14400.5}})
+    with pytest.raises(SystemExit, match=r"trainSeconds.*integer.*14400.5"):
+        config_from_values(values)
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf")])
+def test_non_finite_timeout_fails_loudly_naming_the_key(non_finite):
+    """NaN passes a `<= 0` check and int(inf) raises a raw OverflowError —
+    neither may reach the baked activeDeadlineSeconds."""
+    values = minimal_values(pipelines={"timeouts": {"trainSeconds": non_finite}})
+    with pytest.raises(SystemExit, match=r"trainSeconds.*integer"):
+        config_from_values(values)
+
+
+def test_scalar_timeouts_block_fails_loudly_naming_the_key():
+    """`timeouts: 3600` (scalar instead of block) must fail naming
+    pipelines.timeouts, not crash with `TypeError: 'int' object is not
+    iterable` — the raw-traceback mode this parser promises to avoid."""
+    values = minimal_values(pipelines={"timeouts": 3600})
+    with pytest.raises(SystemExit, match=r"pipelines\.timeouts.*mapping.*3600"):
+        config_from_values(values)
+
+
 def test_unknown_timeout_key_fails_loudly():
     """A typo'd overlay key must not silently fall back to the packaged
     default, hiding the operator's intent."""
@@ -247,6 +283,40 @@ def test_non_numeric_endpoints_wait_fails_loudly():
     values = minimal_values(pipelines={"evalEndpointsWaitSeconds": "soon"})
     with pytest.raises(SystemExit, match=r"evalEndpointsWaitSeconds.*number"):
         config_from_values(values)
+
+
+def test_boolean_endpoints_wait_fails_loudly():
+    """float(True) == 1.0 would bake a 1-second readiness wait."""
+    values = minimal_values(pipelines={"evalEndpointsWaitSeconds": True})
+    with pytest.raises(SystemExit, match=r"evalEndpointsWaitSeconds.*number.*True"):
+        config_from_values(values)
+
+
+@pytest.mark.parametrize("non_finite", [float("nan"), float("inf")])
+def test_non_finite_endpoints_wait_fails_loudly(non_finite):
+    """NaN/inf both pass a `<= 0` check — the wait must be finite."""
+    values = minimal_values(pipelines={"evalEndpointsWaitSeconds": non_finite})
+    with pytest.raises(SystemExit, match=r"evalEndpointsWaitSeconds.*finite"):
+        config_from_values(values)
+
+
+def test_malformed_judge_threshold_fails_at_compile_time():
+    """A typo'd or out-of-range threshold must fail HERE, not from
+    evals-gate after the 4h sdg + 12h train legs (gate.py fails closed
+    at runtime; this moves the failure to where fixing it is free)."""
+    for bad in ("banana", "8", True, float("nan")):
+        values = minimal_values(evals={"job": {"judge": {"correctnessThreshold": bad}}})
+        with pytest.raises(SystemExit, match=r"evals\.job\.judge\.correctnessThreshold"):
+            config_from_values(values)
+
+
+def test_zero_judge_threshold_bakes_a_pass_always_gate():
+    """Conscious disposition (APPENG-7158 finding 9): an explicit 0.0 is
+    in the gate's own valid range (gate.py accepts 0.0–1.0) and bakes a
+    pass-always threshold — a visible "disable", unlike the packaged
+    default a null/empty falls back to. Compile mirrors the gate."""
+    values = minimal_values(evals={"job": {"judge": {"refusalThreshold": 0}}})
+    assert config_from_values(values).judge_refusal_threshold == "0"
 
 
 def test_chart_template_guards_the_pipeline_name():

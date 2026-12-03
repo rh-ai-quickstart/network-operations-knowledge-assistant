@@ -60,10 +60,10 @@ redeploy. "Per-run parameter" means settable on
 | MLflow workspace (namespace) | release namespace, substituted at render time | Deploy-time (the placeholder pattern) |
 | HF token Secret | `serving.hfToken` | Helm value |
 | Vector store name | `bff.ogxVectorStoreName` | Helm value |
-| Eval-endpoints readiness wait | `pipelines.evalEndpointsWaitSeconds` | Helm value (promoted by APPENG-7127) |
-| Step wall-clock caps (sdg/train/evals/endpoints/promote) | `pipelines.timeouts.*Seconds` | Helm value (promoted by APPENG-7127) |
-| Pipeline's own name | `pipelines.pipelineName` (compile bakes it; `make pipeline-run` resolves the same value) | Helm value (promoted by APPENG-7127) |
-| Judge gate thresholds | `evals.job.judge.correctnessThreshold` / `.refusalThreshold` | Helm value (wired into the pipeline evals step by APPENG-7127) |
+| Eval-endpoints readiness wait | `pipelines.evalEndpointsWaitSeconds` | Helm value (promoted by APPENG-7127; compile-baked only — no chart template reads it, so a deploy-time `--set` override is inert until `make pipelines-compile`) |
+| Step wall-clock caps (sdg/train/evals/endpoints/promote) | `pipelines.timeouts.*Seconds` | Helm value (promoted by APPENG-7127; compile-baked only — no chart template reads them, so a deploy-time `--set` override is inert until `make pipelines-compile`) |
+| Pipeline's own name | `pipelines.pipelineName` (compile bakes it; `make pipeline-run` resolves the same value) | Helm value (promoted by APPENG-7127; a deploy-time override that diverges from the compiled manifest fails the render — `chart/templates/pipeline.yaml` name guard) |
+| Judge gate thresholds | `evals.job.judge.correctnessThreshold` / `.refusalThreshold` | Helm value (wired into the pipeline evals step by APPENG-7127; compile-validated 0.0–1.0 at `make pipelines-compile`). Split consumption: the pipeline bakes them at compile time while `chart/templates/eval-job.yaml` reads them at RENDER time — a deploy-time `--set` override reaches the eval Job immediately but not the pipeline's baked gate env until recompiled, so the two legs would gate on different thresholds. Change them in `chart/values.yaml` + `make pipelines-compile`, not via `--set` |
 | `noka-tuned-llm` bridge Service URL | constant in `definition.py` + `bootstrap.eval_endpoints` | Intentionally constant: an internal contract between two chart-owned components; both sides rename together or not at all |
 | `s4-credentials` / `hf-token` / `openshift-service-ca.crt` object names | constants in `definition.py` | Intentionally constant: chart-rendered object names (internal contract) |
 | S4 endpoint/transport (`http://s4:7480`, insecure) | constants in `definition.py` + `noka.s4Env` helper | Intentionally constant chart-wide literal (the S4 subchart's `fullnameOverride`); promoting it is a whole-chart change, not fine-tuning-specific |
@@ -75,8 +75,8 @@ but not in this pipeline — the evals step runs MCQ + RAGAS and sets
 `EVAL_JUDGE_REQUIRED=false` so its runs gate composite-only. The judge
 threshold values above are wired but inert until that leg lands here —
 inert for *valid* values only: a malformed one (non-numeric, or outside
-0.0–1.0) still makes `evals-gate` print ERROR and exit 1, failing the
-step even on composite-only runs.
+0.0–1.0) is rejected at compile time by `make pipelines-compile`, and
+`evals-gate` still fails closed on one at runtime.
 
 ## Make targets
 

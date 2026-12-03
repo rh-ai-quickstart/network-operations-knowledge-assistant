@@ -237,8 +237,10 @@ pipelines:
   # prefixes the other Jobs use.
   artifactBasePath: pipelines
   # -- Per-step wall-clock caps (seconds), each carried as
-  # activeDeadlineSeconds so a wedged step fails instead of hanging. Raise
-  # per deployment when a leg needs longer. Baked at compile time.
+  # activeDeadlineSeconds so a wedged step fails instead of hanging. On
+  # the train leg the cap bounds the launch-trainjob launcher pod; the
+  # TrainJob it applied keeps running past it. Raise per deployment when
+  # a leg needs longer. Baked at compile time.
   timeouts:
     sdgSeconds: 14400
     trainSeconds: 43200

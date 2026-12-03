@@ -41,6 +41,7 @@ steps need (TrainJob/InferenceService/Deployment/Service + MLflow edit)
 is granted by chart/templates/pipeline-rbac.yaml.
 """
 
+import dataclasses
 import json
 from dataclasses import dataclass
 
@@ -84,12 +85,15 @@ JUDGE_REFUSAL_THRESHOLD_ENV = "EVAL_JUDGE_REFUSAL_THRESHOLD"
 class StepTimeouts:
     """Step wall-clock caps in seconds: each step pod carries its cap as
     ``activeDeadlineSeconds``, enforced by the kubelet — a wedged step's
-    pod is killed and the step fails instead of running forever. Only the
-    sdg default mirrors a chart Job deadline (4h, incl. the teacher wait);
-    the chart TrainJob sets no deadline of its own and the eval Job's is
-    10800s, so training/evals are pipeline-only caps. Per-deployment
-    overrides come from the ``pipelines.timeouts`` chart values via
-    compile.py."""
+    pod is killed and the step fails instead of running forever. On the
+    train leg the killed pod is the ``launch-trainjob`` launcher: the
+    TrainJob it applied keeps running past the cap (bootstrap/trainjob.py
+    design), so the train cap bounds the wait, not the workload. Only
+    the sdg default mirrors a chart Job deadline (4h, incl. the teacher
+    wait); the chart TrainJob sets no deadline of its own and the eval
+    Job's is 10800s, so training/evals are pipeline-only caps.
+    Per-deployment overrides come from the ``pipelines.timeouts`` chart
+    values via compile.py."""
 
     sdg: int = 14400
     train: int = 43200
@@ -98,12 +102,15 @@ class StepTimeouts:
     promote: int = 1800
 
     def __post_init__(self):
-        # K8s rejects a non-positive activeDeadlineSeconds only at pod admission.
-        for step in ("sdg", "train", "evals", "endpoints", "promote"):
-            if getattr(self, step) <= 0:
+        # K8s rejects a non-positive activeDeadlineSeconds only at pod
+        # admission. Iterating dataclasses.fields keeps the check
+        # covering every field — a hardcoded name list would silently
+        # lose a future field's positivity check.
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if value <= 0:
                 raise ValueError(
-                    f"StepTimeouts.{step} must be a positive number of seconds,"
-                    f" got {getattr(self, step)}"
+                    f"StepTimeouts.{field.name} must be a positive number of seconds, got {value}"
                 )
 
 

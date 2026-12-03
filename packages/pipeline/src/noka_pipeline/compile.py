@@ -26,6 +26,7 @@ are not needed — pass the same ``-f``/``--set`` inputs as the deploy.
 
 import argparse
 import copy
+import math
 import sys
 from pathlib import Path
 
@@ -123,11 +124,18 @@ def _step_timeouts(pipelines_values: dict) -> StepTimeouts:
 
     Absent or null keys default to the packaged constant (synthetic/
     minimal values files need not carry the block; a null value is
-    Helm's "unset"). Unknown keys, non-numeric values, and non-positive
-    values fail loudly here, naming the key — instead of a raw traceback,
-    a silently-ignored typo, or a pod Kubernetes rejects at admission
-    hours into a run."""
-    raw = pipelines_values.get("timeouts") or {}
+    Helm's "unset"). A scalar block, unknown keys, booleans, fractional
+    or non-finite seconds, non-numeric values, and non-positive values
+    all fail loudly here, naming the key — instead of a raw traceback, a
+    silently-ignored typo, ``int(True)`` baking a 1-second cap, or a pod
+    Kubernetes rejects at admission hours into a run."""
+    raw = pipelines_values.get("timeouts")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise SystemExit(
+            f"pipelines.timeouts must be a mapping with keys {sorted(TIMEOUT_KEYS)}, got {raw!r}"
+        )
     unknown = sorted(set(raw) - set(TIMEOUT_KEYS))
     if unknown:
         raise SystemExit(
@@ -139,6 +147,14 @@ def _step_timeouts(pipelines_values: dict) -> StepTimeouts:
         value = raw.get(key)
         if value is None:
             continue
+        if isinstance(value, bool):
+            raise SystemExit(
+                f"pipelines.timeouts.{key} must be an integer number of seconds, got {value!r}"
+            )
+        if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+            raise SystemExit(
+                f"pipelines.timeouts.{key} must be an integer number of seconds, got {value!r}"
+            )
         try:
             seconds = int(value)
         except (TypeError, ValueError):
@@ -154,30 +170,57 @@ def _step_timeouts(pipelines_values: dict) -> StepTimeouts:
 def _endpoints_wait_seconds(pipelines_values: dict) -> float:
     """``pipelines.evalEndpointsWaitSeconds`` with the same loud
     semantics as the timeouts: absent/null/empty means the packaged
-    default; anything else must parse as a positive number of seconds
-    (an explicit 0 is an error, not a silent fall-back to 1800)."""
+    default; anything else must parse as a positive, finite number of
+    seconds (an explicit 0 is an error, not a silent fall-back to
+    1800; a boolean or NaN would otherwise coerce to 1.0 and pass the
+    positivity check)."""
     raw = pipelines_values.get("evalEndpointsWaitSeconds")
     if raw is None or raw == "":
         return PipelineConfig.endpoints_wait_seconds
+    if isinstance(raw, bool):
+        raise SystemExit(
+            f"pipelines.evalEndpointsWaitSeconds must be a number of seconds, got {raw!r}"
+        )
     try:
         seconds = float(raw)
     except (TypeError, ValueError):
         raise SystemExit(
             f"pipelines.evalEndpointsWaitSeconds must be a number of seconds, got {raw!r}"
         ) from None
+    if not math.isfinite(seconds):
+        raise SystemExit(
+            f"pipelines.evalEndpointsWaitSeconds must be a finite number of seconds, got {raw!r}"
+        )
     if seconds <= 0:
         raise SystemExit(f"pipelines.evalEndpointsWaitSeconds must be positive, got {seconds}")
     return seconds
 
 
-def _judge_threshold(value) -> str | None:
-    """A gate threshold from ``evals.job.judge.*``: None/empty means "use
-    the gate's packaged defaults" (the baked env stays unset); anything
-    else is string-coerced, so an unquoted YAML float or a
-    ``--set evals.job.judge.correctnessThreshold=0.8`` override does not
-    flow into the baked env as a float."""
+def _judge_threshold(key: str, value) -> str | None:
+    """A gate threshold from ``evals.job.judge.<key>``: None/empty means
+    "use the gate's packaged defaults" (the baked env stays unset);
+    anything else must be a number in the gate's own 0.0–1.0 range
+    (gate.py ``_thresholds_error``) so a typo fails HERE, at compile
+    time — not from the evals step after the 4h sdg + 12h train legs.
+    An explicit 0.0 is valid and bakes a pass-always gate: a conscious
+    "disable this threshold" distinct from the packaged default (unlike
+    the timeouts, where 0 is nonsense and rejected). The value is
+    string-coerced, so an unquoted YAML float or a ``--set`` override
+    does not flow into the baked env as a float."""
     if value is None or value == "":
         return None
+    if isinstance(value, bool):
+        raise SystemExit(
+            f"evals.job.judge.{key} must be a number between 0.0 and 1.0, got {value!r}"
+        )
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError):
+        raise SystemExit(
+            f"evals.job.judge.{key} must be a number between 0.0 and 1.0, got {value!r}"
+        ) from None
+    if not 0.0 <= threshold <= 1.0:
+        raise SystemExit(f"evals.job.judge.{key} must be between 0.0 and 1.0, got {value!r}")
     return str(value)
 
 
@@ -236,8 +279,12 @@ def config_from_values(values: dict) -> PipelineConfig:
         name=pipeline_name_from_values(values),
         step_timeouts=_step_timeouts(pipelines_values),
         endpoints_wait_seconds=_endpoints_wait_seconds(pipelines_values),
-        judge_correctness_threshold=_judge_threshold(judge_values.get("correctnessThreshold")),
-        judge_refusal_threshold=_judge_threshold(judge_values.get("refusalThreshold")),
+        judge_correctness_threshold=_judge_threshold(
+            "correctnessThreshold", judge_values.get("correctnessThreshold")
+        ),
+        judge_refusal_threshold=_judge_threshold(
+            "refusalThreshold", judge_values.get("refusalThreshold")
+        ),
     )
 
 

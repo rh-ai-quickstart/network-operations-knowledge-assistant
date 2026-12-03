@@ -334,6 +334,14 @@ helm-template: helm-dep
 	# the old one must still be rejected (anchored checkpoint-prefix check).
 	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set pipelines.enabled=true --set serving.modelId=gpt-oss-20b >/dev/null 2>&1; then \
 		echo "helm-template FAILED: substring-colliding serving.modelId swap with a stale compiled pipeline manifest must be rejected"; exit 1; fi
+	# Pipeline name guard: the KFP name is compile-baked, so a deploy-time
+	# pipelines.pipelineName override diverging from the compiled manifest
+	# must fail the render; one matching the baked name must pass (guards
+	# against an over-tight guard rejecting every override).
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set pipelines.pipelineName=wrong-name >/dev/null 2>&1; then \
+		echo "helm-template FAILED: a pipelines.pipelineName override diverging from the compiled manifest must be rejected"; exit 1; fi
+	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set pipelines.pipelineName=noka-fine-tuning >/dev/null 2>&1; then \
+		echo "helm-template FAILED: a pipelines.pipelineName override matching the compiled manifest must pass the guard"; exit 1; fi
 	# Positive path: the guardrails-config main model and the BFF's check
 	# model must both follow serving.modelId's short name.
 	MODEL_SWAP="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false \
