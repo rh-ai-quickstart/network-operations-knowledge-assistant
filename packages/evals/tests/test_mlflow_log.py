@@ -246,6 +246,27 @@ def test_log_finished_run_surfaces_missing_run_id():
         make_client(handler).log_finished_run("noka-evals", METRICS)
 
 
+@pytest.mark.parametrize(
+    ("run_create_body", "match"),
+    [
+        ({"run": "oops"}, "non-object 'run'"),
+        ({"run": {"info": "oops"}}, "'info' is not an object"),
+    ],
+)
+def test_log_finished_run_rejects_malformed_run_create_response(run_create_body, match):
+    # A non-dict "run" or "info" in the runs/create response used to die
+    # as AttributeError — outside the ERROR + exit-1 contract.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        if request.url.path.endswith("/runs/create"):
+            return httpx.Response(200, json=run_create_body)
+        raise AssertionError(f"unexpected request: {request.url.path}")
+
+    with pytest.raises(MlflowResultsError, match=match):
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+
+
 def test_log_finished_run_propagates_unrelated_lookup_errors():
     # A lookup failure that is NOT RESOURCE_DOES_NOT_EXIST must surface,
     # not fall through to a create.

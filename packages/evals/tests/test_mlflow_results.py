@@ -62,6 +62,39 @@ def test_register_judges_reuses_matching_versions_and_registers_missing_ones():
     assert registered == definitions
 
 
+@pytest.mark.parametrize(
+    ("scorers_body", "match"),
+    [
+        ({"scorers": 5}, "non-list 'scorers'"),
+        ({"scorers": {"correctness": {}}}, "non-list 'scorers'"),
+        ({"scorers": ["correctness"]}, "non-object scorer entry"),
+        (
+            {"scorers": [{"scorer_name": 5, "serialized_scorer": "{}"}]},
+            "are not strings",
+        ),
+        (
+            {"scorers": [{"scorer_name": "correctness", "serialized_scorer": 5}]},
+            "are not strings",
+        ),
+        (
+            {"scorers": [{"scorer_name": "correctness", "serialized_scorer": "not json"}]},
+            "non-JSON 'serialized_scorer'",
+        ),
+    ],
+)
+def test_register_judges_rejects_malformed_scorers_list(scorers_body, match):
+    # Every malformed scorers/list shape used to escape the judge CLI's
+    # catch tuple as TypeError/KeyError — outside the ERROR + exit-1
+    # contract.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
+        return httpx.Response(200, json=scorers_body)
+
+    with pytest.raises(MlflowResultsError, match=match):
+        make_client(handler).register_judges("noka-evals", {"correctness": {"model": "m"}})
+
+
 def experiment_handler(runs_for_search):
     """Handler answering get-by-name then runs/search, recording requests."""
 
@@ -192,6 +225,16 @@ def test_latest_run_metrics_requires_experiment():
 
     with pytest.raises(MlflowResultsError, match="not found"):
         make_client(handler).latest_run_metrics("missing")
+
+
+def test_latest_run_metrics_rejects_non_object_experiment_value():
+    # A truthy non-dict "experiment" (a gateway misconfiguration) used to
+    # die as AttributeError — outside the ERROR + exit-1 contract.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"experiment": "oops"})
+
+    with pytest.raises(MlflowResultsError, match="non-object 'experiment'"):
+        make_client(handler).latest_run_metrics("noka-evals")
 
 
 def test_latest_run_metrics_raises_on_http_error():

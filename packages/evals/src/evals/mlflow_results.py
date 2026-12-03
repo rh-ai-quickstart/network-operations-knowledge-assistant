@@ -159,6 +159,11 @@ class MlflowEvalsClient:
             "GET", EXPERIMENT_BY_NAME, params={"experiment_name": experiment_name}
         )
         experiment = response.get("experiment") or {}
+        if not isinstance(experiment, dict):
+            raise MlflowResultsError(
+                f"MLflow {EXPERIMENT_BY_NAME} returned a non-object 'experiment' "
+                f"value: {experiment!r}"
+            )
         experiment_id = experiment.get("experiment_id")
         if not experiment_id:
             # Some MLflow fronts normalize 404s into 200 + empty body;
@@ -192,7 +197,17 @@ class MlflowEvalsClient:
             RUN_CREATE,
             json_body={"experiment_id": experiment_id, "start_time": timestamp_ms, "tags": tags},
         )
-        run_id = (created.get("run") or {}).get("info", {}).get("run_id")
+        run = created.get("run") or {}
+        if not isinstance(run, dict):
+            raise MlflowResultsError(
+                f"MLflow {RUN_CREATE} returned a non-object 'run' value: {run!r}"
+            )
+        info = run.get("info") or {}
+        if not isinstance(info, dict):
+            raise MlflowResultsError(
+                f"MLflow {RUN_CREATE} returned a run whose 'info' is not an object: {info!r}"
+            )
+        run_id = info.get("run_id")
         if not run_id:
             raise MlflowResultsError(f"MLflow {RUN_CREATE} returned no run_id: {created}")
         self._request(
@@ -213,11 +228,33 @@ class MlflowEvalsClient:
         """Register the current judge definitions, reusing unchanged versions."""
         experiment_id = self._get_or_create_experiment(experiment_name)
         response = self._request("GET", SCORERS_LIST, params={"experiment_id": experiment_id})
-        registered = {
-            scorer["scorer_name"]: json.loads(scorer["serialized_scorer"])
-            for scorer in response.get("scorers", [])
-            if scorer["scorer_name"] in judges
-        }
+        scorers = response.get("scorers", [])
+        if not isinstance(scorers, list):
+            raise MlflowResultsError(
+                f"MLflow {SCORERS_LIST} returned a non-list 'scorers' value: {scorers!r}"
+            )
+        registered = {}
+        for scorer in scorers:
+            if not isinstance(scorer, dict):
+                raise MlflowResultsError(
+                    f"MLflow {SCORERS_LIST} returned a non-object scorer entry: {scorer!r}"
+                )
+            name = scorer.get("scorer_name")
+            serialized = scorer.get("serialized_scorer")
+            if not isinstance(name, str) or not isinstance(serialized, str):
+                raise MlflowResultsError(
+                    f"MLflow {SCORERS_LIST} returned a scorer entry whose "
+                    f"'scorer_name'/'serialized_scorer' are not strings: {scorer!r}"
+                )
+            if name not in judges:
+                continue
+            try:
+                registered[name] = json.loads(serialized)
+            except ValueError as error:
+                raise MlflowResultsError(
+                    f"MLflow {SCORERS_LIST} returned a non-JSON 'serialized_scorer' "
+                    f"for scorer {name!r}: {error}"
+                ) from error
         for name, definition in judges.items():
             if registered.get(name) == definition:
                 continue
