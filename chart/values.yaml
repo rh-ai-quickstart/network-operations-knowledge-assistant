@@ -144,10 +144,13 @@ ui:
     # domain (the OpenShift default), so an unset host keeps the
     # pre-existing behavior.
     host: ""
-    # -- Route path (uncommon; "/" renders no path constraint, matching
-    # the OpenShift default).
+    # -- Route path (uncommon; "/" renders an explicit `path: /`, which
+    # OpenShift treats the same as no path constraint — its default).
     path: ""
     # -- TLS termination settings, passed through to the Route spec.
+    # Note: insecureEdgeTerminationPolicy is only valid with edge/reencrypt
+    # termination; the chart fails the render on the passthrough combo
+    # (OpenShift route admission would reject it after deploy).
     tls:
       termination: edge
       insecureEdgeTerminationPolicy: Redirect
@@ -577,8 +580,12 @@ pgvector:
 # nomic-ai/nomic-embed-text-v1.5 is a recorded deviation from the
 # spec's OTel-Embedding-109M; it is now overridable, but the dimension
 # must match the chosen model's output (pgvector stores fixed-width
-# vectors, and an existing store cannot be re-dimensioned — swapping
-# the embedding model requires re-seeding the corpus).
+# vectors, and an existing store cannot be re-dimensioned). Changing
+# these on an existing deployment does NOT re-embed the existing
+# store: the seed job refuses to reuse a store whose embedding differs
+# from the requested one. To move an existing deployment to a new
+# embedding model, set bff.ogxVectorStoreName to a fresh name (the
+# seed job creates and fills the new store) and re-seed.
 embedding:
   modelId: nomic-ai/nomic-embed-text-v1.5
   dimension: 768

@@ -54,10 +54,16 @@ true
 {{- end -}}
 
 {{/* Short name of the served model: the last path segment of
-      serving.modelId (openai/gpt-oss-20b -> gpt-oss-20b). Keys the
-      llm-service predictor Service (<name>-vllm), the MLflow registry
-      name, and the cpu-dev GGUF paths, so a model swap propagates from
-      serving.modelId alone. */}}
+      serving.modelId (openai/gpt-oss-20b -> gpt-oss-20b). Feeds the
+      MLflow registry name, the cpu-dev GGUF paths, and the guardrails
+      check model. CONSTRAINT, not derivation: the llm-service
+      predictor Service is named after the llm-service.models MAP KEY
+      (an operator-maintained value this helper does not control), so a
+      model swap requires the map key to equal this short name and the
+      entry's id to equal serving.modelId — otherwise the URLs derived
+      here point at a Service the swap does not render (the
+      ogx-run-config model-swap guard catches the mismatch at render
+      time). */}}
 {{- define "noka.modelName" -}}
 {{- base .Values.serving.modelId -}}
 {{- end -}}
@@ -74,9 +80,14 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* Predictor Service the real serving paths (cpu/gpu) expose: the
-      llm-service subchart names it <model-key>-vllm, where the map key
-      is the model's short name (noka.modelName). */}}
+{{/* Predictor Service name the real serving paths (cpu/gpu) target: the
+      llm-service subchart names it "<map-key>-vllm" from the
+      llm-service.models map key. That key is operator-maintained — NOT
+      derived from serving.modelId — so this helper is correct only
+      while the convention "map key = serving.modelId's short name" is
+      kept; a violation is caught at render time by the ogx-run-config
+      model-swap guard (the URL would name a predictor that does not
+      exist). */}}
 {{- define "noka.predictorService" -}}
 {{- printf "%s-vllm" (include "noka.modelName" .) -}}
 {{- end -}}

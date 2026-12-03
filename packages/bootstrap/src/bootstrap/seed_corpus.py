@@ -139,12 +139,13 @@ def _completed_filenames(store_files: list[dict]) -> set[str]:
 
 
 def _find_or_create_store(ogx: OgxClient, name: str) -> str:
-    for store in ogx.list_vector_stores():
-        if store.get("name") == name:
-            logger.info("reusing vector store %s (%s)", name, store["id"])
-            return store["id"]
     embedding_model = os.environ.get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
     embedding_dimension = int(os.environ.get("EMBEDDING_DIMENSION", EMBEDDING_DIMENSION))
+    for store in ogx.list_vector_stores():
+        if store.get("name") == name:
+            _check_store_embedding(store, name, embedding_model, embedding_dimension)
+            logger.info("reusing vector store %s (%s)", name, store["id"])
+            return store["id"]
     store = ogx.create_vector_store(
         name=name,
         provider_id=DEFAULT_PROVIDER_ID,
@@ -159,6 +160,38 @@ def _find_or_create_store(ogx: OgxClient, name: str) -> str:
         embedding_dimension,
     )
     return store["id"]
+
+
+def _check_store_embedding(
+    store: dict, name: str, requested_model: str, requested_dimension: int
+) -> None:
+    """Refuse store reuse when the requested embedding differs from the store's.
+
+    An existing store's embeddings cannot be re-dimensioned: overriding
+    ``embedding.*`` on an existing deployment changes the OGX run-config's
+    ``default_embedding_model`` (query side) but not the store's embedding
+    (data side), and retrieval silently diverges. The store listing omits
+    the embedding fields only if OGX stops returning them; then there is
+    nothing to compare and reuse proceeds.
+    """
+    mismatches = []
+    existing_model = store.get("embedding_model")
+    existing_dimension = store.get("embedding_dimension")
+    if existing_model is not None and existing_model != requested_model:
+        mismatches.append(f"model {existing_model!r} vs requested {requested_model!r}")
+    if existing_dimension is not None and existing_dimension != requested_dimension:
+        mismatches.append(f"dimension {existing_dimension} vs requested {requested_dimension}")
+    if not mismatches:
+        return
+    raise SeedError(
+        f"vector store {name!r} ({store['id']}) was created with embedding "
+        f"{'; '.join(mismatches)}, so reusing it would leave the store's "
+        f"embeddings on the old model while queries embed with the new one. "
+        f"An existing store cannot be re-embedded: set bff.ogxVectorStoreName "
+        f"to a fresh name (this job creates and fills the new store; the old "
+        f"one can be deleted once the new store verifies) or restore the "
+        f"previous embedding.* values"
+    )
 
 
 def _list_prefix_keys(client, bucket: str, prefix: str):

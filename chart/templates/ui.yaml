@@ -82,6 +82,13 @@ spec:
   selector:
     app: ui
 {{- if .Values.ui.route.enabled }}
+{{- /* Render-time guard: OpenShift route admission rejects
+       insecureEdgeTerminationPolicy on passthrough termination (it is
+       only valid for edge/reencrypt), and Helm cannot know that — the
+       render would succeed and the Route object would never admit. */}}
+{{- if and (eq .Values.ui.route.tls.termination "passthrough") .Values.ui.route.tls.insecureEdgeTerminationPolicy }}
+{{- fail "ui.route.tls: insecureEdgeTerminationPolicy is only valid with edge/reencrypt termination — unset it (or switch termination) for passthrough" }}
+{{- end }}
 ---
 apiVersion: route.openshift.io/v1
 kind: Route
@@ -101,11 +108,11 @@ spec:
   port:
     targetPort: http
   {{- with .Values.ui.route.path }}
-  path: {{ . }}
+  path: {{ . | quote }}
   {{- end }}
+  {{- /* Empty host = the cluster's auto-generated route domain. */}}
   {{- with .Values.ui.route.host }}
-  # Empty host = the cluster's auto-generated route domain.
-  host: {{ . }}
+  host: {{ . | quote }}
   {{- end }}
   tls:
     {{- toYaml .Values.ui.route.tls | nindent 4 }}

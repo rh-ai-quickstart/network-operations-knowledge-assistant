@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 from bootstrap.docling_parse import chunk_digest, chunk_filename, parse_markdown, rag_chunks
 from bootstrap.s4 import S4Settings
-from bootstrap.seed_corpus import SeedError, seed_corpus
+from bootstrap.seed_corpus import (
+    DEFAULT_EMBEDDING_MODEL,
+    EMBEDDING_DIMENSION,
+    SeedError,
+    seed_corpus,
+)
 
 from tests.fake_ogx import FakeOgxClient
 from tests.fake_s3 import FakeS3Client
@@ -78,7 +83,10 @@ def test_seed_uploads_docling_chunks_and_writes_ft_dataset(tmp_path):
     store = ogx.list_vector_stores()[0]
     assert store["name"] == STORE_NAME
     assert store["provider_id"] == "pgvector"
-    assert store["embedding_dimension"] == 768
+    # No-env path: the pinned defaults (must match the chart's embedding
+    # values, which feed EMBEDDING_MODEL / EMBEDDING_DIMENSION).
+    assert store["embedding_model"] == DEFAULT_EMBEDDING_MODEL
+    assert store["embedding_dimension"] == EMBEDDING_DIMENSION
 
     # The FT dataset (same single parse) lands in S4 with the SDG columns.
     rows = ft_rows(s3)
@@ -128,7 +136,10 @@ def test_seed_deletes_legacy_whole_document_files(tmp_path):
     """Pre-chunking whole-document attachments are removed on upgrade."""
     s3, ogx = make_clients(tmp_path)
     store = ogx.create_vector_store(
-        name=STORE_NAME, provider_id="pgvector", embedding_model="m", embedding_dimension=768
+        name=STORE_NAME,
+        provider_id="pgvector",
+        embedding_model=DEFAULT_EMBEDDING_MODEL,
+        embedding_dimension=EMBEDDING_DIMENSION,
     )
     legacy_file_id = ogx.upload_file("ran/gnb.md", GNB_MD)
     ogx.attach_file(store["id"], legacy_file_id, attributes={"filename": "ran/gnb.md"})
@@ -212,13 +223,94 @@ def test_seed_refuses_to_overwrite_ft_dataset_with_zero_rows(tmp_path):
 def test_seed_reuses_existing_store_by_name(tmp_path):
     s3, ogx = make_clients(tmp_path)
     existing = ogx.create_vector_store(
-        name=STORE_NAME, provider_id="pgvector", embedding_model="m", embedding_dimension=768
+        name=STORE_NAME,
+        provider_id="pgvector",
+        embedding_model=DEFAULT_EMBEDDING_MODEL,
+        embedding_dimension=EMBEDDING_DIMENSION,
     )
 
     seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
 
     assert len(ogx.list_vector_stores()) == 1
     assert ogx.list_store_files(existing["id"])
+
+
+def test_seed_raises_when_reused_store_embeds_a_different_model(tmp_path):
+    """A reused store keeps its original embedding — refuse loudly.
+
+    Overriding embedding.* on an existing deployment would change the
+    query-side model but not the store's, silently diverging the two.
+    """
+    s3, ogx = make_clients(tmp_path)
+    ogx.create_vector_store(
+        name=STORE_NAME,
+        provider_id="pgvector",
+        embedding_model="sentence-transformers/old-embed",
+        embedding_dimension=EMBEDDING_DIMENSION,
+    )
+
+    with pytest.raises(SeedError, match="cannot be re-embedded") as excinfo:
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+    # The error names both models and the recovery path.
+    message = str(excinfo.value)
+    assert "sentence-transformers/old-embed" in message
+    assert DEFAULT_EMBEDDING_MODEL in message
+    assert "bff.ogxVectorStoreName" in message
+
+
+def test_seed_raises_when_reused_store_embeds_a_different_dimension(tmp_path):
+    s3, ogx = make_clients(tmp_path)
+    ogx.create_vector_store(
+        name=STORE_NAME,
+        provider_id="pgvector",
+        embedding_model=DEFAULT_EMBEDDING_MODEL,
+        embedding_dimension=1024,
+    )
+
+    with pytest.raises(SeedError, match=r"dimension 1024 vs requested 768"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+
+def test_seed_reuses_store_matching_the_requested_embedding(tmp_path, monkeypatch):
+    """The comparison uses the requested (env) embedding, not the default."""
+    s3, ogx = make_clients(tmp_path)
+    monkeypatch.setenv("EMBEDDING_MODEL", "sentence-transformers/other-embed")
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "1024")
+    existing = ogx.create_vector_store(
+        name=STORE_NAME,
+        provider_id="pgvector",
+        embedding_model="sentence-transformers/other-embed",
+        embedding_dimension=1024,
+    )
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    assert len(results) == 3
+    assert len(ogx.list_vector_stores()) == 1  # reused, not recreated
+    assert ogx.list_store_files(existing["id"])
+
+
+def test_seed_reuses_store_when_listing_omits_embedding_fields(tmp_path):
+    """A listing without embedding fields has nothing to compare — reuse."""
+    s3, ogx = make_clients(tmp_path)
+    existing = ogx.create_vector_store(
+        name=STORE_NAME,
+        provider_id="pgvector",
+        embedding_model=DEFAULT_EMBEDDING_MODEL,
+        embedding_dimension=EMBEDDING_DIMENSION,
+    )
+    del ogx.stores[existing["id"]]["embedding_model"]
+    del ogx.stores[existing["id"]]["embedding_dimension"]
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    assert len(results) == 3
+    assert len(ogx.list_vector_stores()) == 1
 
 
 def test_seed_creates_store_with_env_embedding_model(tmp_path, monkeypatch):

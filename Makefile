@@ -307,6 +307,13 @@ helm-template: helm-dep
 		echo "helm-template FAILED: evals.job.enabled without evals.job.runId must be rejected"; exit 1; fi
 	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci --set mlflow.enabled=false >/dev/null 2>&1; then \
 		echo "helm-template FAILED: evals.job.enabled without mlflow.enabled must be rejected"; exit 1; fi
+	# Negative paths (APPENG-7133): the passthrough TLS combo is rejected
+	# by route admission only after deploy, and an empty --base-model
+	# fails only inside the trainer — both must fail the render instead.
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ui.route.tls.termination=passthrough >/dev/null 2>&1; then \
+		echo "helm-template FAILED: ui.route.tls passthrough with insecureEdgeTerminationPolicy must be rejected"; exit 1; fi
+	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set osft.enabled=true --set serving.modelId="" >/dev/null 2>&1; then \
+		echo "helm-template FAILED: an empty --base-model TrainJob must be rejected"; exit 1; fi
 	# Model-swap consistency guards (APPENG-7137): changing
 	# serving.modelId without repointing ogx-ai.models.noka-llm.url, or
 	# without recompiling chart/files/pipeline-manifest.yaml, must fail
@@ -326,7 +333,28 @@ helm-template: helm-dep
 		|| { echo "helm-template FAILED: guardrails config main model does not follow serving.modelId"; exit 1; }; \
 	echo "$$MODEL_SWAP" | grep -A1 "name: GUARDRAILS_CHECK_MODEL" | grep -q '"test-model"' \
 		|| { echo "helm-template FAILED: BFF GUARDRAILS_CHECK_MODEL does not follow serving.modelId"; exit 1; }; \
-	echo "model-swap guards verified (stale ogx url / stale pipeline manifest rejected; guardrails + BFF check model follow serving.modelId)"
+	echo "$$MODEL_SWAP" | grep -q '"http://test-model-vllm:80/health"' \
+		|| { echo "helm-template FAILED: BFF MODEL_HEALTH_URL does not follow serving.modelId"; exit 1; }; \
+	echo "model-swap guards verified (stale ogx url / stale pipeline manifest rejected; guardrails + BFF check model + BFF health URL follow serving.modelId)"
+	# osft.baseModel precedence (APPENG-7133): an explicit osft.baseModel
+	# must win over a set serving.modelId. The plain osft render above
+	# proves only the fallback direction (serving.modelId used when
+	# baseModel is empty) — an operand inversion of the template's
+	# `default` would pass that check alone.
+	OSFT_BASE="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false \
+		--set osft.enabled=true --set osft.baseModel=org/explicit-base --set serving.modelId=org/test-model)"; \
+	echo "$$OSFT_BASE" | grep -q -- "--base-model=org/explicit-base" \
+		|| { echo "helm-template FAILED: explicit osft.baseModel must win over a set serving.modelId"; exit 1; }; \
+	if echo "$$OSFT_BASE" | grep -q -- "--base-model=org/test-model"; then \
+		echo "helm-template FAILED: serving.modelId leaked into --base-model despite an explicit osft.baseModel"; exit 1; fi; \
+	echo "osft base-model precedence verified (explicit osft.baseModel wins over a set serving.modelId)"
+	# Swapped-model cpu-dev render (APPENG-7133): the derivation helpers
+	# must also render with a swapped model on the llama.cpp path — the
+	# shared-volume GGUF path derives from serving.modelId's short name.
+	CPU_DEV_SWAP="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set serving.modelId=org/test-model)"; \
+	echo "$$CPU_DEV_SWAP" | grep -q "/artifacts/models/test-model.gguf" \
+		|| { echo "helm-template FAILED: cpu-dev GGUF path does not follow serving.modelId"; exit 1; }; \
+	echo "cpu-dev swapped-model render verified (derived GGUF path follows serving.modelId)"
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \

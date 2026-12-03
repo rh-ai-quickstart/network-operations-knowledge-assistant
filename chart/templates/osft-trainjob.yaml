@@ -1,4 +1,14 @@
 {{- if and .Values.osft.enabled .Values.osft.trainJob.enabled }}
+{{- /* Render-time guard: --base-model falls back through
+       osft.baseModel to serving.modelId, and both blank would render
+       "--base-model=" (empty) — the trainer then fails later, inside
+       the cluster, after the Job has been created. Fail the render
+       instead, the same way the pipeline compile path does
+       (packages/pipeline compile.py raises SystemExit when neither
+       osft.baseModel nor serving.modelId is set). */}}
+{{- if not (.Values.osft.baseModel | default .Values.serving.modelId) }}
+{{- fail "osft: --base-model would render empty — set osft.baseModel or serving.modelId" }}
+{{- end }}
 {{- /* In-cluster OSFT fine-tuning (GAP-12): TrainJob handled by the Red
        Hat Training Operator (must be installed cluster-side; the Kind CI
        cluster has neither the operator nor GPUs, hence disabled by
