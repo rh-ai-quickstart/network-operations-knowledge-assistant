@@ -318,6 +318,41 @@ def test_log_finished_run_race_retry_surfaces_persistent_absence():
     assert len(lookups) == 2
 
 
+def test_log_finished_run_race_retry_propagates_unrelated_lookup_errors():
+    # The create-race retry lookup re-wraps only RESOURCE_DOES_NOT_EXIST
+    # into the soft-deleted hint; any other failure must re-raise
+    # unchanged — a regression re-wrapping every retry failure (or
+    # swallowing it) would otherwise pass the suite.
+    seen: list[httpx.Request] = []
+    lookups: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path.endswith("/experiments/get-by-name"):
+            lookups.append(request)
+            if len(lookups) == 1:
+                return httpx.Response(
+                    404, json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "no such"}
+                )
+            # The retry lookup hits an unrelated failure (RBAC, 500, ...).
+            return httpx.Response(403, json={"error_code": "PERMISSION_DENIED", "message": "no"})
+        if path.endswith("/experiments/create"):
+            return httpx.Response(
+                400, json={"error_code": "RESOURCE_ALREADY_EXISTS", "message": "already exists"}
+            )
+        raise AssertionError(f"unexpected request: {request.url.path}")
+
+    with pytest.raises(MlflowResultsError) as excinfo:
+        make_client(handler).log_finished_run("noka-evals", METRICS)
+    assert "HTTP 403" in str(excinfo.value)
+    assert "soft-deleted" not in str(excinfo.value)
+    assert excinfo.value.error_code == "PERMISSION_DENIED"
+    # The retry happened exactly once before the failure surfaced.
+    assert len(lookups) == 2
+    assert not any(request.url.path.endswith("/runs/create") for request in seen)
+
+
 def test_log_finished_run_propagates_unrelated_create_errors():
     # A create failure that is NOT RESOURCE_ALREADY_EXISTS must surface,
     # not be mistaken for a lost race.
