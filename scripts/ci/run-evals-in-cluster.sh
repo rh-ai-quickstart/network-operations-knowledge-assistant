@@ -150,8 +150,12 @@ then
 	# The upgrade can fail AFTER the eval Job was applied (e.g. a
 	# post-upgrade hook blew the 30m budget). set -e would exit here
 	# silently while the Job keeps running (up to its
-	# activeDeadlineSeconds) and may later log a FINISHED MLflow run no
-	# verdict consumed. Name it so the operator can find or clean it up.
+	# activeDeadlineSeconds). The Job's own in-pod gate step consumes its
+	# MLflow run; what goes unconsumed is the Job's exit status — the
+	# verdict this script would have turned into pass/fail — because this
+	# script already exited. The Job may later finish with nobody left to
+	# observe that. Name it so the operator can find, judge, or clean it
+	# up (oc get job below carries the verdict as the Job's status).
 	cat >&2 <<EOF
 ERROR: helm upgrade failed — the eval job may still be running (it is not being waited on).
 Check:   oc get -n $NAMESPACE job/$job

@@ -250,7 +250,25 @@ class MlflowEvalsClient:
             # failing the job with a confusing error.
             if error.error_code != RESOURCE_ALREADY_EXISTS:
                 raise
-            return self._experiment_id(experiment_name)
+            try:
+                return self._experiment_id(experiment_name)
+            except MlflowResultsError as retry_error:
+                if retry_error.error_code != RESOURCE_DOES_NOT_EXIST:
+                    raise
+                # MLflow reserves the names of soft-deleted experiments:
+                # get-by-name says the name is free (RESOURCE_DOES_NOT_EXIST),
+                # create says it is taken (RESOURCE_ALREADY_EXISTS), and the
+                # retry lookup 404s again. Without this wrap the operator
+                # sees "experiment not found" right after "already exists"
+                # with no hint the name is held by a deleted experiment.
+                raise MlflowResultsError(
+                    f"MLflow experiment {experiment_name!r} cannot be created or "
+                    "found: the name is likely held by a soft-deleted experiment "
+                    "(create fails RESOURCE_ALREADY_EXISTS, lookup "
+                    "RESOURCE_DOES_NOT_EXIST) — restore the experiment or log "
+                    "under a new name",
+                    error_code=RESOURCE_DOES_NOT_EXIST,
+                ) from retry_error
         experiment_id = response.get("experiment_id")
         if not experiment_id:
             raise MlflowResultsError(f"MLflow experiment create returned no id: {response}")

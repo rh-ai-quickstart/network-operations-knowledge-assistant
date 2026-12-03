@@ -311,9 +311,16 @@ def test_log_finished_run_survives_experiment_create_race():
 
 def test_log_finished_run_race_retry_surfaces_persistent_absence():
     # The retry is exactly one: if the experiment still does not exist
-    # after the RESOURCE_ALREADY_EXISTS (a server contradiction), the
-    # not-found error surfaces instead of retrying or creating again.
+    # after the RESOURCE_ALREADY_EXISTS, the not-found error surfaces
+    # instead of retrying or creating again. MLflow reserves the names of
+    # soft-deleted experiments, so this exact wire pattern (create says
+    # the name is taken, lookup says it is free) is most often a
+    # soft-deleted experiment holding the name — the error must say so,
+    # not a bare "not found" right after an "already exists".
+    seen: list[httpx.Request] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
         path = request.url.path
         if path.endswith("/experiments/get-by-name"):
             return httpx.Response(
@@ -325,9 +332,13 @@ def test_log_finished_run_race_retry_surfaces_persistent_absence():
             )
         raise AssertionError(f"unexpected request: {request.url.path}")
 
-    with pytest.raises(MlflowResultsError, match="HTTP 404") as excinfo:
+    with pytest.raises(MlflowResultsError, match="soft-deleted") as excinfo:
         make_client(handler).log_finished_run("noka-evals", METRICS)
     assert excinfo.value.error_code == "RESOURCE_DOES_NOT_EXIST"
+    assert "restore" in str(excinfo.value)
+    # Exactly one lookup retry before the error — no retry loop.
+    lookups = [r for r in seen if r.url.path.endswith("/experiments/get-by-name")]
+    assert len(lookups) == 2
 
 
 def test_log_finished_run_propagates_unrelated_create_errors():
