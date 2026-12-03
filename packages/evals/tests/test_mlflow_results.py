@@ -284,6 +284,17 @@ def test_latest_run_metrics_with_run_name_rejects_non_object_data_section():
         make_client(experiment_handler([run])).latest_run_metrics("noka-evals", run_name="evals-x")
 
 
+@pytest.mark.parametrize("tags", ["abc", 5, [42]])
+def test_latest_run_metrics_with_run_name_rejects_malformed_tags(tags):
+    # A non-list tags value or a non-dict tag entry used to die as
+    # AttributeError/TypeError in _run_name_of — the --run-name path walks
+    # tags for every FINISHED run before any metric is read, so the
+    # traceback escaped both CLIs' error contracts.
+    run = {"info": {"status": "FINISHED", "start_time": 1}, "data": {"tags": tags}}
+    with pytest.raises(MlflowResultsError, match="malformed tag entry"):
+        make_client(experiment_handler([run])).latest_run_metrics("noka-evals", run_name="evals-x")
+
+
 def test_from_env_requires_both_env_vars(monkeypatch):
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
     monkeypatch.setenv("MLFLOW_WORKSPACE", "noka")

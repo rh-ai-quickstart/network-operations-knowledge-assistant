@@ -351,12 +351,19 @@ def _run_name_of(run: dict) -> str | None:
     """A run's ``mlflow.runName`` tag value, if set.
 
     ``runs/search`` returns tags as a list of ``{key, value}`` entries
-    under ``data.tags`` (the write side sends the same shape).
+    under ``data.tags`` (the write side sends the same shape). A non-list
+    tags value or a non-dict entry must die as a named MlflowResultsError,
+    not an AttributeError/TypeError traceback — this runs for every
+    FINISHED run on the ``--run-name`` path before any metric is read.
     """
-    for tag in _run_section(run, "data").get("tags", []):
-        if tag.get("key") == RUN_NAME_TAG:
-            value = tag.get("value")
-            return value if isinstance(value, str) else None
+    tags = _run_section(run, "data").get("tags", [])
+    try:
+        for tag in tags:
+            if tag.get("key") == RUN_NAME_TAG:
+                value = tag.get("value")
+                return value if isinstance(value, str) else None
+    except (AttributeError, TypeError) as error:
+        raise MlflowResultsError(f"malformed tag entry in MLflow run: {error!r}") from error
     return None
 
 

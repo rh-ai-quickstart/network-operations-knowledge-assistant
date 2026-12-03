@@ -640,6 +640,21 @@ def test_file_mode_malformed_lm_eval_file_errors(result_files, tmp_path, capsys)
     assert "Traceback" not in stderr
 
 
+def test_file_mode_non_object_task_value_errors(result_files, tmp_path, capsys):
+    # {"results": {"telecom_qa": 5}} used to escape as a raw TypeError from
+    # `key in task_metrics` — the task-value guard must surface it as a
+    # named error inside the ERROR + exit-1 contract.
+    _, ragas, _ = result_files
+    malformed = tmp_path / "lm-eval.json"
+    malformed.write_text(json.dumps({"results": {"telecom_qa": 5}}))
+    code = gate.main(["--lm-eval", str(malformed), "--ragas", str(ragas)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR:" in stderr
+    assert "'telecom_qa' must map to an object" in stderr
+    assert "Traceback" not in stderr
+
+
 def test_file_mode_malformed_ragas_file_errors(result_files, tmp_path, capsys):
     lm_eval, _, _ = result_files
     malformed = tmp_path / "ragas.json"

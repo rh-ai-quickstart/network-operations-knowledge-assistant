@@ -155,6 +155,10 @@ def load_lm_eval_accuracy(results_path: str) -> float:
         raise ValueError("lm-eval results JSON 'results' value must be an object")
     accuracies = []
     for task, task_metrics in task_results.items():
+        if not isinstance(task_metrics, dict):
+            raise ValueError(
+                f"lm-eval results task {task!r} must map to an object: {task_metrics!r}"
+            )
         for key in LM_EVAL_ACC_KEYS:
             if key in task_metrics:
                 accuracies.append(

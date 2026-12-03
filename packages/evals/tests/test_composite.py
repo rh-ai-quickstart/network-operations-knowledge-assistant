@@ -258,6 +258,17 @@ def test_load_lm_eval_accuracy_rejects_non_object_json(tmp_path: Path, payload):
         load_lm_eval_accuracy(str(path))
 
 
+@pytest.mark.parametrize("task_value", [5, "acc", ["acc"], None])
+def test_load_lm_eval_accuracy_rejects_non_object_task_value(tmp_path: Path, task_value):
+    # A non-object task value inside "results" used to die as TypeError at
+    # `key in task_metrics` / `task_metrics[key]` — outside file mode's
+    # (OSError, ValueError) catch, so it escaped as a traceback.
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps({"results": {"telecom_qa": task_value}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="must map to an object"):
+        load_lm_eval_accuracy(str(path))
+
+
 def test_load_lm_eval_accuracy_coerces_numeric_string(tmp_path: Path):
     # A quoted accuracy (some harness writers emit strings) still gates.
     path = tmp_path / "results.json"
