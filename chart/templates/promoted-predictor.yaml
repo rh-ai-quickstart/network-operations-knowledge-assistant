@@ -1,0 +1,90 @@
+{{- with .Values.serving.promotedCheckpointUri }}
+{{- $root := $ }}
+{{- $name := include "noka.modelName" $root }}
+{{- $model := index $root.Values "llm-service" "models" $name }}
+{{- if or (ne $root.Values.serving.device "gpu") (not $model) }}
+{{- fail "serving.promotedCheckpointUri requires GPU serving and a matching llm-service model entry" }}
+{{- end }}
+{{- if or (not (hasKey $model "enabled")) $model.enabled (ne $model.id $root.Values.serving.modelId) }}
+{{- fail "serving.promotedCheckpointUri requires the matching llm-service model entry to have enabled=false" }}
+{{- end }}
+{{- $prefix := printf "s3://[^/]+/models/%s/osft/[^/]+$" (regexQuoteMeta $root.Values.serving.modelId) }}
+{{- if not (regexMatch (printf "^%s" $prefix) .) }}
+{{- fail "serving.promotedCheckpointUri must identify a promoted checkpoint under models/<serving.modelId>/osft/" }}
+{{- end }}
+{{- $modelUrl := printf "http://%s:80/v1" (include "noka.predictorService" $root) }}
+{{- if ne (index $root.Values "ogx-ai" "models" "noka-llm" "url") $modelUrl }}
+{{- fail (printf "ogx-ai.models.noka-llm.url must point to the promoted predictor at %s" $modelUrl) }}
+{{- end }}
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: {{ $name }}-tuned
+  annotations:
+    serving.kserve.io/deploymentMode: RawDeployment
+spec:
+  predictor:
+    initContainers:
+      - name: fetch-checkpoint
+        image: {{ include "noka.image" (dict "root" $root "component" $root.Values.bootstrap) }}
+        command: ["python", "-m", "bootstrap", "fetch-checkpoint"]
+        args: [{{ . | quote }}, "/model"]
+        env:
+          {{- include "noka.s4Env" $root | nindent 10 }}
+        volumeMounts:
+          - name: checkpoint
+            mountPath: /model
+    containers:
+      - name: kserve-container
+        image: {{ $root.Values.pipelines.evalVllmImage }}
+        command: ["vllm", "serve"]
+        args:
+          - /model
+          - --served-model-name
+          - {{ $root.Values.serving.modelId | quote }}
+          - --port
+          - "8080"
+          {{- range $model.args }}
+          {{- if and (ne . "--download-dir") (ne . "/model-cache") }}
+          - {{ . | quote }}
+          {{- end }}
+          {{- end }}
+        env:
+          - name: HOME
+            value: /tmp
+        ports:
+          - containerPort: 8080
+        resources:
+          {{- toYaml $model.resources | nindent 10 }}
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          periodSeconds: 10
+        volumeMounts:
+          - name: checkpoint
+            mountPath: /model
+    volumes:
+      - name: checkpoint
+        emptyDir: {}
+    {{- with $root.Values.serving.promotedNodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $model.tolerations }}
+    tolerations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "noka.predictorService" $root }}
+spec:
+  selector:
+    app: isvc.{{ $name }}-tuned-predictor
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+{{- end }}

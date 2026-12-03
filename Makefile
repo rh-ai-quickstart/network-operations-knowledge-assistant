@@ -39,6 +39,7 @@ MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
 # (nemoguardrails requires a non-empty model); any non-empty string passes.
 MODEL_ID ?= openai/gpt-oss-20b
 MODEL_SHORT_NAME ?= $(notdir $(MODEL_ID))
+SERVING_CHECKPOINT_URI ?=
 # Extra helm --set flags appended to deploy (nightly CI clears
 # CREATE_NAMESPACE: the pre-provisioned ServiceAccount cannot create
 # Namespaces). HELM_SET is also fed to the pre-upgrade chart render, so it
@@ -245,6 +246,7 @@ HELM_VALUE_FLAGS = \
 	$(if $(HF_TOKEN),--set serving.hfToken=$${HF_TOKEN},) \
 	$(if $(MODEL_URL),--set serving.cpu.modelUrl=$(MODEL_URL) --set serving.cpu.modelPath=/artifacts/models/$(notdir $(MODEL_URL)),) \
 	$(if $(MODEL_NAME),--set serving.cpu.modelRegistry.modelName=$(MODEL_NAME),) \
+	$(if $(SERVING_CHECKPOINT_URI),--set-string serving.promotedCheckpointUri='$(SERVING_CHECKPOINT_URI)' --set llm-service.models.$(MODEL_SHORT_NAME).enabled=false,) \
 	$(HELM_SET)
 
 ## helm-dep: refresh chart subchart dependencies (ai-architecture-charts)
@@ -288,6 +290,17 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml --set global.prefixedServiceNames=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true --set global.prefixedServiceNames=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set global.prefixedServiceNames=true > /dev/null
+	# The chatbot stops without a checkpoint and waits for its predictor with one.
+	@set -e; \
+	for component in bff ui; do \
+		IDLE="$$(helm template $(HELM_RELEASE) chart/ -s templates/$$component.yaml)"; \
+		echo "$$IDLE" | grep -q '^  replicas: 0$$'; \
+		PROMOTED="$$(helm template $(HELM_RELEASE) chart/ -f chart/values-gpu.yaml \
+			--set-string serving.promotedCheckpointUri=s3://artifacts/models/openai/gpt-oss-20b/osft/ci \
+			--set llm-service.models.gpt-oss-20b.enabled=false -s templates/$$component.yaml)"; \
+		echo "$$PROMOTED" | grep -q '^  replicas: 1$$'; \
+		echo "$$PROMOTED" | grep -q 'name: wait-for-promoted-predictor'; \
+	done
 	# Negative paths: the eval-job template's `fail` guards must reject an
 	# enabled job without a runId or without the MLflow it logs to.
 	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true >/dev/null 2>&1; then \

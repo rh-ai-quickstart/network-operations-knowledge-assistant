@@ -32,7 +32,7 @@ During a network incident, a NOC engineer typically needs to recall the exact fi
 
 This quickstart addresses that with a retrieval-augmented assistant built entirely from open components on Red Hat OpenShift AI. The demo corpus ships with telecom runbooks covering alarm triage and incident response, IP/transport troubleshooting, RAN operations, 5G/EPC core network procedures, and escalation and vendor coordination. When an engineer asks a question, the assistant retrieves the relevant passages, generates an answer with the served model, and shows the source documents inline, so every answer can be traced back to the runbook it came from. The served model is OpenAI's open-weights GPT-OSS 20B, running on-cluster — no external AI API is called anywhere in the answer path.
 
-Beyond the deployed assistant, the repository also carries the build-time pipeline that produced the served model: synthetic data generation from the corpus, supervised fine-tuning (OSFT) of GPT-OSS 20B, and an evaluation suite with a promotion gate. Deployment offers two serving paths — a GPU path (vLLM + KServe) for full-fidelity serving, and a CPU path (vLLM CPU ServingRuntime + KServe, the chart default) for clusters without GPUs — selected with a single Helm values flag. A self-serve llama.cpp dev flag (`SERVING_DEVICE=cpu-dev`) is also available for quick iteration on the serving layer.
+Beyond the deployed assistant, the repository also carries a build-time pipeline that can produce a fine-tuned model: synthetic data generation from the corpus, supervised fine-tuning (OSFT) of GPT-OSS 20B, and an evaluation suite with a promotion gate. Deployment offers two serving paths — a GPU path (vLLM + KServe) for full-fidelity serving, and a CPU path (vLLM CPU ServingRuntime + KServe, the chart default) for clusters without GPUs — selected with a single Helm values flag. A self-serve llama.cpp dev flag (`SERVING_DEVICE=cpu-dev`) is also available for quick iteration on the serving layer.
 
 
 ### See it in action
@@ -52,7 +52,7 @@ flowchart TB
   OGX -->|"vector_io provider binding, content + embedding + metadata rows"| VEC{{"Vector Store — PostgreSQL + pgvector"}}
 
   BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| CPUSERV["Generation Serving CPU — vLLM CPU ServingRuntime + KServe, GPT OSS 20B"]
-  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, fine-tuned GPT OSS 20B"}}
+  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, GPT-OSS 20B"}}
   OGX -->|"OpenAI chat/completions 🔒"| CPUSERV
   OGX -->|"OpenAI chat/completions 🔒"| GPUSERV
   DEV["Generation Serving CPU dev — llama.cpp llama-server, GPT OSS 20B GGUF (cpu-dev flag)"]
@@ -91,7 +91,7 @@ flowchart TB
   end
 ```
 
-The runtime answer path is the left column: the user reaches the React chat UI through an OpenShift Route, the UI calls the FastAPI BFF, and the BFF forwards the query to the OGX RAG orchestrator, which retrieves passages from the PostgreSQL + pgvector vector store and augments the prompt sent to the generation backend. The generation backend is device-keyed, and every path used for real serving is vLLM behind a KServe InferenceService: the GPU path uses the standard vLLM ServingRuntime, the CPU path (the chart default) a vLLM CPU ServingRuntime. A development flag (`SERVING_DEVICE=cpu-dev`) keeps the self-serve llama.cpp stack for quick local iteration without the serving operators. The S4 object store holds the demo corpus, which a seed job parses (Docling), chunks, embeds, and registers into the vector store at install time. The right side shows the build-time pipeline (synthetic data generation, OSFT fine-tuning, MLflow model registry, and the evaluation quality gate) that produced the served model; the deployment pulls its pre-built artifacts from S4, so none of those steps needs to re-run for the demo.
+The runtime answer path is the left column: the user reaches the React chat UI through an OpenShift Route, the UI calls the FastAPI BFF, and the BFF forwards the query to the OGX RAG orchestrator, which retrieves passages from the PostgreSQL + pgvector vector store and augments the prompt sent to the generation backend. The generation backend is device-keyed, and every path used for real serving is vLLM behind a KServe InferenceService: the GPU path uses the standard vLLM ServingRuntime, the CPU path (the chart default) a vLLM CPU ServingRuntime. A development flag (`SERVING_DEVICE=cpu-dev`) keeps the self-serve llama.cpp stack for quick local iteration without the serving operators. The S4 object store holds the demo corpus, which a seed job parses (Docling), chunks, embeds, and registers into the vector store at install time. The right side shows the build-time pipeline (synthetic data generation, OSFT fine-tuning, MLflow model registry, and the evaluation quality gate) that produces a candidate model. A GPU deployment can load a promoted checkpoint from S4 after the candidate passes evaluation.
 
 
 ## Requirements
@@ -329,6 +329,23 @@ make pipeline-run PIPELINE_PARAMS="--param epochs=5"
 ```
 
 The per-run hyperparameters (epochs, effective batch size, learning rate, unfreeze ratio) are pipeline parameters; everything about the model and stack is baked at compile time. Each run stands up its own serving path for the **tuned** checkpoint — a KServe InferenceService, a bridge Service (`noka-tuned-llm`, exposed to OGX as the inert `noka-llm-tuned` provider), and a per-run eval BFF — so the composite gate scores the candidate, not the deployed base model. The gate decides in-pipeline: a passing run stages the checkpoint to the gated `models/` prefix and registers it in MLflow; a failing run (or one killed mid-flight — the endpoints are an exit handler) leaves the serving layer untouched. The static chart TrainJob remains as the manual path when pipelines are disabled.
+
+#### Serve the promoted checkpoint
+
+The Helm chart keeps the chatbot UI and API scaled to zero until a promoted checkpoint URI is configured. Both workloads wait for that predictor to become healthy before starting. Development deployments can pin an existing promoted checkpoint from the registry.
+
+Copy the S3 artifact URI of the promoted GPT-OSS 20B version from MLflow Model Registry. Set `SERVING_DEVICE=gpu` and `SERVING_CHECKPOINT_URI` to that URI in your gitignored `.env`, then run `make deploy` with the same namespace, image registry, and image tag as your release. The URI must have the form `s3://<bucket>/models/openai/gpt-oss-20b/osft/<checkpoint>`.
+
+The deploy uses the same Service address for the chatbot. The predictor loads the pinned checkpoint before it becomes ready. Check the URI and readiness, then send a message in the UI.
+
+```bash
+oc -n <namespace> get isvc gpt-oss-20b-tuned
+oc -n <namespace> get isvc gpt-oss-20b-tuned -o jsonpath='{.spec.predictor.initContainers[0].args[0]}{"\n"}'
+oc -n <namespace> get svc gpt-oss-20b-vllm -o jsonpath='{.spec.selector.app}{"\n"}'
+```
+
+Expect the promoted URI and the selector `isvc.gpt-oss-20b-tuned-predictor`. Keep `SERVING_CHECKPOINT_URI` in `.env` so future deployments keep the checkpoint pinned.
+
 
 ### Components
 

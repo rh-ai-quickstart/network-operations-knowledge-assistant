@@ -8,7 +8,7 @@ metadata:
   labels:
     app: bff
 spec:
-  replicas: {{ .Values.bff.replicas }}
+  replicas: {{ include "noka.chatbotReplicas" (dict "root" . "replicas" .Values.bff.replicas) }}
   selector:
     matchLabels:
       app: bff
@@ -22,6 +22,7 @@ spec:
         # re-pushed image.
         noka.io/helm-revision: {{ .Release.Revision | quote }}
     spec:
+      {{- include "noka.waitForPromotedPredictor" . | nindent 6 }}
       containers:
         - name: bff
           image: "{{ include "noka.image" (dict "root" . "component" .Values.bff) }}"
@@ -36,6 +37,10 @@ spec:
               # OGX qualifies custom-provider models as "<provider_id>/<id>";
               # must match the ogx-ai.models key / ogx-run-config provider.
               value: {{ printf "noka-llm/%s" .Values.serving.modelId | quote }}
+            {{- if .Values.serving.promotedCheckpointUri }}
+            - name: OGX_MAX_OUTPUT_TOKENS
+              value: {{ .Values.bff.promotedMaxOutputTokens | quote }}
+            {{- end }}
             - name: OGX_VECTOR_STORE_NAME
               value: {{ .Values.bff.ogxVectorStoreName | quote }}
             - name: MODEL_HEALTH_URL

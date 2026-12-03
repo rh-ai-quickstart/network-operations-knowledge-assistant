@@ -47,14 +47,14 @@ true
       so a model swap requires key == this short name and the entry's
       id == serving.modelId — the ogx-run-config guard catches mismatches. */}}
 {{- define "noka.modelName" -}}
-{{- base .Values.serving.modelId -}}
+{{- base .Values.serving.modelId | lower -}}
 {{- end -}}
 
 {{/* True when the model-sync hook has a model to stage: the llm-service
       paths, or cpu-dev with a registry-resolved GGUF plus modelUrl. A
       cpu-dev deploy without modelUrl has nothing to stage. */}}
 {{- define "noka.modelSync" -}}
-{{- if or (index .Values "llm-service" "enabled") (and (include "noka.cpuModelRegistry" .) .Values.serving.cpu.modelUrl) -}}
+{{- if and (not .Values.serving.promotedCheckpointUri) (or (index .Values "llm-service" "enabled") (and (include "noka.cpuModelRegistry" .) .Values.serving.cpu.modelUrl)) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -65,6 +65,37 @@ true
       ogx-run-config model-swap guard. */}}
 {{- define "noka.predictorService" -}}
 {{- printf "%s-vllm" (include "noka.modelName" .) -}}
+{{- end -}}
+
+{{- define "noka.chatbotReplicas" -}}
+{{- if and .root.Values.serving.requirePromotedCheckpoint (not .root.Values.serving.promotedCheckpointUri) -}}
+0
+{{- else -}}
+{{- .replicas -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "noka.waitForPromotedPredictor" -}}
+{{- if .Values.serving.promotedCheckpointUri -}}
+initContainers:
+  - name: wait-for-promoted-predictor
+    image: {{ include "noka.image" (dict "root" . "component" .Values.bff) | quote }}
+    command: ["python", "-u", "-c"]
+    args:
+      - |
+        import sys
+        import time
+        from urllib.request import urlopen
+
+        while True:
+            try:
+                with urlopen(sys.argv[1], timeout=5):
+                    break
+            except OSError as error:
+                print(f"Waiting for promoted predictor: {error}")
+                time.sleep(5)
+      - {{ printf "http://%s:80/health" (include "noka.predictorService" .) | quote }}
+{{- end -}}
 {{- end -}}
 
 {{/* BFF model health URL: bff.modelHealthUrl when set, else the vLLM

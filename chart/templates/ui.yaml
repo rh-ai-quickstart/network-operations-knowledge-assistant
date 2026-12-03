@@ -21,7 +21,7 @@ metadata:
   labels:
     app: ui
 spec:
-  replicas: {{ .Values.ui.replicas }}
+  replicas: {{ include "noka.chatbotReplicas" (dict "root" . "replicas" .Values.ui.replicas) }}
   selector:
     matchLabels:
       app: ui
@@ -33,6 +33,7 @@ spec:
         # See bff.yaml: forces a rollout on every helm upgrade (stable dev tag).
         noka.io/helm-revision: {{ .Release.Revision | quote }}
     spec:
+      {{- include "noka.waitForPromotedPredictor" . | nindent 6 }}
       containers:
         - name: ui
           image: "{{ include "noka.image" (dict "root" . "component" .Values.ui) }}"

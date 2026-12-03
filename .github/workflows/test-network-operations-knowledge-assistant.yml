@@ -56,7 +56,7 @@ jobs:
           repo_url: https://github.com/${{ github.repository }}
           ref: ${{ inputs.branch }}
           namespace: network-operations-knowledge-assistant-ci-project-1
-          deploy_command: 'make deploy CREATE_NAMESPACE= HELM_SET="--set mlflow.enabled=true --set mlflow.rbac.create=false --set serving.cpu.modelRegistry.enabled=false"'
+          deploy_command: 'make deploy CREATE_NAMESPACE= HELM_SET="--set mlflow.enabled=true --set mlflow.rbac.create=false --set serving.cpu.modelRegistry.enabled=false --set serving.requirePromotedCheckpoint=false"'
         env:
           PROD_TOKEN: ${{ secrets.PROD_TOKEN }}
           PROD_SERVER: ${{ secrets.PROD_SERVER }}
