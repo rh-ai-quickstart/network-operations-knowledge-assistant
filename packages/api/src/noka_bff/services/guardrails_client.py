@@ -21,6 +21,14 @@ import httpx
 CHECK_PATH = "/v1/checks"
 BLOCKED_STATUS = "blocked"
 
+# The documented /v1/checks verdicts. Anything outside this set (e.g.
+# "error" from a rail execution failure, or a capitalized variant from a
+# server version change) must fail closed: treating an unknown verdict as
+# "passed" would stream content unmoderated while guardrails reports
+# healthy — a silent failure worse than the loud 502/degradation it
+# replaces.
+RECOGNIZED_STATUSES = frozenset({"passed", "modified", BLOCKED_STATUS})
+
 # The /v1/checks request is validated as an OpenAI chat completion
 # (GuardrailCheckRequest extends OpenAIChatCompletionRequest in
 # nemoguardrails), so a non-empty ``model`` is REQUIRED — the server
@@ -107,19 +115,27 @@ def parse_check_response(payload: dict) -> dict:
     The ``/v1/checks`` response carries a top-level ``status`` of
     passed/modified/blocked (plus the blocking ``rail`` name); only
     ``blocked`` flags content — ``modified`` text was rewritten by the
-    rails but is not a violation verdict.
+    rails but is not a violation verdict. A ``status`` outside that
+    documented set raises, riding the same fail-closed envelope as the
+    other payload errors instead of being treated as "passed".
     """
     if not isinstance(payload, dict):
         raise ValueError("response is not a JSON object")
     status = payload.get("status")
     if not isinstance(status, str) or not status:
         raise ValueError("response missing status")
+    if status not in RECOGNIZED_STATUSES:
+        raise ValueError(f"unknown status {status!r}")
     rail = payload.get("rail")
     if rail is not None and not isinstance(rail, str):
-        # A truthy non-string rail (e.g. a list) would make the dict
-        # construction below raise TypeError, which is NOT a ValueError —
-        # it would escape the fail-closed wrapping in check_text() and
-        # surface as a 500 / truncated SSE stream instead.
+        # Before this check, only an UNHASHABLE rail (e.g. a list)
+        # crashed: the dict construction below raised TypeError, which
+        # is NOT a ValueError, so it escaped the fail-closed wrapping in
+        # check_text() and surfaced as a 500 / truncated SSE stream.
+        # Hashable non-strings misbehaved quietly instead (a truthy
+        # ``rail: 5`` leaked a non-string categories key; a falsy
+        # ``rail: 0`` / ``[]`` coerced to "unnamed rail"). The check
+        # deliberately rejects all non-strings uniformly.
         raise ValueError("response rail is not a string")
     flagged = status == BLOCKED_STATUS
     categories = {rail or "unnamed rail": True} if flagged else {}

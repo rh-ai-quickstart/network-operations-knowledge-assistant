@@ -359,6 +359,50 @@ def test_chat_fails_closed_when_guardrails_returns_non_string_rail():
 
 
 @respx.mock
+def test_chat_fails_closed_when_guardrails_returns_unknown_status():
+    # APPENG-7132: the canary passes, but the message check answers a
+    # status outside the documented passed/modified/blocked set (e.g.
+    # "error" from a failed rail execution). Treating it as "passed"
+    # would stream the content unmoderated while guardrails reports
+    # healthy — the unrecognized status must ride the same fail-closed
+    # fallback as every other invalid payload.
+    from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
+
+    def respond(request):
+        text = json.loads(request.content)["messages"][0]["content"]
+        if text == HEALTH_CANARY_TEXT:
+            return Response(200, json={"status": "passed"})
+        return Response(200, json={"status": "error"})
+
+    respx.post(GUARDRAILS_CHECK_URL).mock(side_effect=respond)
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text="data: [DONE]\n\n"))
+    with _client_with_guardrails() as client:
+        response = client.post("/api/chat", json={"message": "IMSI is 123456789012345"})
+
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "unavailable" in deltas[0]["text"].lower()
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["deps"] == {"status": "degraded", "unavailable": ["guardrails"]}
+    # Nothing was proxied to OGX while moderation could not be enforced.
+    assert route.calls.call_count == 0
+
+
+@respx.mock
+def test_moderations_fails_closed_on_unrecognized_status():
+    # The OGX-facing adapter side of APPENG-7132: an unrecognized status
+    # must surface as the designed 502 (GuardrailsUnavailableError), not
+    # a flagged=False verdict that fail-open OGX builds pass through.
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "error"}))
+    with _client_with_guardrails() as client:
+        response = client.post("/moderations", json={"input": "anything"})
+
+    assert response.status_code == 502
+    assert "unknown status" in response.json()["detail"]
+
+
+@respx.mock
 def test_chat_blocked_reply_reports_other_deps_down():
     # A blocked message with a second dependency down: _blocked passes the
     # checks through, so the done event must report the model degraded
@@ -412,9 +456,12 @@ def test_parse_check_response_requires_status():
 
 def test_parse_check_response_rejects_non_string_rail():
     # APPENG-7113: a non-string rail must raise ValueError (which
-    # check_text wraps into GuardrailsUnavailableError), never reach the
-    # categories dict construction where an unhashable value would raise
-    # a TypeError that escapes the fail-closed envelope.
+    # check_text wraps into GuardrailsUnavailableError). Of the cases
+    # below, only the unhashable ones previously crashed — TypeError
+    # from the categories dict construction, escaping the fail-closed
+    # envelope. A truthy hashable non-string (rail: 5) instead leaked a
+    # non-string categories key, and falsy non-strings coerced to
+    # "unnamed rail"; the check rejects all non-strings uniformly.
     import pytest
     from noka_bff.services.guardrails_client import parse_check_response
 
@@ -423,6 +470,32 @@ def test_parse_check_response_rejects_non_string_rail():
 
     with pytest.raises(ValueError, match="rail is not a string"):
         parse_check_response({"status": "passed", "rail": {"name": "x"}})
+
+    # Falsy non-strings are rejected too: the old `rail or "unnamed
+    # rail"` coerced them into a misleading label instead of failing.
+    with pytest.raises(ValueError, match="rail is not a string"):
+        parse_check_response({"status": "blocked", "rail": 0})
+
+    with pytest.raises(ValueError, match="rail is not a string"):
+        parse_check_response({"status": "blocked", "rail": False})
+
+
+def test_parse_check_response_rejects_unrecognized_status():
+    # APPENG-7132: a status outside the documented passed/modified/
+    # blocked set must raise ValueError (riding the fail-closed
+    # GuardrailsUnavailableError envelope), never be treated as
+    # "passed". An "error" from a failed rail execution — or a
+    # capitalized variant from a server version change — would
+    # otherwise stream content unmoderated while guardrails reports
+    # healthy.
+    import pytest
+    from noka_bff.services.guardrails_client import parse_check_response
+
+    with pytest.raises(ValueError, match="unknown status"):
+        parse_check_response({"status": "error"})
+
+    with pytest.raises(ValueError, match="unknown status"):
+        parse_check_response({"status": "Blocked"})
 
 
 def test_parse_check_response_accepts_string_rail_and_missing_rail():
@@ -440,9 +513,11 @@ def test_parse_check_response_accepts_string_rail_and_missing_rail():
 
 @respx.mock
 async def test_healthy_canary_pass_returns_true_with_empty_reason():
-    # Pin the (True, "") half of the healthy() return contract: callers
-    # surface the reason string in status details, so a healthy probe
-    # must keep it empty rather than None or a stray message.
+    # Pin the (True, "") half of the healthy() return contract: the
+    # docstring promises "" on success — not None or a stray message —
+    # so the tuple's shape stays stable for any future caller that does
+    # read the reason on the healthy path (today only the unhealthy
+    # path's reason is consumed, by status details and the chat gate).
     from types import SimpleNamespace
 
     from noka_bff.services.guardrails_client import GuardrailsClient

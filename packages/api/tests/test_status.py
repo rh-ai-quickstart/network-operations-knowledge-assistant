@@ -243,6 +243,30 @@ def test_status_reports_guardrails_down_on_non_string_rail(client):
 
 
 @respx.mock
+def test_status_reports_guardrails_down_on_unrecognized_status(client):
+    # APPENG-7132: a canary answering a status outside the documented
+    # passed/modified/blocked set (e.g. "error" from a failed rail
+    # execution) means the verdict cannot be trusted. Treating it as
+    # "passed" would report guardrails up while content streams
+    # unmoderated, so the unknown status must land in the same "invalid
+    # payload → down entry" envelope — with the offending value named.
+    client.app.state.settings.guardrails_enabled = True
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+    respx.post("http://guardrails:8000/v1/checks").mock(
+        return_value=Response(200, json={"status": "error"})
+    )
+
+    body = client.get("/api/status").json()
+
+    guardrails = service_entry(body, "guardrails")
+    assert guardrails["status"] == "down"
+    assert "unknown status 'error'" in guardrails["detail"]
+    assert "guardrails" in body["unavailable"]
+
+
+@respx.mock
 def test_status_vector_store_down_when_not_seeded(client):
     client.app.state.settings.ogx_vector_store_id = ""
     respx.get("http://ogx-test:8321/v1/vector_stores").mock(
