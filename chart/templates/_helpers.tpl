@@ -45,7 +45,9 @@ true
       serving.modelId. CONSTRAINT: the llm-service predictor Service is
       named after the llm-service.models MAP KEY (operator-maintained),
       so a model swap requires key == this short name and the entry's
-      id == serving.modelId — the ogx-run-config guard catches mismatches. */}}
+      id == serving.modelId. The ogx-run-config guard catches only the
+      key mismatch at render time; an id != serving.modelId passes
+      render and surfaces later as a runtime vLLM 404. */}}
 {{- define "noka.modelName" -}}
 {{- base .Values.serving.modelId | lower -}}
 {{- end -}}
@@ -61,8 +63,10 @@ true
 
 {{/* Predictor Service name the cpu/gpu paths target: the llm-service
       subchart names it "<map-key>-vllm". Correct only while the map key
-      equals serving.modelId's short name; violations are caught by the
-      ogx-run-config model-swap guard. */}}
+      equals serving.modelId's short name; the ogx-run-config guard
+      catches a violation at render time only when ogx-ai and
+      llm-service are both enabled and the url is predictor-shaped —
+      otherwise it passes render silently. */}}
 {{- define "noka.predictorService" -}}
 {{- printf "%s-vllm" (include "noka.modelName" .) -}}
 {{- end -}}

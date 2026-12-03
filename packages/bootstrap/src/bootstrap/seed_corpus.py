@@ -137,7 +137,7 @@ def _completed_filenames(store_files: list[dict]) -> set[str]:
 
 def _find_or_create_store(ogx: OgxClient, name: str) -> str:
     embedding_model = os.environ.get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
-    embedding_dimension = int(os.environ.get("EMBEDDING_DIMENSION", EMBEDDING_DIMENSION))
+    embedding_dimension = _embedding_dimension()
     for store in ogx.list_vector_stores():
         if store.get("name") == name:
             _check_store_embedding(store, name, embedding_model, embedding_dimension)
@@ -159,6 +159,19 @@ def _find_or_create_store(ogx: OgxClient, name: str) -> str:
     return store["id"]
 
 
+def _embedding_dimension() -> int:
+    """EMBEDDING_DIMENSION from env, failing with an error that names it.
+
+    A bare ``int()`` ValueError names neither the offending env var nor
+    the remediation.
+    """
+    raw_dimension = os.environ.get("EMBEDDING_DIMENSION", str(EMBEDDING_DIMENSION))
+    try:
+        return int(raw_dimension)
+    except ValueError as error:
+        raise SeedError(f"EMBEDDING_DIMENSION env is not an integer: {raw_dimension!r}") from error
+
+
 def _check_store_embedding(
     store: dict, name: str, requested_model: str, requested_dimension: int
 ) -> None:
@@ -167,13 +180,19 @@ def _check_store_embedding(
     An existing store's embeddings cannot be re-dimensioned: overriding
     ``embedding.*`` on an existing deployment changes the OGX run-config's
     ``default_embedding_model`` (query side) but not the store's embedding
-    (data side), and retrieval silently diverges. The store listing omits
-    the embedding fields only if OGX stops returning them; then there is
-    nothing to compare and reuse proceeds.
+    (data side), and retrieval would silently diverge. The store listing
+    omits the embedding fields only if OGX stops returning them; then
+    there is nothing to compare — reuse proceeds, with a warning so the
+    skipped check is visible in the seed-job logs.
     """
     mismatches = []
     existing_model = store.get("embedding_model")
     existing_dimension = store.get("embedding_dimension")
+    if existing_model is None and existing_dimension is None:
+        logger.warning(
+            "store %s listing omitted embedding fields; skipping embedding consistency check",
+            name,
+        )
     if existing_model is not None and existing_model != requested_model:
         mismatches.append(f"model {existing_model!r} vs requested {requested_model!r}")
     if existing_dimension is not None and existing_dimension != requested_dimension:

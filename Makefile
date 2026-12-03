@@ -311,6 +311,10 @@ helm-template: helm-dep
 	# the render, not deploy and fail later.
 	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ui.route.tls.termination=passthrough >/dev/null 2>&1; then \
 		echo "helm-template FAILED: ui.route.tls passthrough with insecureEdgeTerminationPolicy must be rejected"; exit 1; fi
+	# Positive path: passthrough with insecureEdgeTerminationPolicy
+	# explicitly unset must still render (the guard rejects only the
+	# combo) — catches an over-broad guard rejecting all passthrough.
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ui.route.tls.termination=passthrough --set ui.route.tls.insecureEdgeTerminationPolicy=null > /dev/null
 	if helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set osft.enabled=true --set serving.modelId="" >/dev/null 2>&1; then \
 		echo "helm-template FAILED: an empty --base-model TrainJob must be rejected"; exit 1; fi
 	# Model-swap consistency guards: changing serving.modelId without

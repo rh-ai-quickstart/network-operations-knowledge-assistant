@@ -1,6 +1,7 @@
 """Seed-corpus unit tests (FakeS3Client + FakeOgxClient, no network)."""
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -83,9 +84,11 @@ def test_seed_uploads_docling_chunks_and_writes_ft_dataset(tmp_path):
     store = ogx.list_vector_stores()[0]
     assert store["name"] == STORE_NAME
     assert store["provider_id"] == "pgvector"
-    # No-env path: the pinned defaults must match the chart's embedding values.
-    assert store["embedding_model"] == DEFAULT_EMBEDDING_MODEL
-    assert store["embedding_dimension"] == EMBEDDING_DIMENSION
+    # No-env path: the store is created with the pinned defaults, asserted
+    # as literals so changing them (and the chart embedding.* values they
+    # must match) is a conscious act.
+    assert store["embedding_model"] == "sentence-transformers/nomic-ai/nomic-embed-text-v1.5"
+    assert store["embedding_dimension"] == 768
 
     # The FT dataset (same single parse) lands in S4 with the SDG columns.
     rows = ft_rows(s3)
@@ -292,8 +295,9 @@ def test_seed_reuses_store_matching_the_requested_embedding(tmp_path, monkeypatc
     assert ogx.list_store_files(existing["id"])
 
 
-def test_seed_reuses_store_when_listing_omits_embedding_fields(tmp_path):
-    """A listing without embedding fields has nothing to compare — reuse."""
+def test_seed_reuses_store_when_listing_omits_embedding_fields(tmp_path, caplog):
+    """A listing without embedding fields has nothing to compare — reuse,
+    with a warning so the skipped check is visible in the logs."""
     s3, ogx = make_clients(tmp_path)
     existing = ogx.create_vector_store(
         name=STORE_NAME,
@@ -304,12 +308,14 @@ def test_seed_reuses_store_when_listing_omits_embedding_fields(tmp_path):
     del ogx.stores[existing["id"]]["embedding_model"]
     del ogx.stores[existing["id"]]["embedding_dimension"]
 
-    results = seed_corpus(
-        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
-    )
+    with caplog.at_level(logging.WARNING, logger="bootstrap.seed_corpus"):
+        results = seed_corpus(
+            settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+        )
 
     assert len(results) == 3
     assert len(ogx.list_vector_stores()) == 1
+    assert "listing omitted embedding fields" in caplog.text
 
 
 def test_seed_creates_store_with_env_embedding_model(tmp_path, monkeypatch):
@@ -324,6 +330,15 @@ def test_seed_creates_store_with_env_embedding_model(tmp_path, monkeypatch):
     store = ogx.list_vector_stores()[0]
     assert store["embedding_model"] == "sentence-transformers/other-embed"
     assert store["embedding_dimension"] == 1024
+
+
+def test_seed_raises_when_embedding_dimension_env_is_not_an_integer(tmp_path, monkeypatch):
+    """A bad EMBEDDING_DIMENSION fails with a SeedError naming the env var."""
+    s3, ogx = make_clients(tmp_path)
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "not-a-number")
+
+    with pytest.raises(SeedError, match=r"EMBEDDING_DIMENSION env is not an integer"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
 
 
 def test_seed_raises_when_ogx_never_becomes_healthy(tmp_path, monkeypatch):
