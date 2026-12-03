@@ -37,6 +37,8 @@ serving:
   promotedCheckpointUri: ""
   # -- Optional node labels for the promoted predictor, independent of training.
   promotedNodeSelector: {}
+  # -- Total input and output context for the promoted predictor.
+  promotedMaxModelLen: 32768
   # -- Keep chatbot workloads stopped until a promoted checkpoint is configured.
   requirePromotedCheckpoint: true
   # -- HuggingFace token for gated model/dataset pulls. NEVER commit a real
@@ -83,7 +85,7 @@ bff:
   # mid-chat gap (CPU-served models go silent for minutes).
   modelTimeoutSeconds: "900"
   # -- Completion cap for promoted checkpoints, leaving room for RAG input.
-  promotedMaxOutputTokens: 4096
+  promotedMaxOutputTokens: 16384
   resources:
     requests:
       cpu: 100m

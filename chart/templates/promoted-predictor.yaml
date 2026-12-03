@@ -12,6 +12,9 @@
 {{- if not (regexMatch (printf "^%s" $prefix) .) }}
 {{- fail "serving.promotedCheckpointUri must identify a promoted checkpoint under models/<serving.modelId>/osft/" }}
 {{- end }}
+{{- if ge (int $root.Values.bff.promotedMaxOutputTokens) (int $root.Values.serving.promotedMaxModelLen) }}
+{{- fail "bff.promotedMaxOutputTokens must leave room for input in serving.promotedMaxModelLen" }}
+{{- end }}
 {{- $modelUrl := printf "http://%s:80/v1" (include "noka.predictorService" $root) }}
 {{- if ne (index $root.Values "ogx-ai" "models" "noka-llm" "url") $modelUrl }}
 {{- fail (printf "ogx-ai.models.noka-llm.url must point to the promoted predictor at %s" $modelUrl) }}
@@ -44,8 +47,12 @@ spec:
           - {{ $root.Values.serving.modelId | quote }}
           - --port
           - "8080"
-          {{- range $model.args }}
-          {{- if and (ne . "--download-dir") (ne . "/model-cache") }}
+          - --max-model-len
+          - {{ $root.Values.serving.promotedMaxModelLen | quote }}
+          {{- $args := join "\n" ($model.args | default list) }}
+          {{- $args = regexReplaceAll "(?m)^--(download-dir|max-model-len)\\n[^\\n]+\\n?" $args "" }}
+          {{- range splitList "\n" $args }}
+          {{- if . }}
           - {{ . | quote }}
           {{- end }}
           {{- end }}
