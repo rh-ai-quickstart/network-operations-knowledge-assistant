@@ -494,7 +494,7 @@ train = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "boto3", specifier = ">=1.35.13" }]
+requires-dist = [{ name = "boto3", specifier = ">=1.35.2" }]
 
 [package.metadata.requires-dev]
 dev = [

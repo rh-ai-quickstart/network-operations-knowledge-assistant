@@ -1,11 +1,12 @@
 """Launch and wait for the pipeline's per-run OSFT TrainJob (APPENG-7105).
 
-The chart's static TrainJob (templates/osft-trainjob.yaml) is immutable by
-name, so the fine-tuning pipeline cannot reuse it: each pipeline run
-applies its own TrainJob (``osft-train-<runId>``) with the same trainer
-spec — the manifest built here mirrors that template field-for-field, and
-the TrainingRuntime it references (``osft-trainer``) is chart-owned and
-shared by both paths.
+The chart's static TrainJob (templates/osft-trainjob.yaml) cannot be
+updated in place (its spec is immutable — retraining on the chart path
+means deleting it and letting the chart recreate it), so the
+fine-tuning pipeline applies its own per-run TrainJob
+(``osft-train-<runId>``) instead of touching it: the manifest built
+here mirrors that template field-for-field, and the TrainingRuntime it
+references (``osft-trainer``) is chart-owned and shared by both paths.
 
 The launcher applies the TrainJob and then polls its status conditions
 until the Training Operator reports Succeeded or Failed (the wall-clock

@@ -6,10 +6,12 @@ requires-python = ">=3.12"
 dependencies = [
     # S4 (S3-compatible) upload of the trained checkpoint (sources.py,
     # checkpoint_store.py). Torch and transformers stay in the opt-in
-    # ``train`` group — see below. Floor 1.35.13: put_object gained the
+    # ``train`` group — see below. Floor 1.35.2: put_object gained the
     # IfNoneMatch conditional-write parameter there (used for the
-    # completion-marker race guard).
-    "boto3>=1.35.13",
+    # completion-marker race guard). Verified against botocore's S3
+    # service model — present in 1.35.2, absent in 1.35.1; boto3 1.35.2
+    # pins botocore>=1.35.2, so the boto3 floor carries the guarantee.
+    "boto3>=1.35.2",
 ]
 
 [dependency-groups]

@@ -38,12 +38,23 @@ COMPLETE_MARKER = "_complete"
 DELETE_OBJECTS_CHUNK = 1000
 # Bound the number of parts S4 opens when finalizing a large upload.
 CHECKPOINT_UPLOAD_CONFIG = TransferConfig(multipart_chunksize=128 * 1024 * 1024)
-# Error codes meaning "this S3-compatible store has no conditional
-# writes" (seen across AWS S3 and Ceph RGW spellings).
+# Why a conditional (IfNoneMatch) marker put failed, by S3 error code.
+# AWS S3 spells "IfNoneMatch collided with an existing object" as
+# PreconditionFailed (412) and "collided with an in-flight operation"
+# as ConditionalRequestConflict (409) — the second is exactly the
+# concurrent-run scenario this guard targets. The "no conditional
+# writes here" spellings vary across AWS S3 and Ceph RGW.
+CONDITIONAL_WRITE_CONFLICT_CODES = frozenset({"PreconditionFailed", "ConditionalRequestConflict"})
 CONDITIONAL_WRITE_UNSUPPORTED_CODES = frozenset(
     {"NotImplemented", "NotImplementedException", "NotImplementedError"}
 )
-PRECONDITION_FAILED_CODE = "PreconditionFailed"
+# S3-compatible servers that answer a non-XML error body defeat
+# botocore's XML error parser, which then reports Code as the bare
+# stringified HTTP status ("412", "501" — botocore parsers.py
+# _parse_error_from_http_status): classification must honor the numeric
+# status alongside the symbolic codes, or those stores miss both sets.
+CONDITIONAL_WRITE_CONFLICT_STATUSES = frozenset({412})
+CONDITIONAL_WRITE_UNSUPPORTED_STATUSES = frozenset({501})
 
 
 class CheckpointUploadError(Exception):
@@ -168,6 +179,62 @@ def uploaded_checkpoint_uri(
     return None
 
 
+def _conditional_put_conflict(error: ClientError) -> bool:
+    """The conditional marker put lost the race (name taken, in-flight or not)."""
+    response = error.response or {}
+    code = (response.get("Error") or {}).get("Code", "")
+    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    return code in CONDITIONAL_WRITE_CONFLICT_CODES or status in CONDITIONAL_WRITE_CONFLICT_STATUSES
+
+
+def _conditional_put_unsupported(error: ClientError) -> bool:
+    """The store announced it has no conditional writes."""
+    response = error.response or {}
+    code = (response.get("Error") or {}).get("Code", "")
+    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    return (
+        code in CONDITIONAL_WRITE_UNSUPPORTED_CODES
+        or status in CONDITIONAL_WRITE_UNSUPPORTED_STATUSES
+    )
+
+
+def _verify_conditional_write_enforced(client, bucket: str, marker_key: str) -> None:
+    """Warn when the store silently ignores ``IfNoneMatch`` and answers 200.
+
+    The marker put itself sees the enforced (PreconditionFailed /
+    ConditionalRequestConflict) and the announced-unsupported
+    (NotImplemented) behaviors, but not the third common S3-compatible
+    one: ignoring unknown parameters and returning 200 OK. On such a
+    store the conditional put succeeds even when the marker exists —
+    the race undetected, no warning fired. Probe it by conditionally
+    re-putting the marker this run just wrote: a compliant store must
+    refuse its own just-written object, so a 200 means the header is
+    ignored and the concurrent-run race this guard exists for would go
+    undetected — warn loudly. Any other error leaves enforcement
+    unconfirmed; the upload itself already succeeded, so warn rather
+    than fail. The probe reuses the marker as its test key (same empty
+    body), so it costs one extra PUT and no cleanup.
+    """
+    try:
+        client.put_object(Bucket=bucket, Key=marker_key, Body=b"", IfNoneMatch="*")
+    except ClientError as error:
+        if not _conditional_put_conflict(error):
+            code = ((error.response or {}).get("Error") or {}).get("Code", "")
+            logger.warning(
+                "could not confirm S4 enforces conditional writes (%s) — a concurrent "
+                "same-name run may go undetected (bump checkpoint names per run, "
+                "as the chart documents)",
+                code or error.__class__.__name__,
+            )
+        return
+    logger.warning(
+        "S4 ignored IfNoneMatch on the completion-marker write (accepted a "
+        "conditional put of an existing object) — conditional writes are not "
+        "enforced; a concurrent same-name run would not be detected (bump "
+        "checkpoint names per run, as the chart documents)"
+    )
+
+
 def _write_completion_marker(client, bucket: str, marker_key: str, checkpoint_name: str) -> None:
     """Write ``_complete`` conditionally so a concurrent run cannot silently win.
 
@@ -175,28 +242,31 @@ def _write_completion_marker(client, bucket: str, marker_key: str, checkpoint_na
     still race the upload: both sweep, both upload, both write the
     marker, both exit 0 — the earlier run's output is silently replaced.
     ``IfNoneMatch="*"`` (S3 conditional writes) makes the marker put fail
-    with ``PreconditionFailed`` when another run already wrote it, so the
-    loser fails loudly instead of exiting green. This narrows, not
-    closes, the race: the loser's file uploads have already interleaved
-    with (and overwritten) the winner's, so the surviving prefix may
-    hold a mix — the immutable-TrainJob + bump-name workflow remains the
-    real guard; this only makes the collision visible.
+    with ``PreconditionFailed`` (or ``ConditionalRequestConflict`` when
+    it collides with an in-flight operation) when another run already
+    wrote it, so the loser fails loudly instead of exiting green. This
+    narrows, not closes, the race: the loser's file uploads have already
+    interleaved with (and overwritten) the winner's, so the surviving
+    prefix may hold a mix — the immutable-TrainJob + bump-name workflow
+    remains the real guard; this only makes the collision visible.
 
     Stores without conditional-write support answer ``NotImplemented``:
     degrade to the unconditional write (today's behavior) with a loud
-    warning rather than failing every deploy on such a store.
+    warning rather than failing every deploy on such a store. Stores
+    that silently ignore ``IfNoneMatch`` are caught by the follow-up
+    enforcement probe (``_verify_conditional_write_enforced``).
     """
     try:
         client.put_object(Bucket=bucket, Key=marker_key, Body=b"", IfNoneMatch="*")
     except ClientError as error:
-        code = ((error.response or {}).get("Error") or {}).get("Code", "")
-        if code == PRECONDITION_FAILED_CODE:
+        if _conditional_put_conflict(error):
             raise CheckpointUploadError(
                 f"checkpoint name {checkpoint_name!r} was completed by a concurrent run "
                 f"while this one uploaded ({marker_key} already exists) — refusing to "
                 "exit green over a raced name; bump the name and re-run"
             ) from error
-        if code in CONDITIONAL_WRITE_UNSUPPORTED_CODES:
+        if _conditional_put_unsupported(error):
+            code = ((error.response or {}).get("Error") or {}).get("Code", "")
             logger.warning(
                 "S4 does not support conditional writes (%s) — writing the completion "
                 "marker unconditionally; a concurrent same-name run would not be "
@@ -206,6 +276,7 @@ def _write_completion_marker(client, bucket: str, marker_key: str, checkpoint_na
             client.put_object(Bucket=bucket, Key=marker_key, Body=b"")
             return
         raise
+    _verify_conditional_write_enforced(client, bucket, marker_key)
 
 
 def upload_checkpoint(

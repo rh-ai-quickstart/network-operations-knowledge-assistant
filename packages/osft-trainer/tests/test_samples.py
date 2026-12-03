@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from noka_osft.samples import ChatSample, parse_samples, sample_from_row
+from noka_osft.samples import ChatSample, SampleError, parse_samples, sample_from_row
 
 
 def jsonl(*rows) -> str:
@@ -61,7 +61,7 @@ def test_multi_turn_messages_are_rejected():
             {"role": "assistant", "content": "A2."},
         ]
     }
-    with pytest.raises(Exception, match="multi-turn"):
+    with pytest.raises(SampleError, match="multi-turn"):
         sample_from_row(row)
 
 
@@ -73,7 +73,7 @@ def test_messages_with_duplicate_assistant_turn_is_rejected():
             {"role": "assistant", "content": "A2."},
         ]
     }
-    with pytest.raises(Exception, match="more than one assistant turn"):
+    with pytest.raises(SampleError, match="more than one assistant turn"):
         sample_from_row(row)
 
 
@@ -87,17 +87,17 @@ def test_messages_with_duplicate_system_turn_is_rejected():
             {"role": "assistant", "content": "A."},
         ]
     }
-    with pytest.raises(Exception, match="more than one system turn"):
+    with pytest.raises(SampleError, match="more than one system turn"):
         sample_from_row(row)
 
 
 def test_empty_fields_do_not_match():
-    with pytest.raises(Exception, match="no known schema"):
+    with pytest.raises(SampleError, match="no known schema"):
         sample_from_row({"instruction": "only user side"})
 
 
 def test_unknown_row_shape_is_rejected():
-    with pytest.raises(Exception, match="no known schema"):
+    with pytest.raises(SampleError, match="no known schema"):
         sample_from_row({"foo": "bar"})
 
 
@@ -107,17 +107,17 @@ def test_parse_samples_skips_blank_lines():
 
 
 def test_parse_samples_empty_input_is_an_error():
-    with pytest.raises(Exception, match="no training samples"):
+    with pytest.raises(SampleError, match="no training samples"):
         parse_samples(["", "  "])
 
 
 def test_parse_samples_invalid_json_reports_line_number():
-    with pytest.raises(Exception, match="line 2"):
+    with pytest.raises(SampleError, match="line 2"):
         parse_samples([json.dumps({"instruction": "u", "response": "a"}), "{not json"])
 
 
 def test_parse_samples_bad_row_reports_line_number():
-    with pytest.raises(Exception, match="line 1"):
+    with pytest.raises(SampleError, match="line 1"):
         parse_samples(["{}"])
 
 
@@ -130,7 +130,7 @@ def test_messages_with_empty_user_content_is_rejected():
             {"role": "assistant", "content": "A."},
         ]
     }
-    with pytest.raises(Exception, match="empty user or assistant"):
+    with pytest.raises(SampleError, match="empty user or assistant"):
         sample_from_row(row)
 
 
@@ -141,7 +141,7 @@ def test_messages_with_empty_assistant_content_is_rejected():
             {"role": "assistant", "content": ""},
         ]
     }
-    with pytest.raises(Exception, match="empty user or assistant"):
+    with pytest.raises(SampleError, match="empty user or assistant"):
         sample_from_row(row)
 
 
