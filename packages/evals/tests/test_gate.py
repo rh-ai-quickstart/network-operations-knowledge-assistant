@@ -563,6 +563,85 @@ def test_experiment_mode_element_shape_errors_print_error_not_a_traceback(
     assert "Traceback" not in stderr
 
 
+def mlflow_mode_client(monkeypatch, runs_body):
+    """Patch the gate's MLflow client to answer one fixed search page."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/experiments/get-by-name"):
+            return httpx.Response(200, json={"experiment": {"experiment_id": "7"}})
+        return httpx.Response(200, json=runs_body)
+
+    monkeypatch.setattr(
+        MlflowEvalsClient,
+        "from_env",
+        lambda transport=None: MlflowEvalsClient(
+            "https://mlflow.example.svc:8443",
+            workspace="noka",
+            token="test-token",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+
+
+def test_experiment_mode_non_dict_run_entry_prints_error_not_a_traceback(
+    result_files, monkeypatch, capsys
+):
+    # The exact shape with only a unit test so far: {"runs": ["ok"]}.
+    _, _, report = result_files
+    mlflow_mode_client(monkeypatch, {"runs": ["ok"]})
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: MLflow" in stderr
+    assert "non-object run entry" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_experiment_mode_non_string_metric_key_prints_error_not_a_traceback(
+    result_files, monkeypatch, capsys
+):
+    # A non-string key passes the shape guards but dies as AttributeError
+    # at the '/'-split — it must land in the named-error contract instead.
+    _, _, report = result_files
+    run = {
+        "info": {"status": "FINISHED", "start_time": 1},
+        "data": {"metrics": [{"key": 5, "value": 0.8}]},
+    }
+    mlflow_mode_client(monkeypatch, {"runs": [run]})
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: malformed metric entry" in stderr
+    assert "is not a string" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_experiment_mode_boolean_metric_value_prints_error_not_a_traceback(
+    result_files, monkeypatch, capsys
+):
+    # float(True) == 1.0: without the boolean rejection a JSON true for
+    # judge/correctness would gate as a perfect score (exit 0).
+    _, _, report = result_files
+    run = {
+        "info": {"status": "FINISHED", "start_time": 1},
+        "data": {
+            "metrics": [
+                {"key": "acc", "value": 0.8},
+                *({"key": f"ragas/{name}", "value": 0.8} for name in RAGAS_METRICS),
+                {"key": "judge/correctness", "value": True},
+                {"key": "judge/refusal", "value": 0.95},
+            ]
+        },
+    }
+    mlflow_mode_client(monkeypatch, {"runs": [run]})
+    code = gate.main(["--experiment", "noka-evals", "--output", str(report)])
+    assert code == 1
+    stderr = capsys.readouterr().err
+    assert "ERROR: malformed metric entry" in stderr
+    assert "boolean value" in stderr
+    assert "Traceback" not in stderr
+
+
 def test_experiment_mode_partial_ragas_surfaces_missing_metrics_in_report(
     result_files, monkeypatch
 ):

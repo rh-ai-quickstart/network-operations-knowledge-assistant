@@ -304,3 +304,17 @@ def test_as_finite_score_rejects_non_numeric_containers(value):
     # float() raises TypeError (not ValueError) for list/dict values.
     with pytest.raises(ValueError, match="is not a number"):
         as_finite_score(value, "ragas metric faithfulness")
+
+
+def test_as_finite_score_rejects_boolean_values():
+    # float(True) == 1.0 — a JSON true must not gate as a perfect score.
+    with pytest.raises(ValueError, match="is a boolean"):
+        as_finite_score(True, "ragas metric faithfulness")
+
+
+def test_load_judge_scores_rejects_boolean_metric(tmp_path: Path):
+    # The gate's own example: {"correctness": true} must not pass at 1.0.
+    path = tmp_path / "judge.json"
+    path.write_text('{"correctness": true, "refusal": 0.9}', encoding="utf-8")
+    with pytest.raises(ValueError, match="is a boolean"):
+        load_judge_scores(str(path))

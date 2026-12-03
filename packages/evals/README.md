@@ -131,7 +131,8 @@ evals-gate \
 
 Exits 0 when every gate passes, 1 otherwise. `--judge` is optional here —
 without it the verdict falls back to the composite-only gate for local
-use; the in-cluster Job always passes it, and the MLflow mode below
+use; the in-cluster Job never uses file mode (it logs its results with
+`evals-mlflow-log` and gates on its own run), and the MLflow mode below
 **requires** judge metrics (a run without them predates the judge leg and
 must not gate as a pass — unless `EVAL_JUDGE_REQUIRED=false`, which the
 Job sets itself when the judge toggle is off). Passing only `--judge`

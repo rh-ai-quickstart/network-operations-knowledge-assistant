@@ -125,15 +125,18 @@ def _judge_block(
 def as_finite_score(value: object, name: str) -> float:
     """Coerce a result-file metric value to a finite float, or name it.
 
-    Null, non-numeric and non-finite values are errors naming the metric:
-    bare ``NaN``/``Infinity`` literals parse via ``json.load``, and while
-    NaN fails closed it writes an invalid-strict-JSON gate report (and
+    Null, boolean, non-numeric and non-finite values are errors naming the
+    metric: bare ``NaN``/``Infinity`` literals parse via ``json.load``, and
+    while NaN fails closed it writes an invalid-strict-JSON gate report (and
     never matches itself in duplicate checks), while Infinity exits 0 with
     ``passed=True`` on corrupt data — both must die at the loader with a
-    message the operator can act on.
+    message the operator can act on. A JSON ``true`` is rejected for the
+    same reason: ``float(True) == 1.0`` would gate as a perfect score.
     """
     if value is None:
         raise ValueError(f"{name} is null — no score was produced")
+    if isinstance(value, bool):
+        raise ValueError(f"{name} is a boolean, not a number: {value!r}")
     try:
         score = float(value)
     except (TypeError, ValueError) as error:
@@ -143,8 +146,14 @@ def as_finite_score(value: object, name: str) -> float:
     return score
 
 
-def load_lm_eval_accuracy(results_path: str) -> float:
-    """Mean MCQ accuracy across tasks from an lm-eval --results JSON file."""
+def lm_eval_task_results(results_path: str) -> dict[str, dict]:
+    """Validated ``results`` task→metrics mapping from an lm-eval JSON file.
+
+    Shared by both CLIs that parse lm-eval output (``evals-gate`` file
+    mode averages the per-task accuracies; ``evals-mlflow-log`` flattens
+    them into per-task metrics) so a task mapping to a non-object gets
+    the same named ValueError in either CLI, not a bare TypeError.
+    """
     with open(results_path, encoding="utf-8") as handle:
         results = json.load(handle)
     if not isinstance(results, dict):
@@ -152,12 +161,18 @@ def load_lm_eval_accuracy(results_path: str) -> float:
     task_results = results.get("results", {})
     if not isinstance(task_results, dict):
         raise ValueError("lm-eval results JSON 'results' value must be an object")
-    accuracies = []
     for task, task_metrics in task_results.items():
         if not isinstance(task_metrics, dict):
             raise ValueError(
                 f"lm-eval results task {task!r} must map to an object: {task_metrics!r}"
             )
+    return task_results
+
+
+def load_lm_eval_accuracy(results_path: str) -> float:
+    """Mean MCQ accuracy across tasks from an lm-eval --results JSON file."""
+    accuracies = []
+    for task, task_metrics in lm_eval_task_results(results_path).items():
         for key in LM_EVAL_ACC_KEYS:
             if key in task_metrics:
                 accuracies.append(

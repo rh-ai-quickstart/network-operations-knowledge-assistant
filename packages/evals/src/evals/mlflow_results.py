@@ -147,6 +147,12 @@ class MlflowEvalsClient:
             page_token = response.get("next_page_token")
             if not page_token:
                 break
+            if not isinstance(page_token, str):
+                # A front echoing a non-string token forever would spin
+                # this loop — a hang, worse than a traceback.
+                raise MlflowResultsError(
+                    f"MLflow {RUNS_SEARCH} returned a non-string next_page_token: {page_token!r}"
+                )
         if run_name is not None:
             raise MlflowResultsError(
                 f"no finished run named {run_name!r} in experiment {experiment_name!r}"
@@ -346,18 +352,25 @@ def _run_name_of(run: dict) -> str | None:
 
     ``runs/search`` returns tags as a list of ``{key, value}`` entries
     under ``data.tags`` (the write side sends the same shape). A non-list
-    tags value or a non-dict entry must die as a named MlflowResultsError,
-    not an AttributeError/TypeError traceback — this runs for every
-    FINISHED run on the ``--run-name`` path before any metric is read.
+    tags value or a non-object entry must die as a named
+    MlflowResultsError naming the offending value, not an
+    AttributeError/TypeError traceback — this runs for each FINISHED run
+    examined on the ``--run-name`` path (up to the first name match),
+    before any metric is read.
     """
     tags = _run_section(run, "data").get("tags", [])
-    try:
-        for tag in tags:
-            if tag.get("key") == RUN_NAME_TAG:
-                value = tag.get("value")
-                return value if isinstance(value, str) else None
-    except (AttributeError, TypeError) as error:
-        raise MlflowResultsError(f"malformed tag entry in MLflow run: {error!r}") from error
+    if not isinstance(tags, list):
+        raise MlflowResultsError(
+            f"MLflow {RUNS_SEARCH} returned a run whose 'tags' value is not a list: {tags!r}"
+        )
+    for tag in tags:
+        if not isinstance(tag, dict):
+            raise MlflowResultsError(
+                f"MLflow {RUNS_SEARCH} returned a non-object tag entry: {tag!r}"
+            )
+        if tag.get("key") == RUN_NAME_TAG:
+            value = tag.get("value")
+            return value if isinstance(value, str) else None
     return None
 
 
@@ -367,14 +380,32 @@ def _metrics_by_name(run: dict) -> dict[str, float]:
     MLflow's ``runs/search`` REST response returns ``data.metrics`` as a
     list of ``{key, value, …}`` Metric objects (``service.proto``: ``repeated
     Metric metrics``); a plain dict is tolerated as an alternate shape.
+    Non-string keys and boolean values are rejected here (see
+    ``_metric_value``) so they land in the error contract instead of
+    escaping later.
     """
     metrics = _run_section(run, "data").get("metrics", [])
     try:
         if isinstance(metrics, dict):
-            return {key: float(value) for key, value in metrics.items()}
-        return {metric["key"]: float(metric["value"]) for metric in metrics}
+            return {key: _metric_value(key, value) for key, value in metrics.items()}
+        return {metric["key"]: _metric_value(metric["key"], metric["value"]) for metric in metrics}
     except (KeyError, TypeError, ValueError) as error:
         raise MlflowResultsError(f"malformed metric entry in MLflow run: {error!r}") from error
+
+
+def _metric_value(key: object, value: object) -> float:
+    """Coerce one metric value to float, rejecting non-string keys and booleans.
+
+    A non-string key would pass the shape guards above and defer to an
+    AttributeError at the ``/``-split in ``gate_inputs_from_metrics`` —
+    outside both CLIs' error contracts. A JSON ``true`` coerces to 1.0
+    and would gate as a perfect score.
+    """
+    if not isinstance(key, str):
+        raise ValueError(f"metric key {key!r} is not a string")
+    if isinstance(value, bool):
+        raise ValueError(f"metric {key!r} has a boolean value: {value!r}")
+    return float(value)
 
 
 def gate_inputs_from_metrics(

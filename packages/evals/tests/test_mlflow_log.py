@@ -503,6 +503,10 @@ def test_cli_reports_null_ragas_metric(tmp_path, result_files, capsys):
     [
         ("[]", "lm-eval results JSON must be an object"),
         ('{"results": []}', "lm-eval results JSON 'results' value must be an object"),
+        (
+            '{"results": {"telecom_qa": 5}}',
+            "lm-eval results task 'telecom_qa' must map to an object",
+        ),
     ],
 )
 def test_cli_reports_non_object_results_json(tmp_path, capsys, lm_eval_payload, expected_error):

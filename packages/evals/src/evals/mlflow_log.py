@@ -26,6 +26,7 @@ import sys
 from evals.composite import (
     LM_EVAL_ACC_KEYS,
     as_finite_score,
+    lm_eval_task_results,
     load_judge_scores,
     load_ragas_scores,
 )
@@ -61,14 +62,9 @@ def gate_metrics_from_files(
         raise ValueError("at least one results file is required (none of the eval legs ran?)")
     metrics: dict[str, float] = {}
     if lm_eval_path is not None:
-        with open(lm_eval_path, encoding="utf-8") as handle:
-            results = json.load(handle)
-        if not isinstance(results, dict):
-            raise ValueError("lm-eval results JSON must be an object")
-        task_results = results.get("results", {})
-        if not isinstance(task_results, dict):
-            raise ValueError("lm-eval results JSON 'results' value must be an object")
-        for task, task_metrics in task_results.items():
+        # Same validated loader as the gate's file mode, so a malformed
+        # task value gets the same named error from either CLI.
+        for task, task_metrics in lm_eval_task_results(lm_eval_path).items():
             for key in LM_EVAL_ACC_KEYS:
                 if key in task_metrics:
                     # as_finite_score names the task and key in its error.
@@ -106,7 +102,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--judge",
         default=None,
-        help="Judge results JSON path (judge leg; the in-cluster job always passes it)",
+        help="Judge results JSON path (judge leg; the in-cluster job passes it "
+        "when the judge leg is enabled)",
     )
     parser.add_argument("--experiment", required=True, help="platform-MLflow experiment name")
     parser.add_argument("--run-name", default=None, help="Optional MLflow run name")

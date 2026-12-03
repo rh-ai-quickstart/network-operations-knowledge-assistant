@@ -99,7 +99,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--judge applies to file mode only; not valid with --experiment")
         # Error contract: print ERROR + exit 1, not a traceback (the job's
         # log is the wait script's evidence). from_env also raises OSError
-        # (CA file) and ValueError (non-UTF8 token, bad threshold env).
+        # (CA file) and ValueError (bad threshold env); a non-UTF8 token
+        # file raises UnicodeDecodeError, which is a ValueError subclass.
         try:
             accuracy, ragas_scores, judge_scores = _mlflow_inputs(args.experiment, args.run_name)
             correctness_threshold, refusal_threshold = _thresholds_from_env()
