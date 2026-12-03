@@ -1,3 +1,4 @@
+{{- $bootstrapImage := include "noka.image" (dict "root" . "component" .Values.bootstrap) -}}
 # One-shot hook: uploads the demo corpus to S4, optionally fetches GSMA
 # subsets, and on cpu-dev fetches pre-built artifacts (model GGUF) onto the
 # shared models volume.
@@ -21,9 +22,30 @@ spec:
       # Platform-MLflow registry access (see mlflow-rbac.yaml).
       serviceAccountName: {{ .Values.mlflow.serviceAccount }}
       {{- end }}
+      {{- if index .Values "aws-compatible-storage" "enabled" }}
+      initContainers:
+        - name: wait-for-s4
+          image: {{ $bootstrapImage | quote }}
+          imagePullPolicy: Always
+          command: ["curl"]
+          args:
+            - --fail
+            - --silent
+            - --show-error
+            - --output
+            - /dev/null
+            - --retry
+            - "12"
+            - --retry-all-errors
+            - --retry-delay
+            - "5"
+            - --max-time
+            - "5"
+            - "http://s4:{{ index .Values "aws-compatible-storage" "server" "port" }}/api"
+      {{- end }}
       containers:
         - name: bootstrap
-          image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
+          image: {{ $bootstrapImage | quote }}
           # Always: the tag is stable and re-pushed on rebuilds
           imagePullPolicy: Always
           command:

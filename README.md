@@ -226,13 +226,15 @@ On the OGX side, flipping `guardrails.enabled` only rewrites the `ogx-run-config
 
    This checks the Helm release status, the UI and OGX routes, the BFF `/health` and `/ready` endpoints, the OGX `/v1/health` endpoint, sends a chat request end-to-end, and runs the included Helm test (`noka-test-model-access`, which verifies the served model is reachable and registered).
 
+   During startup, the BFF `/ready` endpoint reports whether dependencies are configured. Open the **Services** tab for live dependency status while the predictor loads and the corpus seed job runs.
+
 2. Open the application:
 
    The `verify-deploy` output prints the UI route host. Open `https://<ui-route-host>/` in a browser and ask an operational question, for example:
 
    > A cell site reports SITE_DOWN with three correlated alarms in five minutes. What is the triage procedure?
 
-   Expected behavior: the assistant streams an answer grounded in the seeded runbooks, with the source documents cited inline below the reply.
+   The assistant streams an answer grounded in the seeded runbooks. When OGX returns file citation annotations, the UI displays the source documents below the reply.
 
 3. Expected `verify-deploy` output (abridged):
 
