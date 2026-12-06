@@ -20,6 +20,11 @@ chunk of the same source, or a legacy whole-document file from the
 pre-chunking seeding path) is deleted from the store. Attachments left
 in ``failed`` (e.g. by a server-side processing error) are re-uploaded
 and re-attached on the next run.
+
+A source that parses to zero chunks (empty, scanned/image-only, or
+corrupt document) fails the seed loudly instead of silently vanishing
+from the store — and never triggers the superseded-chunk cleanup, so a
+bad re-parse cannot wipe previously-seeded chunks.
 """
 
 import logging
@@ -131,8 +136,18 @@ def seed_corpus(
     for filename, key in ingest_sources.items():
         content = client.get_object(Bucket=settings.bucket, Key=key)["Body"].read()
         document = parse_document(filename, content)
+        source_chunks = rag_chunks(document, tokenizer=chunk_tokenizer)
+        if not source_chunks:
+            # A scanned/image-only PDF (or any empty parse) reaches here
+            # with a green docling status; without this check the source
+            # would silently vanish from RAG and its superseded-cleanup
+            # below would wipe any previously-seeded chunks.
+            raise SeedError(
+                f"corpus object {filename} produced no chunks "
+                f"(empty, scanned, or corrupt document); refusing to seed"
+            )
         ft_rows.extend(ft_dataset_rows(document, domain_for(filename)))
-        chunk_statuses = _seed_chunks(filename, document, ogx, store_id, attached, chunk_tokenizer)
+        chunk_statuses = _seed_chunks(filename, source_chunks, ogx, store_id, attached)
         results.update(chunk_statuses)
         _delete_superseded(ogx, store_id, filename, set(chunk_statuses), store_files)
     _write_ft_dataset(client, settings.bucket, ft_rows)
@@ -323,15 +338,14 @@ def _ingest_sources(client, bucket: str) -> dict[str, str]:
 
 def _seed_chunks(
     source_filename: str,
-    document,
+    chunk_texts: list[str],
     ogx: OgxClient,
     store_id: str,
     attached: set[str],
-    chunk_tokenizer,
 ) -> dict[str, str]:
     """Upload + attach every chunk of one source; returns name -> status."""
     results: dict[str, str] = {}
-    for index, chunk_text in enumerate(rag_chunks(document, tokenizer=chunk_tokenizer)):
+    for index, chunk_text in enumerate(chunk_texts):
         name = chunk_filename(source_filename, index, chunk_digest(chunk_text))
         if name in attached:
             logger.info("skip (already attached): %s", name)
@@ -371,6 +385,15 @@ def _delete_superseded(
     continues — one stale embedding degrades recall, it does not break
     the store.
     """
+    if not current_names:
+        # Defense in depth: an empty current set would delete every
+        # completed attachment of this source. The zero-chunk SeedError
+        # in seed_corpus makes this unreachable today; the guard keeps a
+        # future relaxation of that check from wiping a seeded store.
+        logger.warning(
+            "no current chunks for %s; keeping its existing attachments", source_filename
+        )
+        return
     for file_object in store_files:
         if file_object.get("status") != FILE_COMPLETED:
             continue

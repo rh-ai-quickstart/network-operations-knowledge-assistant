@@ -185,11 +185,21 @@ def parse_document(filename: str, content: bytes) -> DoclingDocument:
             f"corpus object {filename} has an unsupported extension "
             f"(supported: {', '.join(INGESTED_EXTENSIONS)})"
         )
-    from docling.datamodel.base_models import DocumentStream
+    from docling.datamodel.base_models import ConversionStatus, DocumentStream
 
     result = _document_converter().convert(
         DocumentStream(name=filename, stream=io.BytesIO(content))
     )
+    if result.status != ConversionStatus.SUCCESS:
+        # ``convert`` already raises on FAILURE (raises_on_error default);
+        # this catches PARTIAL_SUCCESS, where some page backends failed and
+        # docling still returns the pages that parsed. Ingesting that as a
+        # complete document would silently drop the failed pages' content.
+        raise ValueError(
+            f"corpus object {filename} parsed only partially "
+            f"(docling status {result.status.value}); refusing to ingest "
+            f"an incomplete document"
+        )
     return result.document
 
 

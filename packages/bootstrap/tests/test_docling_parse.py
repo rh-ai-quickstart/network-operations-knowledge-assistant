@@ -99,6 +99,27 @@ def make_pdf() -> bytes:
         b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
+    return _assemble_pdf(objects)
+
+
+def make_scanned_pdf() -> bytes:
+    """Minimal valid single-page PDF with no text: a painted rectangle
+    stands in for a scanned page image. Docling's model-free native PDF
+    pipeline has no OCR, so the page opens, records zero text cells, and
+    the conversion still reports SUCCESS — the silent empty-parse case
+    the seed-level zero-chunk check exists for.
+    """
+    stream = b"1 1 1 rg 72 72 468 576 re f"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << >> >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+    ]
+    return _assemble_pdf(objects)
+
+
+def _assemble_pdf(objects: list[bytes]) -> bytes:
     out = io.BytesIO()
     out.write(b"%PDF-1.4\n")
     offsets = []
@@ -202,6 +223,37 @@ def test_parse_document_routes_markdown_through_parse_markdown():
 def test_parse_document_rejects_unsupported_extensions():
     with pytest.raises(ValueError, match="core/notes.txt has an unsupported extension"):
         parse_document("core/notes.txt", b"plain text")
+
+
+def test_parse_document_scanned_pdf_parses_green_but_yields_no_chunks():
+    """Pins why the seed-level zero-chunk check exists: a scanned/image-only
+    PDF converts with SUCCESS and an empty document — docling's model-free
+    native pipeline has no OCR, so nothing raises at parse time."""
+    document = parse_document("vendor/scan.pdf", make_scanned_pdf())
+
+    assert [item.text for item in document.texts] == []
+    assert rag_chunks(document) == []
+
+
+@pytest.mark.parametrize("status_name", ["PARTIAL_SUCCESS", "FAILURE"])
+def test_parse_document_raises_when_conversion_is_not_a_full_success(monkeypatch, status_name):
+    """A PARTIAL_SUCCESS conversion (some page backends failed) must not be
+    ingested as a complete document; docling's ``convert`` only raises on
+    FAILURE, so the status check in parse_document is what catches it."""
+    from docling.datamodel.base_models import ConversionStatus
+
+    class FakeResult:
+        status = getattr(ConversionStatus, status_name)
+        document = parse_markdown("unused.md", b"# unused\n")
+
+    class FakeConverter:
+        def convert(self, _stream):
+            return FakeResult()
+
+    monkeypatch.setattr("bootstrap.docling_parse._converter", FakeConverter())
+
+    with pytest.raises(ValueError, match=f"vendor/manual.pdf.*{status_name.lower()}"):
+        parse_document("vendor/manual.pdf", make_pdf())
 
 
 def test_rag_chunks_count_tokens_with_the_injected_tokenizer():

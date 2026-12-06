@@ -13,13 +13,14 @@ from bootstrap.seed_corpus import (
     EMBEDDING_DIMENSION,
     SeedError,
     _chunk_tokenizer,
+    _delete_superseded,
     _seed_chunk,
     seed_corpus,
 )
 
 from tests.fake_ogx import AUTO_CHUNK_WINDOW_TOKENS, FakeOgxClient
 from tests.fake_s3 import FakeS3Client
-from tests.test_docling_parse import make_docx, make_html, make_pdf
+from tests.test_docling_parse import make_docx, make_html, make_pdf, make_scanned_pdf
 
 BUCKET = "test-bucket"
 STORE_NAME = "noc-corpus"
@@ -270,17 +271,72 @@ def test_seed_raises_when_objects_exist_but_none_are_supported(tmp_path):
     assert (BUCKET, FT_DATASET_KEY) not in s3.objects
 
 
-def test_seed_refuses_to_overwrite_ft_dataset_with_zero_rows(tmp_path):
+def test_seed_fails_loudly_when_a_source_parses_to_zero_chunks(tmp_path):
+    """An empty source must fail the seed naming the file, not silently
+    vanish from the store and the FT dataset."""
     s3 = FakeS3Client()
     s3.create_bucket(BUCKET)
     s3._put(BUCKET, "corpus/empty.md", b"")  # parses to zero chunks and rows
 
-    with pytest.raises(SeedError, match="empty dataset"):
+    with pytest.raises(SeedError, match=r"corpus object empty.md produced no chunks"):
         seed_corpus(
             settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
         )
 
     assert (BUCKET, FT_DATASET_KEY) not in s3.objects
+
+
+def test_seed_fails_loudly_on_a_scanned_pdf(tmp_path):
+    """A scanned/image-only PDF parses green (SUCCESS, zero text cells —
+    no OCR in the model-free pipeline); the seed must still fail loudly,
+    naming the file, instead of silently skipping the document."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/vendor/scan.pdf", make_scanned_pdf())
+
+    with pytest.raises(SeedError, match=r"vendor/scan.pdf.*scanned"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+    assert (BUCKET, FT_DATASET_KEY) not in s3.objects
+
+
+def test_seed_scanned_replacement_never_wipes_previously_good_chunks(tmp_path):
+    """Replacing a text PDF with a scanned version and re-seeding must
+    fail loudly and keep the good chunks — pre-fix, the zero-chunk parse
+    made the superseded-cleanup delete every attachment of the source."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/vendor/manual.pdf", make_pdf())
+    seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+    store_id = ogx.list_vector_stores()[0]["id"]
+    seeded = {
+        file_object["attributes"]["filename"] for file_object in ogx.list_store_files(store_id)
+    }
+    manual_chunks = {name for name in seeded if name.startswith("vendor/manual#")}
+    assert manual_chunks
+
+    s3._put(BUCKET, "documents/vendor/manual.pdf", make_scanned_pdf())
+    with pytest.raises(SeedError, match=r"vendor/manual.pdf produced no chunks"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+    assert ogx.deletes == []  # nothing was wiped by the empty re-parse
+    remaining = {
+        file_object["attributes"]["filename"] for file_object in ogx.list_store_files(store_id)
+    }
+    assert manual_chunks <= remaining
+
+
+def test_delete_superseded_keeps_attachments_when_no_current_chunks(tmp_path, caplog):
+    """Structural guard: even if the zero-chunk SeedError were relaxed, an
+    empty current set must never delete the source's existing chunks."""
+    s3, ogx = make_clients(tmp_path)
+    seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+    store_id = ogx.list_vector_stores()[0]["id"]
+    store_files = ogx.list_store_files(store_id)
+
+    with caplog.at_level(logging.WARNING, logger="bootstrap.seed_corpus"):
+        _delete_superseded(ogx, store_id, "core.md", set(), store_files)
+
+    assert ogx.deletes == []
+    assert "keeping its existing attachments" in caplog.text
 
 
 def test_seed_reuses_existing_store_by_name(tmp_path):
