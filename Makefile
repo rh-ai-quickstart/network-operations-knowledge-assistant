@@ -1,6 +1,10 @@
 # Network Operations Knowledge Assistant
 PYTHON_VERSION ?= 3.12
 CONTAINER_TOOL ?= podman
+# Podman needs an explicit TLS bypass for the TLS-less local CI registry
+# (Kind on localhost:5001); docker auto-treats localhost registries as
+# insecure and rejects the flag ("unknown flag"), so gate it on the tool.
+PUSH_TLS_ARGS := $(if $(filter podman,$(CONTAINER_TOOL)),--tls-verify=false)
 IMAGE_REGISTRY ?= quay.io/rh-ai-quickstart
 # Tag the chart deploys (chart/values.yaml carries the same default for bare
 # helm usage). Stable dev tag: the chart forces a rollout on every upgrade,
@@ -196,11 +200,10 @@ build-all-images:
 	$(MAKE) containers-build IMAGE_REGISTRY=$(REGISTRY) IMAGE_TAG=$(VERSION)
 
 ## push-all-images: CI contract — push all images at REGISTRY:VERSION
-## (PUSH_EXTRA_ARGS is set by CI for the TLS-less local Kind registry)
 push-all-images:
 	@for img in $(APP_IMAGES); do \
 		echo ">> push $(REGISTRY)/$$img:$(VERSION)"; \
-		$(CONTAINER_TOOL) push $(PUSH_EXTRA_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
+		$(CONTAINER_TOOL) push $(PUSH_TLS_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
 	done
 
 ## build-osft-images: CI contract — build the osft trainer image at
@@ -212,7 +215,7 @@ build-osft-images:
 push-osft-images:
 	@for img in $(OSFT_IMAGES); do \
 		echo ">> push $(REGISTRY)/$$img:$(VERSION)"; \
-		$(CONTAINER_TOOL) push $(PUSH_EXTRA_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
+		$(CONTAINER_TOOL) push $(PUSH_TLS_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
 	done
 
 containers-build-api:

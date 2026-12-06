@@ -68,7 +68,6 @@ runs:
       env:
         PUSH_COMMAND: ${{ inputs.push_images_command }}
         REGISTRY: localhost:5001
-        PUSH_EXTRA_ARGS: "--tls-verify=false"
       run: eval "$PUSH_COMMAND"
 
     - name: Create namespace
