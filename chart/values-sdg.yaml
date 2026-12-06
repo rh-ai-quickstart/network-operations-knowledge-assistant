@@ -11,10 +11,14 @@ sdg:
   teacher:
     enabled: true
     # GPU nodes carry NoSchedule taints keyed by instance family (g5-gpu =
-    # A10G 24GB, g6e-gpu = L40S 48GB). Placement is NOT pinned: the generic
-    # nvidia.com/gpu toleration also admits 24GB A10G nodes, which cannot
-    # hold the ~60GB teacher — add a nodeSelector to pin L40S placement if
-    # the cluster labels GPU nodes by family.
+    # A10G 24GB, g6e-gpu = L40S 48GB), but every GPU node also carries the
+    # generic nvidia.com/gpu taint — tolerations alone cannot keep the
+    # teacher off the 24GB A10G nodes that cannot hold ~60GB TP=2. Pin
+    # placement by the NVIDIA GPU-operator product label instead; a pending
+    # pod with an unschedulable selector fails loudly (vs. an NCCL crash
+    # loop on an A10G). Override for clusters that label nodes differently.
+    nodeSelector:
+      nvidia.com/gpu.product: NVIDIA-L40S
     tolerations:
       - key: nvidia.com/gpu
         effect: NoSchedule

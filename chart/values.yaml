@@ -193,6 +193,15 @@ sdg:
         nvidia.com/gpu: "2"
     # Cluster-specific taint keys; the GPU+SDG overlay sets them.
     tolerations: []
+    # -- Memory-backed /dev/shm size for the NCCL tensor-parallel
+    # collectives (emptyDir medium: Memory — counted against the container
+    # memory limit, allocated on demand).
+    shmSize: 4Gi
+    # -- Optional nodeSelector pinning teacher placement: the ~60GB TP=2
+    # model does not fit 24GB GPU nodes, and the generic nvidia.com/gpu
+    # toleration cannot distinguish node families. The GPU+SDG overlay
+    # (values-sdg.yaml) sets a family default.
+    nodeSelector: {}
 
 # ─── NeMo Guardrails (chat safety filtering) ────────────────────
 # Optional input/output moderation for the live chat flow. Disabled by

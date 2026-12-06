@@ -107,12 +107,25 @@ spec:
           volumeMounts:
             - name: model-cache
               mountPath: /model-cache
+            # NCCL's TP=2 collectives live in /dev/shm: Kubernetes's 64 MiB
+            # default makes them crash or deadlock. Memory medium counts
+            # against the container memory limit (llm-service does the same).
+            - name: shm
+              mountPath: /dev/shm
           resources:
             {{- toYaml .Values.sdg.teacher.resources | nindent 12 }}
       volumes:
         - name: model-cache
           persistentVolumeClaim:
             claimName: sdg-teacher-cache
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.sdg.teacher.shmSize }}
+      {{- with .Values.sdg.teacher.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.sdg.teacher.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}

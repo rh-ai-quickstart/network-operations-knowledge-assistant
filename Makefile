@@ -401,6 +401,24 @@ helm-template: helm-dep
 	echo "$$CPU_DEV_SWAP" | grep -q "/artifacts/models/test-model.gguf" \
 		|| { echo "helm-template FAILED: cpu-dev GGUF path does not follow serving.modelId"; exit 1; }; \
 	echo "cpu-dev swapped-model render verified (derived GGUF path follows serving.modelId)"
+	# GPU+SDG render: the teacher needs a Memory-backed /dev/shm (NCCL
+	# TP=2 crashes on the 64 MiB default), the overlay's nodeSelector must
+	# reach the Deployment, and the sdg Job needs HOME/HF_HOME on /tmp for
+	# arbitrary UIDs.
+	@set -e; \
+	SDG_TEACHER="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml -s templates/sdg-teacher.yaml)"; \
+	echo "$$SDG_TEACHER" | grep -q 'mountPath: /dev/shm' \
+		|| { echo "helm-template FAILED: sdg-teacher /dev/shm mount missing"; exit 1; }; \
+	echo "$$SDG_TEACHER" | grep -A3 '^        - name: shm$$' | grep -q 'medium: Memory' \
+		|| { echo "helm-template FAILED: sdg-teacher shm volume is not Memory-backed"; exit 1; }; \
+	echo "$$SDG_TEACHER" | grep -q 'nvidia.com/gpu.product: NVIDIA-L40S' \
+		|| { echo "helm-template FAILED: sdg-teacher nodeSelector not rendered from the GPU+SDG overlay"; exit 1; }; \
+	SDG_JOB="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml -s templates/sdg.yaml)"; \
+	echo "$$SDG_JOB" | grep -A1 'name: HOME' | grep -q 'value: /tmp' \
+		|| { echo "helm-template FAILED: sdg Job HOME env missing or not /tmp"; exit 1; }; \
+	echo "$$SDG_JOB" | grep -A1 'name: HF_HOME' | grep -q 'value: /tmp' \
+		|| { echo "helm-template FAILED: sdg Job HF_HOME env missing or not under /tmp"; exit 1; }; \
+	echo "gpu+sdg render verified (teacher /dev/shm Memory mount + nodeSelector, sdg Job HOME/HF_HOME)"
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \

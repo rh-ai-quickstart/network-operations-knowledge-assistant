@@ -38,6 +38,13 @@ spec:
               value: {{ .Values.sdg.teacherModel | quote }}
             - name: SDG_WAIT_SECONDS
               value: {{ .Values.sdg.waitSeconds | quote }}
+            # Arbitrary UIDs (restricted-v2 / non-root image user): $HOME
+            # is read-only, and sdg_hub + datasets write cache files under
+            # ~/.cache — redirect both to the pod's writable /tmp.
+            - name: HOME
+              value: /tmp
+            - name: HF_HOME
+              value: /tmp/hf-home
             {{- include "noka.s4Env" . | nindent 12 }}
           resources:
             requests:
