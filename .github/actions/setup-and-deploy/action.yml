@@ -114,7 +114,7 @@ runs:
       env:
         PUSH_COMMAND: ${{ inputs.push_images_command }}
         REGISTRY: localhost:5001
-        PUSH_EXTRA_AGRS: "--tls-verify=false"
+        PUSH_EXTRA_ARGS: "--tls-verify=false"
         NAMESPACE: ${{ inputs.namespace }}
       run: eval "$PUSH_COMMAND"
 
@@ -152,7 +152,10 @@ runs:
         DEPLOY_COMMAND: ${{ inputs.deploy_command }}
         EXTRA_DEPLOY_ARGS: ${{ inputs.extra_deploy_args }} ${{ inputs.use_kind == 'true' && inputs.kind_extra_deploy_args || '' }}
         NAMESPACE: ${{ inputs.namespace }}
-      run: eval "$DEPLOY_COMMAND" $EXTRA_DEPLOY_ARGS
+      # EXTRA_DEPLOY_ARGS is quoted: eval joins its arguments with spaces
+      # before re-parsing, so space-separated flags still split correctly,
+      # while the unquoted form would word-split and glob the value twice.
+      run: eval "$DEPLOY_COMMAND" "$EXTRA_DEPLOY_ARGS"
 
     - name: Deploy application (local images)
       if: inputs.build_images == 'true' && inputs.use_kind == 'true'
@@ -163,7 +166,10 @@ runs:
         EXTRA_DEPLOY_ARGS: ${{ inputs.extra_deploy_args }} ${{ inputs.use_kind == 'true' && inputs.kind_extra_deploy_args || '' }}
         NAMESPACE: ${{ inputs.namespace }}
         REGISTRY: localhost:5001
-      run: eval "$DEPLOY_COMMAND" $EXTRA_DEPLOY_ARGS
+      # EXTRA_DEPLOY_ARGS is quoted: eval joins its arguments with spaces
+      # before re-parsing, so space-separated flags still split correctly,
+      # while the unquoted form would word-split and glob the value twice.
+      run: eval "$DEPLOY_COMMAND" "$EXTRA_DEPLOY_ARGS"
 
     - name: Deploy application (OpenShift images)
       if: inputs.build_images == 'true' && inputs.use_kind != 'true'
@@ -174,7 +180,10 @@ runs:
         EXTRA_DEPLOY_ARGS: ${{ inputs.extra_deploy_args }}
         NAMESPACE: ${{ inputs.namespace }}
         REGISTRY: ${{ steps.openshift-registry.outputs.registry }}
-      run: eval "$DEPLOY_COMMAND" $EXTRA_DEPLOY_ARGS
+      # EXTRA_DEPLOY_ARGS is quoted: eval joins its arguments with spaces
+      # before re-parsing, so space-separated flags still split correctly,
+      # while the unquoted form would word-split and glob the value twice.
+      run: eval "$DEPLOY_COMMAND" "$EXTRA_DEPLOY_ARGS"
 
     - name: Verify deployment
       shell: bash

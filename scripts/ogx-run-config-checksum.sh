@@ -44,9 +44,18 @@ if [ -z "$run_config" ] || [ -z "$env_secret" ]; then
 	exit 1
 fi
 
-# POSIX sh has no pipefail: a failed sha256sum would surface as an empty
+# POSIX sh has no pipefail: a failed hasher would surface as an empty
 # checksum, so treat empty as fatal rather than "ogx-ai disabled".
-checksum=$(printf '%s\n%s' "$run_config" "$env_secret" | sha256sum | cut -d' ' -f1)
+# sha256sum is GNU coreutils; macOS only ships shasum.
+if command -v sha256sum >/dev/null 2>&1; then
+	hash_input() { sha256sum; }
+elif command -v shasum >/dev/null 2>&1; then
+	hash_input() { shasum -a 256; }
+else
+	echo "ERROR: neither sha256sum nor shasum is available" >&2
+	exit 1
+fi
+checksum=$(printf '%s\n%s' "$run_config" "$env_secret" | hash_input | cut -d' ' -f1)
 if [ -z "$checksum" ]; then
 	echo "ERROR: sha256 pipeline produced no checksum for the ogx-run-config material" >&2
 	exit 1

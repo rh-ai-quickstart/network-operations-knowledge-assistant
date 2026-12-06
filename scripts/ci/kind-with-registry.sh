@@ -1,4 +1,6 @@
-#!/bin/sh
+#!/usr/bin/env bash
+# bash, not sh: uses &> redirection and `function` definitions below.
+# (setup-kind/action.yaml also invokes this via `bash` explicitly.)
 set -o errexit
 
 if ! command -v docker &> /dev/null; then

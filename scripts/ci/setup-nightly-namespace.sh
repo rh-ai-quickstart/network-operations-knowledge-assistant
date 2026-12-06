@@ -9,8 +9,23 @@ NAMESPACE="${NAMESPACE:-network-operations-knowledge-assistant-ci-project-1}"
 SA_NAME="${SA_NAME:-network-operations-knowledge-assistant-ci-1}"
 TOKEN_DURATION="${TOKEN_DURATION:-8760h}"
 
-oc create namespace "$NAMESPACE"
-oc create sa "$SA_NAME" -n "$NAMESPACE"
+# Everything below is `oc apply`, so the script is safely re-runnable:
+# `oc create` would fail on the second run once the objects exist.
+cat <<EOF | oc apply -f -
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${NAMESPACE}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${SA_NAME}
+  namespace: ${NAMESPACE}
+EOF
+
+# add-role-to-user is itself idempotent (merges into the existing
+# RoleBinding), and has no `oc apply` equivalent.
 oc adm policy add-role-to-user admin \
     "system:serviceaccount:${NAMESPACE}:${SA_NAME}" \
     -n "$NAMESPACE"
@@ -19,23 +34,77 @@ oc adm policy add-role-to-user admin \
 # with mlflow.rbac.create=false): the namespace-admin CI token cannot
 # bind the platform ClusterRoles (RBAC escalation check), so they are
 # provisioned here by hand.
-oc create sa mlflow-client -n "$NAMESPACE"
-oc create rolebinding mlflow-client-edit -n "$NAMESPACE" \
-    --clusterrole=mlflow-operator-mlflow-edit \
-    --serviceaccount="$NAMESPACE:mlflow-client"
+cat <<EOF | oc apply -f -
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mlflow-client
+  namespace: ${NAMESPACE}
+EOF
+
 # -edit carries only create/update/delete verbs; experiment reads (GET)
 # need -view or the eval Job's first MLflow call fails 403.
-oc create rolebinding mlflow-client-view -n "$NAMESPACE" \
-    --clusterrole=mlflow-operator-mlflow-view \
-    --serviceaccount="$NAMESPACE:mlflow-client"
+cat <<EOF | oc apply -f -
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mlflow-client-edit
+  namespace: ${NAMESPACE}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-edit
+subjects:
+  - kind: ServiceAccount
+    name: mlflow-client
+    namespace: ${NAMESPACE}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mlflow-client-view
+  namespace: ${NAMESPACE}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-view
+subjects:
+  - kind: ServiceAccount
+    name: mlflow-client
+    namespace: ${NAMESPACE}
+EOF
+
 # Without registry-read the platform MLflow permission-filters its
 # search endpoints and silently returns empty lists.
-oc create role mlflow-client-registry-read -n "$NAMESPACE" \
-    --verb=get,list \
-    --resource=registeredmodels.mlflow.kubeflow.org
-oc create rolebinding mlflow-client-registry-read -n "$NAMESPACE" \
-    --role=mlflow-client-registry-read \
-    --serviceaccount="$NAMESPACE:mlflow-client"
+cat <<EOF | oc apply -f -
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mlflow-client-registry-read
+  namespace: ${NAMESPACE}
+rules:
+  - apiGroups:
+      - mlflow.kubeflow.org
+    resources:
+      - registeredmodels
+    verbs:
+      - get
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mlflow-client-registry-read
+  namespace: ${NAMESPACE}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mlflow-client-registry-read
+subjects:
+  - kind: ServiceAccount
+    name: mlflow-client
+    namespace: ${NAMESPACE}
+EOF
 
 echo
 echo "PROD_SERVER: $(oc whoami --show-server)"

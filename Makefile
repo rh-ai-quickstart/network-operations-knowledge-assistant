@@ -226,8 +226,12 @@ containers-build-ui:
 containers-build-bootstrap:
 	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-bootstrap:$(IMAGE_TAG) -f packages/bootstrap/Containerfile .
 
+# --platform is pinned: the Containerfile hardcodes x86-64 build flags
+# (-DGGML_AVX2=ON), so an arm64 build (e.g. Apple Silicon) either fails or
+# produces an unusable image. Emulated builds on arm64 hosts are slow but
+# correct.
 containers-build-llama-server:
-	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-llama-server:$(IMAGE_TAG) -f serving/llama-server/Containerfile serving/llama-server
+	$(CONTAINER_TOOL) build --platform linux/amd64 -t $(IMAGE_REGISTRY)/noka-llama-server:$(IMAGE_TAG) -f serving/llama-server/Containerfile serving/llama-server
 
 # OSFT trainer: built on demand for GPU clusters running the TrainJob;
 # not part of containers-build (the torch image is huge).
