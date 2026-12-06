@@ -7,6 +7,13 @@ dependencies = [
     "boto3>=1.35",
     # Docling document model + Hierarchical/HybridChunker (docling_parse).
     "docling-core>=2.108.0",
+    # DocumentConverter for non-markdown corpus formats (docling_parse):
+    # slim install with per-format extras — no torch, no OCR/layout
+    # models, so the bootstrap image stays CPU-slim. PDFs parse through
+    # the model-free NativePdfPipeline; DOCX/HTML/PPTX are digital-born
+    # and need no models. The full ``docling`` metapackage would pull
+    # torch via the ``standard`` extra.
+    "docling-slim[format-docx,format-html,format-pdf,format-pptx]>=2.156",
     "huggingface_hub>=0.34",
     # Telco-Common-Corpus rows are read from the public datasets-server
     # API (gsma_fetch.tcc_rows).
@@ -19,6 +26,7 @@ dependencies = [
     # at docling_core.transforms.chunker import time by the
     # code_chunking submodules.
     "semchunk>=4.1.1",
+    "transformers>=4.42",
     "tree-sitter>=0.27.0",
 ]
 

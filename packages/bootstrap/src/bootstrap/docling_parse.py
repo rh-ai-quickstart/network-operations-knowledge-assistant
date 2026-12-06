@@ -1,7 +1,9 @@
 """Single Docling parse feeding both the FT dataset and the RAG chunks.
 
 Every corpus document is parsed once into a ``DoclingDocument``
-(``parse_markdown``). From that single parse:
+(``parse_document``): markdown through the ``parse_markdown`` adapter,
+every other supported format (PDF, DOCX, HTML, PPTX) through docling's
+``DocumentConverter``. From that single parse:
 
 - ``ft_dataset_rows`` (Docling ``HierarchicalChunker``) builds the
   structured fine-tuning dataset — ``document`` / ``document_outline`` /
@@ -10,21 +12,23 @@ Every corpus document is parsed once into a ``DoclingDocument``
   embedding units uploaded to OGX, so the RAG embeddings come from the
   same parse instead of an independent path.
 
-The chunker/document model comes from ``docling-core``. The full
-``docling`` converter package (torch-based) is deliberately not pulled
-into the bootstrap image; ``parse_markdown`` is the only format adapter
-and can be swapped for a ``DocumentConverter`` call when non-markdown
-sources are added.
+The converter comes from ``docling-slim`` with per-format extras — no
+torch, no OCR/layout models, so the bootstrap image stays CPU-slim. PDFs
+parse through the model-free ``NativePdfPipeline`` (native text cells,
+no reading order or table structure); DOCX/HTML/PPTX are digital-born
+and parse fully, tables included, without any model.
 
 Parse-to-text decisions (deliberate, pinned by tests against a real
 runbook): markdown tables and inline markers (``**bold**``, `` `code` ``)
-flow through as plain text — chunkers and embeddings tolerate them, and
-striping them would drop meaning from the runbooks. Raw HTML blocks are
-dropped (the corpus is markdown); fenced and indented code blocks are
-kept as code items.
+flow through as plain text — the chunkers' table serialization drops
+column-header text from chunk bodies, so structuring a markdown table
+as a table item would lose meaning the runbooks carry. Raw HTML blocks
+inside markdown also flow through as text; fenced and indented code
+blocks are kept as code items.
 """
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -48,16 +52,22 @@ DEFAULT_DOMAIN = "general"
 # chunk a new name so it is re-ingested instead of skipped.
 CHUNK_FILENAME_INFIX = "#chunk-"
 CHUNK_DIGEST_LENGTH = 8
+# Format dispatch: markdown goes through ``parse_markdown`` (behavior
+# pinned by tests), everything else through the docling converter. This
+# is the ingest allowlist shared by the upload and seed paths.
+MARKDOWN_EXTENSIONS = (".md",)
+CONVERTER_EXTENSIONS = (".pdf", ".docx", ".html", ".pptx")
+INGESTED_EXTENSIONS = MARKDOWN_EXTENSIONS + CONVERTER_EXTENSIONS
 
 _md_parser = MarkdownIt("commonmark")
+_converter = None
 
 
 class WordTokenizer(BaseTokenizer):
     """Deterministic offline tokenizer: ~1 token per whitespace word.
 
-    Keeps HybridChunker token-aware without a network-fetched HuggingFace
-    tokenizer; swap in a ``HuggingFaceTokenizer`` (docling-core[chunking])
-    matched to the embedding model when online token counts are required.
+    The fallback when a HuggingFace tokenizer cannot be loaded (no
+    egress to the Hub); ``hf_chunk_tokenizer`` is the online path.
     """
 
     max_tokens: int
@@ -73,6 +83,19 @@ class WordTokenizer(BaseTokenizer):
     def get_tokenizer(self) -> object:
         """Token-count callable for semchunk's oversized-chunk splitting."""
         return self.count_tokens
+
+
+def hf_chunk_tokenizer(model_name: str, max_tokens: int) -> BaseTokenizer:
+    """HuggingFace tokenizer for chunk token counting.
+
+    Downloads only the tokenizer files (never model weights) of
+    ``model_name`` on first use, then serves from the local HF cache.
+    Raises whatever ``AutoTokenizer.from_pretrained`` raises when the
+    model is unknown or unreachable — callers decide on a fallback.
+    """
+    from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
+
+    return HuggingFaceTokenizer.from_pretrained(model_name=model_name, max_tokens=max_tokens)
 
 
 def parse_markdown(filename: str, content: bytes) -> DoclingDocument:
@@ -106,8 +129,10 @@ def parse_markdown(filename: str, content: bytes) -> DoclingDocument:
         elif token_type in ("fence", "code_block"):
             document.add_code(token.content)
         elif token_type == "html_block":
-            # Deliberate drop, see module docstring.
-            logger.debug("dropping html_block in %s", filename)
+            # Flow through as text, see module docstring.
+            html_text = token.content.strip()
+            if html_text:
+                document.add_text(label=DocItemLabel.PARAGRAPH, text=html_text)
         elif token_type == "inline":
             text = token.content.strip()
             if not text:
@@ -119,6 +144,53 @@ def parse_markdown(filename: str, content: bytes) -> DoclingDocument:
             else:
                 document.add_text(label=DocItemLabel.PARAGRAPH, text=text)
     return document
+
+
+def _document_converter():
+    """Process-wide DocumentConverter (model-free; see module docstring).
+
+    PDF is pinned to the ``NativePdfPipeline`` because the default
+    ``StandardPdfPipeline`` needs torch layout/tablestructure models.
+    Every other supported format keeps its docling default backend.
+    """
+    global _converter
+    if _converter is None:
+        from docling.datamodel.base_models import InputFormat
+        from docling.document_converter import DocumentConverter, FormatOption
+        from docling.pipeline.native_pdf_pipeline import NativePdfPipeline
+
+        default_pdf_backend = DocumentConverter().format_to_options[InputFormat.PDF].backend
+        _converter = DocumentConverter(
+            format_options={
+                InputFormat.PDF: FormatOption(
+                    pipeline_cls=NativePdfPipeline, backend=default_pdf_backend
+                )
+            }
+        )
+    return _converter
+
+
+def parse_document(filename: str, content: bytes) -> DoclingDocument:
+    """Parse any supported corpus document into a DoclingDocument.
+
+    Markdown keeps the ``parse_markdown`` adapter (pinned behavior);
+    PDF/DOCX/HTML/PPTX go through docling's ``DocumentConverter``. The
+    extension dispatch must stay in sync with ``INGESTED_EXTENSIONS`` —
+    callers only hand over files matching it.
+    """
+    if filename.lower().endswith(MARKDOWN_EXTENSIONS):
+        return parse_markdown(filename, content)
+    if not filename.lower().endswith(CONVERTER_EXTENSIONS):
+        raise ValueError(
+            f"corpus object {filename} has an unsupported extension "
+            f"(supported: {', '.join(INGESTED_EXTENSIONS)})"
+        )
+    from docling.datamodel.base_models import DocumentStream
+
+    result = _document_converter().convert(
+        DocumentStream(name=filename, stream=io.BytesIO(content))
+    )
+    return result.document
 
 
 def ft_dataset_rows(document: DoclingDocument, domain: str) -> list[dict]:
@@ -142,9 +214,20 @@ def ft_dataset_rows(document: DoclingDocument, domain: str) -> list[dict]:
     return rows
 
 
-def rag_chunks(document: DoclingDocument, max_tokens: int = DEFAULT_CHUNK_MAX_TOKENS) -> list[str]:
-    """HybridChunker token-aware chunk texts for embedding."""
-    chunker = HybridChunker(tokenizer=WordTokenizer(max_tokens=max_tokens), max_tokens=max_tokens)
+def rag_chunks(
+    document: DoclingDocument,
+    max_tokens: int = DEFAULT_CHUNK_MAX_TOKENS,
+    tokenizer: BaseTokenizer | None = None,
+) -> list[str]:
+    """HybridChunker token-aware chunk texts for embedding.
+
+    ``tokenizer`` defaults to the offline ``WordTokenizer``; the seed
+    job passes a ``HuggingFaceTokenizer`` matched to the embedding
+    model (``hf_chunk_tokenizer``) when the Hub is reachable.
+    """
+    chunker = HybridChunker(
+        tokenizer=tokenizer or WordTokenizer(max_tokens=max_tokens), max_tokens=max_tokens
+    )
     return [chunk.text for chunk in chunker.chunk(document)]
 
 
@@ -155,9 +238,17 @@ def chunk_digest(chunk_text: str) -> str:
 
 
 def chunk_filename(filename: str, index: int, digest: str) -> str:
-    """OGX filename for chunk ``index`` (0-based) of source ``filename``."""
+    """OGX filename for chunk ``index`` (0-based) of source ``filename``.
+
+    Chunk bodies are the docling markdown-ish serialization, so every
+    chunk carries the ``.md`` extension regardless of the source format
+    — OGX routes processing by the final extension, and a ``.pdf``
+    chunk name would send a text chunk down the PDF parser. Markdown
+    sources keep their exact pre-existing names.
+    """
     base, extension = os.path.splitext(filename)
-    return f"{base}{CHUNK_FILENAME_INFIX}{index:04d}-{digest}{extension}"
+    chunk_extension = extension if extension in MARKDOWN_EXTENSIONS else MARKDOWN_EXTENSIONS[0]
+    return f"{base}{CHUNK_FILENAME_INFIX}{index:04d}-{digest}{chunk_extension}"
 
 
 def domain_for(filename: str) -> str:

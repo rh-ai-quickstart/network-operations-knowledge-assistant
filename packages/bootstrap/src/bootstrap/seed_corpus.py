@@ -1,8 +1,11 @@
 """Seed OGX + the FT dataset from a single Docling parse of the corpus.
 
 Creates (or reuses) the vector store by name, then parses every corpus
-object once with Docling (``bootstrap.docling_parse``). From that single
-parse the HybridChunker chunks are uploaded to OGX and attached — OGX
+object once with Docling (``bootstrap.docling_parse``) — markdown via
+the pinned markdown adapter, PDF/DOCX/HTML/PPTX via the docling
+converter. From that single parse the HybridChunker chunks (token
+counts from a HuggingFace tokenizer when the Hub is reachable, else the
+offline whitespace fallback) are uploaded to OGX and attached — OGX
 embeds each pre-chunked file on attach — and the HierarchicalChunker
 output is written to S4 as the SDG seed dataset
 (``sdg/ft_dataset.jsonl``).
@@ -23,13 +26,17 @@ import os
 import time
 
 from bootstrap.docling_parse import (
+    DEFAULT_CHUNK_MAX_TOKENS,
     FT_DATASET_S3_KEY,
+    INGESTED_EXTENSIONS,
+    WordTokenizer,
     chunk_digest,
     chunk_filename,
     domain_for,
     ft_dataset_jsonl,
     ft_dataset_rows,
-    parse_markdown,
+    hf_chunk_tokenizer,
+    parse_document,
     rag_chunks,
 )
 from bootstrap.ogx import OgxClient, OgxError
@@ -54,9 +61,10 @@ DEFAULT_WAIT_TIMEOUT_SECONDS = 900
 # The demo corpus (bootstrap job writes) and the proprietary documents
 # (operator writes); both flow through one Docling parse.
 INGEST_S3_PREFIXES = (CORPUS_S3_PREFIX, DOCUMENTS_S3_PREFIX)
-# parse_markdown is the only format adapter; other formats (e.g. PDFs)
-# are skipped with a warning instead of breaking the seed job.
-INGESTED_EXTENSIONS = (".md",)
+# Tokenizer for HybridChunker token counting: matched to the embedding
+# model's tokenizer family, tokenizer files only (no weights). Any
+# AutoTokenizer-loadable model works; override for offline mirrors.
+DEFAULT_CHUNK_TOKENIZER_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 
 class SeedError(Exception):
@@ -68,11 +76,15 @@ def seed_corpus(
     vector_store_name: str | None = None,
     ogx: OgxClient | None = None,
     client=None,
+    chunk_tokenizer=None,
 ) -> dict:
     """Seed OGX + the FT dataset from one Docling parse; returns per-chunk statuses.
 
     Waits for OGX health first (the pod downloads the embedding model on
     first start), so this is safe to run as a post-install Job.
+    ``chunk_tokenizer`` overrides the HybridChunker token counter
+    (tests inject a deterministic one; production resolves a
+    HuggingFace tokenizer, see ``_chunk_tokenizer``).
     """
     settings = settings or S4Settings.from_env()
     ogx = ogx or OgxClient(os.environ.get("OGX_BASE_URL", DEFAULT_OGX_BASE_URL))
@@ -80,6 +92,7 @@ def seed_corpus(
         "OGX_VECTOR_STORE_NAME", DEFAULT_VECTOR_STORE_NAME
     )
     client = client or s4_client(settings)
+    chunk_tokenizer = chunk_tokenizer or _chunk_tokenizer()
 
     _wait_for_ogx(ogx)
     store_id = _find_or_create_store(ogx, vector_store_name)
@@ -99,14 +112,37 @@ def seed_corpus(
     ft_rows: list[dict] = []
     for filename, key in ingest_sources.items():
         content = client.get_object(Bucket=settings.bucket, Key=key)["Body"].read()
-        document = parse_markdown(filename, content)
+        document = parse_document(filename, content)
         ft_rows.extend(ft_dataset_rows(document, domain_for(filename)))
-        chunk_statuses = _seed_chunks(filename, document, ogx, store_id, attached)
+        chunk_statuses = _seed_chunks(filename, document, ogx, store_id, attached, chunk_tokenizer)
         results.update(chunk_statuses)
         _delete_superseded(ogx, store_id, filename, set(chunk_statuses), store_files)
     _write_ft_dataset(client, settings.bucket, ft_rows)
     logger.info("seeded %d chunks into store %s", len(results), store_id)
     return results
+
+
+def _chunk_tokenizer():
+    """HybridChunker token counter: HuggingFace tokenizer, offline fallback.
+
+    The tokenizer files are tiny and ungated, so the download is a
+    one-time seed-job cost; when the Hub is unreachable (air-gapped
+    cluster, offline dev loop) the whitespace-counting WordTokenizer
+    keeps the seed running with approximate token counts, loudly.
+    """
+    model = os.environ.get("CHUNK_TOKENIZER_MODEL", DEFAULT_CHUNK_TOKENIZER_MODEL)
+    if os.environ.get("HF_HUB_OFFLINE") == "1":
+        logger.warning("HF_HUB_OFFLINE=1: chunk token counts fall back to whitespace")
+        return WordTokenizer(max_tokens=DEFAULT_CHUNK_MAX_TOKENS)
+    try:
+        return hf_chunk_tokenizer(model, DEFAULT_CHUNK_MAX_TOKENS)
+    except Exception as error:  # noqa: BLE001 - best effort by contract
+        logger.warning(
+            "chunk tokenizer %r unavailable (%s); chunk token counts fall back to whitespace",
+            model,
+            error,
+        )
+        return WordTokenizer(max_tokens=DEFAULT_CHUNK_MAX_TOKENS)
 
 
 def _wait_for_ogx(ogx: OgxClient, timeout_seconds: int | None = None) -> None:
@@ -232,14 +268,14 @@ def _list_prefix_keys(client, bucket: str, prefix: str):
 def _ingest_sources(client, bucket: str) -> dict[str, str]:
     """Ingestable documents across the corpus prefixes.
 
-    Returns relative filename -> S3 key. Only markdown is ingestable
-    (see ``INGESTED_EXTENSIONS``); a document appearing under more than
-    one prefix with the same relative name is an error — the OGX chunk
+    Returns relative filename -> S3 key. Only ``INGESTED_EXTENSIONS``
+    files are ingestable; a document appearing under more than one
+    prefix with the same relative name is an error — the OGX chunk
     identity is the relative name, so the prefixes would silently
     supersede each other's chunks. Each prefix is also checked on its
     own: a prefix holding objects but none ingestable is an error,
     because the demo ``corpus/`` prefix always carries runbooks —
-    without the per-prefix check, non-markdown objects an operator put
+    without the per-prefix check, unsupported objects an operator put
     under ``documents/`` would be silently masked by the demo corpus.
     """
     sources: dict[str, str] = {}
@@ -248,8 +284,8 @@ def _ingest_sources(client, bucket: str) -> dict[str, str]:
         ingestable = 0
         for key in _list_prefix_keys(client, bucket, f"{prefix}/"):
             listed += 1
-            if not key.endswith(INGESTED_EXTENSIONS):
-                logger.warning("skip (not markdown, unsupported yet): s3://%s/%s", bucket, key)
+            if not key.lower().endswith(INGESTED_EXTENSIONS):
+                logger.warning("skip (unsupported extension): s3://%s/%s", bucket, key)
                 continue
             ingestable += 1
             relative = key.removeprefix(f"{prefix}/")
@@ -261,18 +297,23 @@ def _ingest_sources(client, bucket: str) -> dict[str, str]:
             sources[relative] = key
         if listed and not ingestable:
             raise SeedError(
-                f"found {listed} object(s) under s3://{bucket}/{prefix}/ but none are "
-                f"markdown (supported extensions: {', '.join(INGESTED_EXTENSIONS)})"
+                f"found {listed} object(s) under s3://{bucket}/{prefix}/ but none have a "
+                f"supported extension (supported: {', '.join(INGESTED_EXTENSIONS)})"
             )
     return dict(sorted(sources.items()))
 
 
 def _seed_chunks(
-    source_filename: str, document, ogx: OgxClient, store_id: str, attached: set[str]
+    source_filename: str,
+    document,
+    ogx: OgxClient,
+    store_id: str,
+    attached: set[str],
+    chunk_tokenizer,
 ) -> dict[str, str]:
     """Upload + attach every chunk of one source; returns name -> status."""
     results: dict[str, str] = {}
-    for index, chunk_text in enumerate(rag_chunks(document)):
+    for index, chunk_text in enumerate(rag_chunks(document, tokenizer=chunk_tokenizer)):
         name = chunk_filename(source_filename, index, chunk_digest(chunk_text))
         if name in attached:
             logger.info("skip (already attached): %s", name)

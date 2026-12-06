@@ -1,4 +1,4 @@
-"""Upload markdown document trees to S4 (idempotent).
+"""Upload document trees to S4 (idempotent).
 
 Only files whose content changed are re-uploaded — the S3 ETag is compared
 against the local MD5 before each put.
@@ -7,6 +7,7 @@ against the local MD5 before each put.
 import logging
 from pathlib import Path
 
+from bootstrap.docling_parse import INGESTED_EXTENSIONS
 from bootstrap.s4 import (
     CORPUS_S3_PREFIX,
     S4Settings,
@@ -19,21 +20,25 @@ from bootstrap.s4 import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_CORPUS_DIR = "corpus/runbooks"
-RUNBOOK_GLOB = "*.md"
 
 
 def corpus_files(corpus_dir: str | Path) -> list[Path]:
-    """All markdown files under the tree, including domain subdirectories.
+    """All ingestable files under the tree, including domain subdirectories.
 
     Serves both ``upload-corpus`` (demo runbooks) and ``upload-documents``
-    (proprietary document trees).
+    (proprietary document trees: PDF/DOCX/HTML/PPTX vendor manuals,
+    ``INGESTED_EXTENSIONS`` is the allowlist).
     """
     root = Path(corpus_dir)
     if not root.is_dir():
         # rglob on a missing directory silently yields nothing; a typo'd
         # path must not read as success.
         raise FileNotFoundError(f"corpus directory does not exist: {root}")
-    return sorted(path for path in root.rglob(RUNBOOK_GLOB) if path.is_file())
+    return sorted(
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in INGESTED_EXTENSIONS
+    )
 
 
 def upload_corpus(
@@ -51,9 +56,12 @@ def upload_corpus(
     uploaded: dict[str, str] = {}
     files = corpus_files(corpus_dir)
     if not files:
-        # A tree with no markdown must not read as a successful no-op:
-        # nothing would ever reach RAG.
-        raise FileNotFoundError(f"no markdown files under {corpus_dir} (supported extensions: .md)")
+        # A tree with no ingestable files must not read as a successful
+        # no-op: nothing would ever reach RAG.
+        supported = ", ".join(INGESTED_EXTENSIONS)
+        raise FileNotFoundError(
+            f"no ingestable files under {corpus_dir} (supported extensions: {supported})"
+        )
     for path in files:
         key = f"{prefix}/{path.relative_to(corpus_dir).as_posix()}"
         etag = remote_etag(client, settings.bucket, key)

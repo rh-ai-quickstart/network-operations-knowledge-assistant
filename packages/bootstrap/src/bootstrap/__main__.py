@@ -8,8 +8,8 @@ Commands:
                          (GSMA_SOURCES / GSMA_PER_SOURCE /
                          GSMA_3GPP_RELEASE env knobs)
     upload-corpus        upload demo-corpus runbooks to S4
-    upload-documents DIR upload a proprietary-document tree (markdown)
-                         to the S4 documents prefix
+    upload-documents DIR upload a proprietary-document tree (markdown,
+                         PDF, DOCX, HTML, PPTX) to the S4 documents prefix
     seed-corpus          parse the S4 corpus once with Docling, embed the
                          HybridChunker chunks into OGX, and write the FT
                          dataset (sdg/ft_dataset.jsonl) to S4

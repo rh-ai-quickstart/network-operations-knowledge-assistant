@@ -11,11 +11,13 @@ from bootstrap.seed_corpus import (
     DEFAULT_EMBEDDING_MODEL,
     EMBEDDING_DIMENSION,
     SeedError,
+    _chunk_tokenizer,
     seed_corpus,
 )
 
 from tests.fake_ogx import FakeOgxClient
 from tests.fake_s3 import FakeS3Client
+from tests.test_docling_parse import make_docx, make_html, make_pdf
 
 BUCKET = "test-bucket"
 STORE_NAME = "noc-corpus"
@@ -27,6 +29,16 @@ CORE_MD = (
     b"Second paragraph of the core runbook.\n"
 )
 GNB_MD = b"# gnb restart\n\nSteps to restart the gNodeB.\n\n## Verification\n\nCheck the cell.\n"
+
+
+@pytest.fixture(autouse=True)
+def _offline_huggingface(monkeypatch):
+    """Keep the tokenizer resolution off the network in every seed test.
+
+    The whitespace fallback then matches ``expected_chunk_names``, which
+    chunks with the offline default tokenizer.
+    """
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
 
 def make_settings() -> S4Settings:
@@ -195,13 +207,13 @@ def test_seed_raises_on_empty_corpus_without_touching_ft_dataset(tmp_path):
     assert (BUCKET, FT_DATASET_KEY) not in s3.objects
 
 
-def test_seed_raises_when_objects_exist_but_none_are_markdown(tmp_path):
-    """The remedy for non-markdown objects is not 'run upload-corpus'."""
+def test_seed_raises_when_objects_exist_but_none_are_supported(tmp_path):
+    """The remedy for unsupported objects is not 'run upload-corpus'."""
     s3 = FakeS3Client()
     s3.create_bucket(BUCKET)
-    s3._put(BUCKET, "corpus/ran/gnb.pdf", b"%PDF-1.4")
+    s3._put(BUCKET, "corpus/ran/gnb.txt", b"plain text")
 
-    with pytest.raises(SeedError, match="none are markdown"):
+    with pytest.raises(SeedError, match="none have a supported extension"):
         seed_corpus(
             settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
         )
@@ -367,10 +379,10 @@ def test_seed_ingests_documents_prefix(tmp_path):
     assert {row["domain"] for row in ft_rows(s3)} == {"general", "ran", "escalation"}
 
 
-def test_seed_skips_non_markdown_alongside_ingestable_ones(tmp_path):
-    """Formats parse_markdown cannot handle are skipped, not fatal."""
+def test_seed_skips_unsupported_extensions_alongside_ingestable_ones(tmp_path):
+    """Formats nothing can parse are skipped, not fatal."""
     s3, ogx = make_clients(tmp_path)
-    s3._put(BUCKET, "documents/escalation/manual.pdf", b"%PDF-1.7 binary")
+    s3._put(BUCKET, "documents/escalation/manual.txt", b"plain text notes")
     s3._put(
         BUCKET, "documents/escalation/notes.md", b"# escalation notes\n\nA paragraph of notes.\n"
     )
@@ -379,20 +391,98 @@ def test_seed_skips_non_markdown_alongside_ingestable_ones(tmp_path):
         settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
     )
 
-    assert "manual.pdf" not in {name.split("#")[0] for name in results}
+    assert "manual.txt" not in {name.split("#")[0] for name in results}
     assert "escalation/notes" in {name.split("#")[0] for name in results}
     assert len(results) == 4  # the runbooks' chunks + one notes chunk
 
 
-def test_seed_raises_when_a_prefix_holds_only_non_markdown(tmp_path):
-    """An operator prefix of only PDFs must not be masked by the demo corpus."""
+def test_seed_raises_when_a_prefix_holds_only_unsupported_files(tmp_path):
+    """An operator prefix of only unparsable files must not be masked by the demo corpus."""
     s3, ogx = make_clients(tmp_path)
-    s3._put(BUCKET, "documents/escalation/manual.pdf", b"%PDF-1.7 binary")
+    s3._put(BUCKET, "documents/escalation/manual.txt", b"plain text notes")
 
-    with pytest.raises(SeedError, match=r"documents/ but none are markdown"):
+    with pytest.raises(SeedError, match=r"documents/ but none have a supported extension"):
         seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
 
     assert (BUCKET, FT_DATASET_KEY) not in s3.objects
+
+
+def test_seed_ingests_pdf_docx_and_html_documents_end_to_end(tmp_path):
+    """Non-markdown operator documents flow through the same single parse."""
+    from bootstrap.docling_parse import parse_document
+
+    s3, ogx = make_clients(tmp_path)
+    # Distinct stems: the chunk namespace drops the source extension.
+    documents_by_name = {
+        "vendor/manual.pdf": make_pdf(),
+        "vendor/handbook.docx": make_docx(),
+        "vendor/page.html": make_html(),
+    }
+    for name, content in documents_by_name.items():
+        s3._put(BUCKET, f"documents/{name}", content)
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    # Every chunk of every format carries the .md extension (OGX routes
+    # processing by it) and the chunk set matches the single parse.
+    assert results
+    assert all(name.endswith(".md") for name in results)
+    for name, content in documents_by_name.items():
+        document = parse_document(name, content)
+        expected = {
+            chunk_filename(name, index, chunk_digest(text))
+            for index, text in enumerate(rag_chunks(document))
+        }
+        assert expected <= set(results), name
+    # The FT dataset carries the parsed text of all three formats.
+    documents = "\n".join(row["document"] for row in ft_rows(s3))
+    assert "BTS is down for more than 4 hours" in documents
+    assert {row["domain"] for row in ft_rows(s3)} == {"general", "ran", "vendor"}
+
+
+def test_seed_fails_loudly_on_a_corrupt_pdf(tmp_path):
+    """A PDF docling cannot parse must not silently vanish from the store."""
+    s3, ogx = make_clients(tmp_path)
+    s3._put(BUCKET, "documents/vendor/broken.pdf", b"%PDF-1.7 definitely not a pdf")
+
+    with pytest.raises(Exception, match="broken.pdf"):
+        seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+
+def test_chunk_tokenizer_prefers_the_configured_huggingface_model(monkeypatch):
+    """The seed resolves a HuggingFace tokenizer for chunk token counting."""
+    import bootstrap.seed_corpus as seed_module
+    from bootstrap.docling_parse import DEFAULT_CHUNK_MAX_TOKENS
+
+    requested: list[tuple[str, int]] = []
+    sentinel = object()
+
+    def fake_hf_tokenizer(model_name, max_tokens):
+        requested.append((model_name, max_tokens))
+        return sentinel
+
+    monkeypatch.setattr(seed_module, "hf_chunk_tokenizer", fake_hf_tokenizer)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setenv("CHUNK_TOKENIZER_MODEL", "org/tokenizer-model")
+
+    tokenizer = _chunk_tokenizer()
+
+    assert tokenizer is sentinel
+    assert requested == [("org/tokenizer-model", DEFAULT_CHUNK_MAX_TOKENS)]
+
+
+def test_chunk_tokenizer_falls_back_to_whitespace_offline(caplog):
+    """No Hub egress must not break the seed job — chunk counts degrade loudly."""
+    from bootstrap.docling_parse import DEFAULT_CHUNK_MAX_TOKENS, WordTokenizer
+
+    with caplog.at_level(logging.WARNING):
+        tokenizer = _chunk_tokenizer()
+
+    assert isinstance(tokenizer, WordTokenizer)
+    assert tokenizer.max_tokens == DEFAULT_CHUNK_MAX_TOKENS
+    assert "fall back to whitespace" in caplog.text
 
 
 def test_seed_raises_on_cross_prefix_name_collision(tmp_path):

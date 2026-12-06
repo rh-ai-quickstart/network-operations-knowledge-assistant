@@ -237,6 +237,26 @@ def test_corpus_files_walks_domain_subdirectories(tmp_path):
     assert [p.name for p in corpus_files(corpus_dir)] == ["core.md", "gnb.md"]
 
 
+def test_corpus_files_accept_all_ingested_formats(tmp_path):
+    """PDF/DOCX/HTML/PPTX document trees upload alongside markdown."""
+    from tests.test_docling_parse import make_docx, make_html, make_pdf, make_pptx
+
+    corpus_dir = tmp_path / "vendor"
+    corpus_dir.mkdir()
+    (corpus_dir / "manual.pdf").write_bytes(make_pdf())
+    (corpus_dir / "manual.docx").write_bytes(make_docx())
+    (corpus_dir / "page.html").write_bytes(make_html())
+    (corpus_dir / "slides.pptx").write_bytes(make_pptx())
+    (corpus_dir / "notes.txt").write_text("unsupported")
+
+    assert [p.name for p in corpus_files(corpus_dir)] == [
+        "manual.docx",
+        "manual.pdf",
+        "page.html",
+        "slides.pptx",
+    ]
+
+
 def test_corpus_files_raises_on_a_missing_directory(tmp_path):
     """rglob on a missing dir yields nothing — a typo'd path must not pass."""
     with pytest.raises(FileNotFoundError, match="does not exist"):
@@ -360,10 +380,10 @@ def test_upload_corpus_raises_when_the_tree_has_no_markdown(tmp_path):
     successful no-op (nothing would ever reach RAG)."""
     corpus_dir = tmp_path / "docs"
     corpus_dir.mkdir()
-    (corpus_dir / "manual.pdf").write_bytes(b"%PDF-1.5")
+    (corpus_dir / "manual.txt").write_text("plain text")
     client = FakeS3Client()
     client.create_bucket(BUCKET)
 
-    with pytest.raises(FileNotFoundError, match="no markdown files"):
+    with pytest.raises(FileNotFoundError, match="no ingestable files"):
         upload_corpus(settings=make_settings(tmp_path), corpus_dir=corpus_dir, client=client)
     assert client.upload_calls == []

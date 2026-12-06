@@ -1,8 +1,10 @@
 """Docling single-parse tests (FT dataset rows + RAG chunks, no network)."""
 
+import io
 import json
 import mimetypes
 import os
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,7 @@ from bootstrap.docling_parse import (
     domain_for,
     ft_dataset_jsonl,
     ft_dataset_rows,
+    parse_document,
     parse_markdown,
     rag_chunks,
 )
@@ -33,6 +36,88 @@ MARKDOWN = (
 REAL_RUNBOOK = (
     Path(__file__).parents[3] / "corpus/runbooks/escalation/bts-failure-escalation-criteria.md"
 )
+
+# Toy binary fixtures for the converter formats. All are valid minimal
+# documents that docling parses offline (no models, no network); the
+# DOCX/PDF bytes are hand-built so the fixtures stay reviewable, the
+# PPTX needs python-pptx (a docling-slim[format-pptx] dependency, so
+# guaranteed installed) to assemble a loadable OOXML package.
+DOCX_TEXT = "Escalate when BTS is down for more than 4 hours."
+HTML_TEXT = "Escalate when BTS is down for more than 4 hours."
+PPTX_TEXT = "Escalate when BTS is down for more than 4 hours."
+PDF_TEXT = "Escalate when BTS is down for more than 4 hours."
+
+
+def make_docx() -> bytes:
+    """Minimal valid OOXML package: one paragraph."""
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body><w:p><w:r><w:t>{DOCX_TEXT}</w:t></w:r></w:p></w:body></w:document>"
+    ).encode()
+    content_types = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        b'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        b'<Default Extension="xml" ContentType="application/xml"/>'
+        b'<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        b"</Types>"
+    )
+    rels = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        b"</Relationships>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", rels)
+        archive.writestr("word/document.xml", document_xml)
+    return buffer.getvalue()
+
+
+def make_pptx() -> bytes:
+    from pptx import Presentation
+
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[1])  # title + content
+    slide.shapes.title.text = "Runbook Title"
+    slide.placeholders[1].text = PPTX_TEXT
+    buffer = io.BytesIO()
+    presentation.save(buffer)
+    return buffer.getvalue()
+
+
+def make_pdf() -> bytes:
+    """Minimal valid single-page PDF with one text-showing operator."""
+    stream = f"BT /F1 12 Tf 72 720 Td ({PDF_TEXT}) Tj ET".encode()
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets = []
+    for number, obj in enumerate(objects, start=1):
+        offsets.append(out.tell())
+        out.write(f"{number} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref_at = out.tell()
+    out.write(f"xref\n0 {len(objects) + 1}\n".encode())
+    out.write(b"0000000000 65535 f \n")
+    for offset in offsets:
+        out.write(f"{offset:010d} 00000 n \n".encode())
+    out.write(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n".encode()
+    )
+    return out.getvalue()
+
+
+def make_html() -> bytes:
+    return b"<html><body><h1>Alarm Triage</h1>" + f"<p>{HTML_TEXT}</p>".encode() + b"</body></html>"
 
 
 def make_document():
@@ -77,6 +162,70 @@ def test_parse_markdown_labels_nested_list_items():
 def test_parse_markdown_raises_clear_error_on_non_utf8():
     with pytest.raises(ValueError, match="core/bad.md is not valid UTF-8"):
         parse_markdown("core/bad.md", b"\xff\xfe\x00")
+
+
+def test_parse_markdown_keeps_html_blocks_as_text():
+    """HTML blocks flow through as text instead of being dropped."""
+    document = parse_markdown("core.md", b"# H\n\n<div>embedded html</div>\n\npara\n")
+
+    assert "<div>embedded html</div>" in [item.text for item in document.texts]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_text"),
+    [
+        ("manual.html", make_html(), HTML_TEXT),
+        ("manual.docx", make_docx(), DOCX_TEXT),
+        ("manual.pptx", make_pptx(), PPTX_TEXT),
+        ("manual.pdf", make_pdf(), PDF_TEXT),
+    ],
+)
+def test_parse_document_converts_non_markdown_formats(filename, content, expected_text):
+    """PDF/DOCX/HTML/PPTX parse into DoclingDocuments via the converter."""
+    document = parse_document(filename, content)
+
+    texts = [item.text for item in document.texts]
+    assert expected_text in texts
+    # The single parse feeds both consumers, like the markdown path.
+    assert rag_chunks(document)
+    assert ft_dataset_rows(document, domain="ran")
+
+
+def test_parse_document_routes_markdown_through_parse_markdown():
+    """The .md path keeps its pinned adapter: identical documents."""
+    assert (
+        parse_document("core.md", MARKDOWN).export_to_markdown()
+        == parse_markdown("core.md", MARKDOWN).export_to_markdown()
+    )
+
+
+def test_parse_document_rejects_unsupported_extensions():
+    with pytest.raises(ValueError, match="core/notes.txt has an unsupported extension"):
+        parse_document("core/notes.txt", b"plain text")
+
+
+def test_rag_chunks_count_tokens_with_the_injected_tokenizer():
+    """Chunk boundaries follow the tokenizer, not whitespace splitting."""
+    from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    # Offline in-memory tokenizer: hyphenated identifiers count as two
+    # tokens (subword-style), unlike the whitespace fallback.
+    word_level = Tokenizer(models.WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]"))
+    word_level.pre_tokenizer = pre_tokenizers.Split(pattern="-", behavior="isolated")
+    fast = PreTrainedTokenizerFast(tokenizer_object=word_level)
+    tokenizer = HuggingFaceTokenizer(tokenizer=fast, max_tokens=6)
+
+    document = parse_markdown(
+        "identifiers.md", b"# Heading\n\ngnb-1 gnb-2 gnb-3 gnb-4 gnb-5 gnb-6\n"
+    )
+    chunks = rag_chunks(document, max_tokens=6, tokenizer=tokenizer)
+
+    # Whitespace counting would fit all six identifiers in one chunk of
+    # six words; the tokenizer sees twelve tokens and must split.
+    assert len(chunks) > 1
+    assert all(len(chunk.split()) <= 6 for chunk in chunks)
 
 
 def test_real_runbook_table_and_markers_survive_as_text():
@@ -159,6 +308,19 @@ def test_domain_and_chunk_filenames():
     assert (
         chunk_filename("ran/gnb.md", 12, "deadbeef")
         == f"ran/gnb{CHUNK_FILENAME_INFIX}0012-deadbeef.md"
+    )
+
+
+def test_chunk_filenames_of_non_markdown_sources_carry_md_extension():
+    """Chunk bodies are markdown-ish text; a .pdf chunk name would route
+    the text chunk into OGX's PDF parser."""
+    assert (
+        chunk_filename("vendor/manual.pdf", 0, "a1b2c3d4")
+        == f"vendor/manual{CHUNK_FILENAME_INFIX}0000-a1b2c3d4.md"
+    )
+    assert (
+        chunk_filename("vendor/manual.docx", 3, "deadbeef")
+        == f"vendor/manual{CHUNK_FILENAME_INFIX}0003-deadbeef.md"
     )
 
 
