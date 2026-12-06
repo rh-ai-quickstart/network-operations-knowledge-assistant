@@ -352,6 +352,20 @@ def test_chart_template_guards_the_pipeline_name():
     assert "make pipelines-compile" in template
 
 
+def test_chart_template_guards_the_embedding_model():
+    """The pipeline's EVAL_EMBEDDING_MODEL env is compile-baked from
+    embedding.provider + embedding.modelId, so a deploy-time override
+    that skips `make pipelines-compile` is silently stale — the chart
+    template must fail the render on divergence instead (same shape as
+    the base-model and pipeline-name guards; the drift test above keeps
+    values and manifest in sync, this guard catches HELM_SET/overlay
+    divergence at deploy)."""
+    template = (REPO_ROOT / "chart" / "templates" / "pipeline.yaml").read_text(encoding="utf-8")
+    assert "EVAL_EMBEDDING_MODEL" in template
+    assert "noka.embeddingProviderId" in template
+    assert "make pipelines-compile" in template
+
+
 def test_makefile_pipelines_name_matches_chart_values(values):
     """The Makefile's PIPELINES_NAME default mirrors chart values
     pipelines.name (the ds-pipeline Route it resolves is named after

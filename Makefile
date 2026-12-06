@@ -451,6 +451,28 @@ helm-template: helm-dep
 		echo "helm-template FAILED: a pipelines.pipelineName override diverging from the compiled manifest must be rejected"; exit 1; fi
 	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set pipelines.pipelineName=noka-fine-tuning >/dev/null 2>&1; then \
 		echo "helm-template FAILED: a pipelines.pipelineName override matching the compiled manifest must pass the guard"; exit 1; fi
+	# Pipeline manifest embedding guard: a deploy-time embedding.provider/
+	# modelId override that skips `make pipelines-compile` deploys a
+	# pipeline whose eval leg embeds with — or, after a provider swap,
+	# cannot resolve — the stale baked model at runtime; both divergence
+	# shapes must fail the render.
+	sh scripts/helm-reject.sh "does not match the manifest's EVAL_EMBEDDING_MODEL" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set embedding.provider=vllm
+	sh scripts/helm-reject.sh "does not match the manifest's EVAL_EMBEDDING_MODEL" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set-string embedding.modelId=farbodtavakkoli/OTel-Embedding-600M
+	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true --set-string embedding.modelId=farbodtavakkoli/OTel-Embedding-109M >/dev/null 2>&1; then \
+		echo "helm-template FAILED: an embedding.modelId override matching the compiled manifest must pass the guard"; exit 1; fi
+	# Prefixed pipeline manifest: the compiled manifest's baked bare
+	# sdg-teacher URL must come out release-prefixed (asserted here
+	# because the cpu-dev prefixed render below sets embedding.provider
+	# =vllm, which the embedding guard above now rejects without a
+	# recompile — pipelines can no longer ride along in that render).
+	PIPELINES_PREFIXED="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) \
+		--set pipelines.enabled=true --set global.prefixedServiceNames=true)"; \
+	echo "$$PIPELINES_PREFIXED" | grep -q "value: http://$(HELM_RELEASE)-sdg-teacher:80/v1" \
+		|| { echo "helm-template FAILED: pipeline manifest sdg-teacher URL not release-prefixed"; exit 1; }; \
+	if echo "$$PIPELINES_PREFIXED" | grep -q "http://sdg-teacher:"; then \
+		echo "helm-template FAILED: bare sdg-teacher URL left in the prefixed pipeline manifest render"; exit 1; fi
 	# Positive path: the guardrails-config main model and the BFF's check
 	# model must both follow serving.modelId's short name.
 	MODEL_SWAP="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false \
@@ -631,8 +653,12 @@ helm-template: helm-dep
 	# and legitimately keep short names. Caveat: the ogx-ai subchart's own
 	# run-config ConfigMap still renders the unprefixed URL — harmless
 	# while unmounted, but must never be mounted without fixing its url.
+	# No pipelines.enabled here: this render sets embedding.provider=vllm,
+	# which the pipeline manifest's embedding staleness guard rejects
+	# against the inline-compiled manifest (the prefixed pipeline
+	# manifest is asserted separately above).
 	PREFIXED="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml \
-		--set guardrails.enabled=true --set pipelines.enabled=true \
+		--set guardrails.enabled=true \
 		--set sdg.enabled=true --set sdg.teacher.enabled=true \
 		--set evals.job.enabled=true --set evals.job.runId=ci \
 		--set embedding.provider=vllm \
@@ -677,7 +703,7 @@ helm-template: helm-dep
 	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set global.prefixedServiceNames=true \
 		--set "ogx-ai.models.noka-llm.url=http://$(HELM_RELEASE)-llama-server:8080/v1" >/dev/null 2>&1; then \
 		echo "helm-template FAILED: prefixed cpu-dev with the ogx-ai.models.noka-llm.url override must render"; exit 1; fi; \
-	echo "prefixed service names verified (full assertion set on cpu-dev: services + ui nginx + bff envs + ogx config (llm + embedding) + sdg job + eval-job envs + pipeline manifest + cpu-dev ogx-ai url guard; bare-name negative grep on cpu-dev and gpu+sdg)"
+	echo "prefixed service names verified (full assertion set on cpu-dev: services + ui nginx + bff envs + ogx config (llm + embedding) + sdg job + eval-job envs + cpu-dev ogx-ai url guard; bare-name negative grep on cpu-dev and gpu+sdg; prefixed pipeline manifest asserted separately)"
 	$(MAKE) --no-print-directory helm-env-wiring-guard
 	$(MAKE) --no-print-directory bff-env-wiring-guard
 

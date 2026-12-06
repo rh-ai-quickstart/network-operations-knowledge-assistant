@@ -17,6 +17,21 @@
 {{- if not (contains $checkpointAnchor $manifest) }}
 {{- fail (printf "chart/files/pipeline-manifest.yaml was compiled for a different base model: %q (osft.baseModel / serving.modelId) does not match the manifest's checkpoint prefix — re-run `make pipelines-compile` and commit the result" $baseModel) }}
 {{- end }}
+{{- /* Embedding staleness guard: compile bakes the OGX embedding
+       identifier into the pipeline's EVAL_EMBEDDING_MODEL env, so a
+       deploy-time embedding.provider/modelId override that skips
+       `make pipelines-compile` deploys a pipeline whose eval leg
+       embeds with (or, after a provider swap, cannot resolve) the
+       OLD model at runtime — fail the render instead, same class as
+       the checkpoint guard above. The regex anchors the identifier
+       on the "- name: EVAL_EMBEDDING_MODEL" env pair, so an id that
+       is a substring of the baked one cannot pass vacuously; the id
+       is regex-escaped because model ids can contain dots. */}}
+{{- $embeddingId := printf "%s/%s" (include "noka.embeddingProviderId" .) .Values.embedding.modelId }}
+{{- $escapedEmbeddingId := regexReplaceAll "([\\.^$*+?()\\[\\]{}|\\\\])" $embeddingId "\\$1" }}
+{{- if not (regexMatch (printf "(?m)^ *- name: EVAL_EMBEDDING_MODEL\\n *value: %s$" $escapedEmbeddingId) $manifest) }}
+{{- fail (printf "chart/files/pipeline-manifest.yaml was compiled for a different embedding model: %q (embedding.provider + embedding.modelId) does not match the manifest's EVAL_EMBEDDING_MODEL — re-run `make pipelines-compile` and commit the result" $embeddingId) }}
+{{- end }}
 {{- /* Name guard: the pipeline's KFP name is compile-baked, so a
        deploy-time pipelines.pipelineName override is silently inert —
        when set it must match the baked name. The anchored line match
