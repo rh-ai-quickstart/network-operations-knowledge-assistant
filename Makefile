@@ -10,7 +10,17 @@ IMAGE_TAG ?= 0.1.0
 # Personal deploy overrides (IMAGE_REGISTRY, HF_TOKEN, ...) — gitignored,
 # same format as .env.example. Loaded automatically so build-and-deploy
 # pushes to / deploys from the personal registry without manual sourcing.
--include .env
+# ENV_FILE reroutes the include (the helm-template wiring guard points it
+# at a synthesized env file; users may point it elsewhere).
+ENV_FILE ?= .env
+-include $(ENV_FILE)
+
+# -include populates Make variables only, but HELM_VALUE_FLAGS passes
+# HF_TOKEN to helm through $${HF_TOKEN} shell expansion (keeping the
+# literal token out of make's recipe echo). Shell-export it: without
+# this, a token set only in .env expands empty and silently never
+# reaches the release.
+export HF_TOKEN
 
 # CI contract: REGISTRY + VERSION drive build/push/install-test targets.
 # Kind E2E sets REGISTRY=localhost:5001; build-and-push sets VERSION.
@@ -55,6 +65,15 @@ MODEL_NAME ?= $(basename $(notdir $(MODEL_URL)))
 MODEL_ID ?= openai/gpt-oss-20b
 MODEL_SHORT_NAME ?= $(notdir $(MODEL_ID))
 SERVING_CHECKPOINT_URI ?=
+# -- GSMA corpus fetch knobs (chart values corpus.gsma.*), wired from .env
+# so setting them there actually changes the seed job: GSMA_ENABLED=true
+# flips corpus.gsma.enabled (the chart default is false); the rest
+# override the chart defaults for the fetch. Empty = flag not passed, the
+# chart default applies.
+GSMA_ENABLED ?= false
+GSMA_SOURCES ?=
+GSMA_PER_SOURCE ?=
+GSMA_3GPP_RELEASE ?=
 CREATE_NAMESPACE ?= --create-namespace
 # Helm waits synchronously on post-install hooks; 30m covers the CPU/GPU
 # bootstrap/seed jobs. The SDG hook budget is 4h+ (deploy-sdg overrides).
@@ -106,7 +125,7 @@ APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-evals
 # path-filtered build-osft-images / push-osft-images contract.
 OSFT_IMAGES := noka-osft-trainer
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft containers-push-osft clean helm-dep helm-lint helm-template deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images build-osft-images push-osft-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster pipelines-compile pipeline-run
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft containers-push-osft clean helm-dep helm-lint helm-template helm-env-wiring-guard helm-guard-render deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images build-osft-images push-osft-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster pipelines-compile pipeline-run
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -249,6 +268,11 @@ DEVICE_VALUES := $(GPU_VALUES) $(DEV_VALUES)
 # Value flags shared by deploy and the ogx-run-config checksum render:
 # one definition so the checksum always hashes exactly the deployed
 # values. Recursive (=) so expansion reflects the inputs' final values.
+# helm --set splits values on commas: escape them here (and single-quote
+# the flag below so the shell passes the backslashes through) and a
+# comma-separated GSMA_SOURCES arrives intact.
+comma := ,
+GSMA_SOURCES_FOR_HELM = $(subst $(comma),\$(comma),$(GSMA_SOURCES))
 HELM_VALUE_FLAGS = \
 	--set global.imageRegistry=$(IMAGE_REGISTRY) \
 	--set global.imageTag=$(IMAGE_TAG) \
@@ -257,6 +281,10 @@ HELM_VALUE_FLAGS = \
 	$(if $(MODEL_URL),--set serving.cpu.modelUrl=$(MODEL_URL) --set serving.cpu.modelPath=/artifacts/models/$(notdir $(MODEL_URL)),) \
 	$(if $(MODEL_NAME),--set serving.cpu.modelRegistry.modelName=$(MODEL_NAME),) \
 	$(if $(SERVING_CHECKPOINT_URI),--set-string serving.promotedCheckpointUri='$(SERVING_CHECKPOINT_URI)' --set llm-service.models.$(MODEL_SHORT_NAME).enabled=false,) \
+	$(if $(filter true,$(GSMA_ENABLED)),--set corpus.gsma.enabled=true,) \
+	$(if $(GSMA_SOURCES),--set corpus.gsma.sources='$(GSMA_SOURCES_FOR_HELM)',) \
+	$(if $(GSMA_PER_SOURCE),--set corpus.gsma.perSource=$(GSMA_PER_SOURCE),) \
+	$(if $(GSMA_3GPP_RELEASE),--set corpus.gsma.threeGppRelease=$(GSMA_3GPP_RELEASE),) \
 	$(HELM_SET)
 
 ## helm-dep: refresh chart subchart dependencies (ai-architecture-charts)
@@ -462,6 +490,50 @@ helm-template: helm-dep
 		--set "ogx-ai.models.noka-llm.url=http://$(HELM_RELEASE)-llama-server:8080/v1" >/dev/null 2>&1; then \
 		echo "helm-template FAILED: prefixed cpu-dev with the ogx-ai.models.noka-llm.url override must render"; exit 1; fi; \
 	echo "prefixed service names verified (full assertion set on cpu-dev: services + ui nginx + bff envs + ogx config + sdg job + eval-job envs + pipeline manifest + cpu-dev ogx-ai url guard; bare-name negative grep on cpu-dev and gpu+sdg)"
+	$(MAKE) --no-print-directory helm-env-wiring-guard
+
+# ── .env → Helm wiring guard ─────────────────────────────────────────
+# Renders through the real HELM_VALUE_FLAGS with a synthesized env file
+# (ENV_FILE override on a sub-make) and asserts the .env deploy variables
+# reach their Helm values — the same -include/export/--set path
+# `make deploy` takes, so the wiring cannot silently regress. MODEL_NAME
+# and SERVING_CHECKPOINT_URI flow through the same $(if $(VAR),--set)
+# expansion MODEL_URL demonstrates here; they only render on other
+# serving paths.
+
+## helm-guard-render: internal — render the chart with the current
+## HELM_VALUE_FLAGS; invoked by helm-env-wiring-guard with ENV_FILE
+## pointed at a synthesized env file.
+helm-guard-render:
+	@helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) $(HELM_VALUE_FLAGS)
+
+## helm-env-wiring-guard: assert .env deploy variables reach their Helm values
+helm-env-wiring-guard:
+	@set -e; \
+	GUARD_ENV=$$(mktemp); \
+	trap 'rm -f "$$GUARD_ENV"' EXIT; \
+	printf 'IMAGE_REGISTRY=quay.io/env-wiring-guard\nNAMESPACE=env-wiring-ns\nHF_TOKEN=hf-env-wiring-guard\nMODEL_URL=https://example.com/env-wiring-guard.gguf\nGSMA_ENABLED=true\nGSMA_SOURCES=3gpp,etsi\nGSMA_PER_SOURCE=3\nGSMA_3GPP_RELEASE=Rel-18\n' > "$$GUARD_ENV"; \
+	RENDER="$$( $(MAKE) --no-print-directory helm-guard-render ENV_FILE="$$GUARD_ENV" HELM_SET= )"; \
+	echo "$$RENDER" | grep -q 'HF_TOKEN: "hf-env-wiring-guard"' \
+		|| { echo "helm-template FAILED: HF_TOKEN set only in .env does not reach serving.hfToken"; exit 1; }; \
+	echo "$$RENDER" | grep -q 'value: "https://example.com/env-wiring-guard.gguf"' \
+		|| { echo "helm-template FAILED: MODEL_URL set only in .env does not reach serving.cpu.modelUrl"; exit 1; }; \
+	echo "$$RENDER" | grep -A1 'name: GSMA_SOURCES' | grep -q 'value: "3gpp,etsi"' \
+		|| { echo "helm-template FAILED: GSMA_SOURCES set in .env does not reach corpus.gsma.sources"; exit 1; }; \
+	echo "$$RENDER" | grep -A1 'name: GSMA_PER_SOURCE' | grep -q 'value: "3"' \
+		|| { echo "helm-template FAILED: GSMA_PER_SOURCE set in .env does not reach corpus.gsma.perSource"; exit 1; }; \
+	echo "$$RENDER" | grep -A1 'name: GSMA_3GPP_RELEASE' | grep -q 'value: "Rel-18"' \
+		|| { echo "helm-template FAILED: GSMA_3GPP_RELEASE set in .env does not reach corpus.gsma.threeGppRelease"; exit 1; }; \
+	echo "$$RENDER" | grep -q 'image: "quay.io/env-wiring-guard/noka-bff:' \
+		|| { echo "helm-template FAILED: IMAGE_REGISTRY set only in .env does not reach global.imageRegistry"; exit 1; }; \
+	echo "$$RENDER" | grep -q 'namespace: env-wiring-ns' \
+		|| { echo "helm-template FAILED: NAMESPACE set only in .env does not reach the release namespace"; exit 1; }; \
+	NEGATIVE="$$( $(MAKE) --no-print-directory helm-guard-render ENV_FILE=/dev/null HELM_SET= )"; \
+	if echo "$$NEGATIVE" | grep -q 'name: hf-token'; then \
+		echo "helm-template FAILED: hf-token Secret rendered with no HF_TOKEN set"; exit 1; fi; \
+	if echo "$$NEGATIVE" | grep -q 'name: GSMA_SOURCES'; then \
+		echo "helm-template FAILED: GSMA env rendered with no GSMA_ENABLED=true set"; exit 1; fi; \
+	echo "env wiring verified (HF_TOKEN/MODEL_URL/GSMA_*/IMAGE_REGISTRY/NAMESPACE from .env reach their Helm values; unset stays unset)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point).
 ## Injects the ogx-run-config checksum (see

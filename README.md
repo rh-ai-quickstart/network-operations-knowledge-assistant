@@ -165,8 +165,8 @@ git clone https://github.com/rh-ai-quickstart/network-operations-knowledge-assis
 cd network-operations-knowledge-assistant
 
 cp .env.example .env
-# For a private build, set IMAGE_REGISTRY in .env before sourcing it.
-set -a; . ./.env; set +a
+# For a private build, set IMAGE_REGISTRY in .env — no sourcing needed:
+# the Makefile loads .env automatically and exports what deploy needs.
 ```
 
 The `.env` file also holds optional settings such as `NAMESPACE`, `SERVING_DEVICE`, and `HF_TOKEN`.
