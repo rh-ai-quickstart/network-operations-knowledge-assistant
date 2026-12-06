@@ -70,11 +70,5 @@ spec:
       - name: HF_HUB_DISABLE_XET
         value: "1"
       {{- include "noka.s4Env" . | nindent 6 }}
-      {{- if .Values.serving.hfToken }}
-      - name: HF_TOKEN
-        valueFrom:
-          secretKeyRef:
-            name: hf-token
-            key: HF_TOKEN
-      {{- end }}
+      {{- include "noka.hfTokenEnv" . | nindent 6 }}
 {{- end }}

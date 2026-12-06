@@ -27,6 +27,8 @@ spec:
         - name: wait-for-s4
           image: {{ $bootstrapImage | quote }}
           imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
           command: ["curl"]
           args:
             - --fail
@@ -48,6 +50,8 @@ spec:
           image: {{ $bootstrapImage | quote }}
           # Always: the tag is stable and re-pushed on rebuilds
           imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
           command:
             - /bin/sh
             - -c
@@ -97,13 +101,7 @@ spec:
             - name: MODEL_URL
               value: {{ . | quote }}
             {{- end }}
-            {{- with .Values.serving.hfToken }}
-            - name: HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: hf-token
-                  key: HF_TOKEN
-            {{- end }}
+            {{- include "noka.hfTokenEnv" . | nindent 12 }}
           {{- if eq .Values.serving.device "cpu-dev" }}
           volumeMounts:
             - name: models

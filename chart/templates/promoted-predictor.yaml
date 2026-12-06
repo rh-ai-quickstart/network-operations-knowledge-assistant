@@ -30,6 +30,8 @@ spec:
     initContainers:
       - name: fetch-checkpoint
         image: {{ include "noka.image" (dict "root" $root "component" $root.Values.bootstrap) }}
+        securityContext:
+          {{- include "noka.containerSecurityContext" $root | nindent 10 }}
         command: ["python", "-m", "bootstrap", "fetch-checkpoint"]
         args: [{{ . | quote }}, "/model"]
         env:
@@ -40,6 +42,8 @@ spec:
     containers:
       - name: kserve-container
         image: {{ $root.Values.pipelines.evalVllmImage }}
+        securityContext:
+          {{- include "noka.containerSecurityContext" $root | nindent 10 }}
         command: ["vllm", "serve"]
         args:
           - /model

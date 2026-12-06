@@ -35,6 +35,11 @@ spec:
                       # spec.trainer.image.
                       image: "{{ include "noka.image" (dict "root" . "component" .Values.osft) }}"
                       imagePullPolicy: Always
+                      # Pod-level security context lives here with the
+                      # other pod-level settings (the TrainJob's flat
+                      # trainer spec cannot express it).
+                      securityContext:
+                        {{- include "noka.containerSecurityContext" . | nindent 24 }}
                       volumeMounts:
                         # Base-model snapshot (HF_HOME) + checkpoint
                         # output, uploaded to S4 before exit.

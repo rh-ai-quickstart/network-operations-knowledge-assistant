@@ -33,6 +33,8 @@ spec:
           image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
           # Always: the tag is stable and re-pushed on rebuilds
           imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
           command: ["python", "-m", "bootstrap", "sync-model"]
           env:
             {{- if $llmService }}
@@ -49,17 +51,10 @@ spec:
             - name: MODEL_SCRATCH_DIR
               value: /scratch
             {{- include "noka.s4Env" . | nindent 12 }}
-            {{- if .Values.serving.hfToken }}
-            # Only set when non-empty: an empty token would break
-            # anonymous access to ungated repos.
-            - name: HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  # huggingface-secret exists only for the llm-service
-                  # subchart's contract.
-                  name: hf-token
-                  key: HF_TOKEN
-            {{- end }}
+            {{- include "noka.hfTokenEnv" . | nindent 12 }}
+            # optional: true above — an absent hf-token Secret means
+            # anonymous access to ungated repos (an EMPTY token would
+            # break it; see noka.hfTokenEnv).
             {{- if $llmService }}
             # hf-xet's chunk cache lands in $HOME/.cache on top of the
             # snapshot in /scratch — double-counted against the

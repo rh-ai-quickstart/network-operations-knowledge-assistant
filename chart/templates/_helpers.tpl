@@ -84,6 +84,8 @@ true
 initContainers:
   - name: wait-for-promoted-predictor
     image: {{ include "noka.image" (dict "root" . "component" .Values.bff) | quote }}
+    securityContext:
+      {{- include "noka.containerSecurityContext" . | nindent 6 }}
     command: ["python", "-u", "-c"]
     args:
       - |
@@ -129,6 +131,42 @@ embedding-vllm
 {{- else -}}
 sentence-transformers
 {{- end -}}
+{{- end -}}
+
+{{/* PodSecurity "restricted:latest"-compatible container securityContext
+      (same shape as test-model-access.yaml). The app images already run
+      as a non-root USER (1001) and OpenShift's restricted SCC forces
+      arbitrary UIDs anyway — declaring it keeps plain-Kubernetes
+      (Kind CI) clusters honest and silences admission warnings. Third-
+      party images (vLLM teacher, promoted predictor) run this too: the
+      GPU paths are OpenShift-only, where the SCC already enforces it. */}}
+{{- define "noka.containerSecurityContext" -}}
+allowPrivilegeEscalation: false
+capabilities:
+  drop: ["ALL"]
+runAsNonRoot: true
+seccompProfile:
+  type: RuntimeDefault
+{{- end -}}
+
+{{/* HF token env, shared by every serving/ingestion workload (never the
+      BFF or UI). References the hf-token Secret with optional: true so
+      ONE unconditional reference serves both token flows:
+      - chart-managed: serving.hfToken set -> hf-token.yaml renders the
+        Secret (bare `helm upgrade --set` users);
+      - out-of-band: `make deploy` / run-evals-in-cluster.sh create it
+        directly (oc apply), so the credential never appears on a helm
+        command line or in Helm release metadata.
+      No Secret in either flow -> env unset -> anonymous HuggingFace
+      access (an EMPTY token would break anonymous pulls — the bug
+      kserve-compat.yaml used to commit). */}}
+{{- define "noka.hfTokenEnv" -}}
+- name: HF_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: hf-token
+      key: HF_TOKEN
+      optional: true
 {{- end -}}
 
 {{/* S4 client env (endpoint, bucket, credentials) shared by the jobs

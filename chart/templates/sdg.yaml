@@ -30,6 +30,8 @@ spec:
           image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
           # Always: the tag is stable and re-pushed on rebuilds
           imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
           command: ["python", "-m", "bootstrap", "run-sdg"]
           env:
             - name: VLLM_API_BASE

@@ -38,6 +38,8 @@ spec:
         - name: ui
           image: "{{ include "noka.image" (dict "root" . "component" .Values.ui) }}"
           imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
           ports:
             - containerPort: 8080
               protocol: TCP

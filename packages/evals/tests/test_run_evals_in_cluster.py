@@ -3,7 +3,9 @@
 The script's cluster calls (oc, helm) are stubbed on PATH: the point is
 the script's own control flow — the upgrade-failure path must name the
 possibly-running eval Job before exiting nonzero (APPENG-7119) instead
-of dying silently under set -e while the Job runs on unwaited.
+of dying silently under set -e while the Job runs on unwaited, and the
+credential-delivery path (APPENG-7180) must keep tokens out of every
+helm command line while shipping them as Kubernetes Secrets.
 """
 
 import os
@@ -18,8 +20,15 @@ OC_STUB = """\
 #!/usr/bin/env bash
 # oc stub: the MLflow svc precheck passes; Job condition queries echo
 # $OC_COMPLETE / $OC_FAILED (empty = not set yet). Args are recorded so
-# tests can pin WHICH Job was polled.
+# tests can pin WHICH Job was polled. `oc apply -f -` captures its stdin
+# manifest (the credential-delivery path under test).
 printf '%s\\n' "$*" >> "$OC_ARGS_FILE"
+case "$*" in
+*apply*)
+	cat >> "$OC_APPLY_FILE"
+	exit 0
+	;;
+esac
 if [ "$2" = "svc" ]; then
 	exit 0
 fi
@@ -39,7 +48,13 @@ exit "${HELM_EXIT:-0}"
 
 
 def run_wait_script(
-    tmp_path: Path, *, helm_exit: int, job_complete: str = "", job_failed: str = ""
+    tmp_path: Path,
+    *,
+    helm_exit: int,
+    job_complete: str = "",
+    job_failed: str = "",
+    hf_token: str = "",
+    judge_api_key: str = "",
 ):
     """Run the wait script with stub oc/helm on PATH; return the result."""
     stub_bin = tmp_path / "bin"
@@ -57,9 +72,20 @@ def run_wait_script(
         "HELM_EXIT": str(helm_exit),
         "HELM_ARGS_FILE": str(tmp_path / "helm-args.txt"),
         "OC_ARGS_FILE": str(tmp_path / "oc-args.txt"),
+        "OC_APPLY_FILE": str(tmp_path / "oc-apply.txt"),
         "OC_COMPLETE": job_complete,
         "OC_FAILED": job_failed,
     }
+    # Hermetic credential env: a developer's real .env token is exported
+    # into every make recipe (the Makefile `export HF_TOKEN`), so without
+    # this the no-credential tests would fail on any machine with an
+    # .env carrying a token.
+    env.pop("HF_TOKEN", None)
+    env.pop("EVAL_JUDGE_API_KEY", None)
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+    if judge_api_key:
+        env["EVAL_JUDGE_API_KEY"] = judge_api_key
     return subprocess.run(
         ["bash", str(WAIT_SCRIPT)],
         env=env,
@@ -137,3 +163,56 @@ def test_job_failed_verdict_fails_the_gate(tmp_path):
     # The failure message names the run's own Job (evals-<runId>).
     run_id = helm_run_id(tmp_path)
     assert f"oc logs -n noka-test job/evals-{run_id}" in result.stdout
+
+
+def test_credentials_travel_as_secrets_never_helm_args(tmp_path):
+    # APPENG-7180 secrets hygiene: HF_TOKEN / EVAL_JUDGE_API_KEY must
+    # reach the cluster as Kubernetes Secrets applied over stdin — never
+    # through a helm --set/--set-literal flag (leaks into ps aux, shell
+    # logs and Helm release metadata) and never on an oc command line
+    # (--from-literal leaks into ps aux the same way).
+    result = run_wait_script(
+        tmp_path,
+        helm_exit=0,
+        job_complete="True",
+        hf_token="hf-test-token",
+        judge_api_key="judge-key-test",
+    )
+    assert result.returncode == 0
+    helm_args = (tmp_path / "helm-args.txt").read_text()
+    # No --set/--set-literal line carries a credential VALUE (the empty
+    # clearing flags below are expected — they carry no value).
+    for arg in helm_args.splitlines():
+        assert not re.fullmatch(r"serving\.hfToken=.+", arg), arg
+        assert not re.fullmatch(r"evals\.job\.judge\.apiKey=.+", arg), arg
+    assert "hf-test-token" not in helm_args
+    assert "judge-key-test" not in helm_args
+    # The credential values are cleared from the release (--reuse-values
+    # would otherwise keep a stuck --set from a pre-hygiene run alive in
+    # Helm release metadata).
+    assert "serving.hfToken=" in helm_args
+    assert "evals.job.judge.apiKey=" in helm_args
+    # Both Secrets were applied via stdin manifests (before AND after the
+    # upgrade — the after-apply restores a chart-owned copy the upgrade
+    # may have deleted).
+    applied = (tmp_path / "oc-apply.txt").read_text()
+    assert applied.count("name: hf-token") == 2
+    assert applied.count("name: eval-judge-key") == 2
+    assert 'HF_TOKEN: "hf-test-token"' in applied
+    assert 'EVAL_JUDGE_API_KEY: "judge-key-test"' in applied
+    assert "namespace: noka-test" in applied
+    # No oc invocation carried a credential in its arguments.
+    oc_args = (tmp_path / "oc-args.txt").read_text()
+    assert "hf-test-token" not in oc_args
+    assert "judge-key-test" not in oc_args
+
+
+def test_no_credentials_no_secret_applies(tmp_path):
+    # Ungated models and in-cluster (auth-ignoring) judge endpoints run
+    # with no credentials at all: no Secret is applied, and the workload
+    # env's optional: true secretKeyRef means anonymous access.
+    result = run_wait_script(tmp_path, helm_exit=0, job_complete="True")
+    assert result.returncode == 0
+    oc_args = (tmp_path / "oc-args.txt").read_text()
+    assert "apply" not in oc_args
+    assert not (tmp_path / "oc-apply.txt").exists()

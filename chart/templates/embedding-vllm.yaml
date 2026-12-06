@@ -51,6 +51,7 @@ spec:
         - name: vllm
           image: {{ .Values.embedding.vllm.image | quote }}
           imagePullPolicy: Always
+          securityContext: {{- include "noka.containerSecurityContext" . | nindent 12 }}
           ports:
             - containerPort: 8080
               protocol: TCP
@@ -80,13 +81,7 @@ spec:
               value: /model-cache
             - name: HF_HOME
               value: /model-cache
-            {{- with .Values.serving.hfToken }}
-            - name: HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: hf-token
-                  key: HF_TOKEN
-            {{- end }}
+            {{- include "noka.hfTokenEnv" . | nindent 12 }}
           # vLLM binds its HTTP listener only after engine init, so
           # /health fails for the whole weights download — the
           # startupProbe gates liveness so the kubelet does not

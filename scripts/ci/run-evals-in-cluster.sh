@@ -73,12 +73,42 @@ job_condition() { # $1 = condition type (Complete | Failed); exits 1 on oc error
 
 run_id=$(date +%Y%m%d%H%M%S)
 job="evals-$run_id"
-# Pass the HF token through when present so the upgrade (re)creates the
-# chart secret hf-token the eval Job reads for its dataset pull.
-hf_token_flags=()
-if [ -n "${HF_TOKEN:-}" ]; then
-	hf_token_flags=(--set "serving.hfToken=$HF_TOKEN")
-fi
+
+# Credentials reach the cluster as Kubernetes Secrets, never through
+# helm --set/--set-literal (those leak through ps aux, shell logs and
+# Helm release metadata). The Secrets are applied over stdin so the
+# values never appear on a process command line either — printf is a
+# shell builtin (keep it that way: an external printf would leak into
+# ps aux). Workloads reference both Secrets with optional: true.
+apply_secret() { # $1 = secret name, $2 = key, $3 = value
+	# shellcheck disable=SC2059  # the format string carries no user data
+	printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\nstringData:\n  %s: "%s"\n' \
+		"$1" "$NAMESPACE" "$2" "$3" | oc apply -f - >/dev/null
+}
+apply_credentials() {
+	if [ -n "${HF_TOKEN:-}" ]; then
+		# The eval Job reads hf-token for its dataset pull.
+		apply_secret hf-token HF_TOKEN "$HF_TOKEN"
+	fi
+	if [ -n "${EVAL_JUDGE_API_KEY:-}" ]; then
+		apply_secret eval-judge-key EVAL_JUDGE_API_KEY "$EVAL_JUDGE_API_KEY"
+	fi
+}
+# Applied BEFORE the upgrade (post-upgrade hooks and the eval Job need
+# them) and again AFTER: an old release may still own a chart-managed
+# copy from the previous --set flow, which this upgrade deletes — the
+# second apply restores it (a one-time migration; a no-op afterwards).
+apply_credentials
+
+# Clear the credential values from the release: the upgrade uses
+# --reuse-values, so a token/key --set by a previous (pre-secrets-
+# hygiene) run would otherwise stick in Helm release metadata forever
+# and keep rendering a chart-managed Secret alongside the out-of-band
+# one.
+credential_reset_flags=(
+	--set "serving.hfToken="
+	--set "evals.job.judge.apiKey="
+)
 # Leg toggles are always pinned explicitly — the upgrade uses
 # --reuse-values, so a disable from a previous run would otherwise stick.
 # The chart refuses to render when every leg is off (nothing would gate).
@@ -103,7 +133,6 @@ judge_flags=(
 	--set "evals.job.judge.sample.seed=${EVAL_JUDGE_SAMPLE_SEED:-0}"
 	--set-literal "evals.job.judge.url=${EVAL_JUDGE_URL:-}"
 	--set-literal "evals.job.judge.model=${EVAL_JUDGE_MODEL:-}"
-	--set-literal "evals.job.judge.apiKey=${EVAL_JUDGE_API_KEY:-}"
 )
 # --timeout 30m: the upgrade runs the same post-upgrade hooks `make
 # deploy` budgets 30m for; helm's default 5m would cut them off.
@@ -111,7 +140,7 @@ if ! helm upgrade --install "$HELM_RELEASE" chart/ \
 	--namespace "$NAMESPACE" --reuse-values \
 	--set evals.job.enabled=true --set evals.job.runId="$run_id" \
 	"${judge_flags[@]}" \
-	"${hf_token_flags[@]}" \
+	"${credential_reset_flags[@]}" \
 	--timeout 30m
 then
 	# The upgrade can fail AFTER the eval Job was applied (e.g. a
@@ -126,6 +155,10 @@ Cleanup: oc delete -n $NAMESPACE job/$job
 EOF
 	exit 1
 fi
+
+# Migration restore (see apply_credentials): re-apply after the upgrade
+# in case it deleted a chart-managed copy it still owned.
+apply_credentials
 
 deadline=$(( $(date +%s) + budget_secs ))
 echo "Waiting for in-cluster eval job $job (gate verdict = job status, budget ${EVAL_JOB_WAIT})..."

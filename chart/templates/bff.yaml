@@ -27,6 +27,8 @@ spec:
         - name: bff
           image: "{{ include "noka.image" (dict "root" . "component" .Values.bff) }}"
           imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
           ports:
             - containerPort: 8000
               protocol: TCP

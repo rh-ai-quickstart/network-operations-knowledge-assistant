@@ -24,18 +24,12 @@ data:
 {{ .Files.Get "files/tool_chat_template_llama3.2_pythonic.jinja" | indent 4 }}
   tool_chat_template_qwen.jinja: |-
 {{ .Files.Get "files/tool_chat_template_qwen.jinja" | indent 4 }}
----
 {{- end }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: huggingface-secret
-  labels:
-    app: {{ .Release.Name }}
-type: Opaque
-# Empty by default (gpt-oss-20b and the embedding model are ungated);
-# supply a real token (--set serving.hfToken=...) for gated models. The
-# subchart's own copy stays disabled (secret.enabled: false).
-data:
-  HF_TOKEN: {{ .Values.serving.hfToken | b64enc | quote }}
+{{- /* No huggingface-secret here anymore. The subchart's ServingRuntime
+       env used to read it unconditionally, which forced this chart to
+       commit a Secret with an EMPTY HF_TOKEN — and an empty token breaks
+       anonymous pulls of ungated repos (the model-sync.yaml trap). The
+       parent now overrides llm-service.servingRuntime.env (values.yaml)
+       to reference the shared hf-token Secret with optional: true, so
+       with no token configured the env is simply unset. */}}
 {{- end }}

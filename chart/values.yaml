@@ -42,7 +42,14 @@ serving:
   # -- Keep chatbot workloads stopped until a promoted checkpoint is configured.
   requirePromotedCheckpoint: true
   # -- HuggingFace token for gated model/dataset pulls. NEVER commit a real
-  # value — supply at deploy time: --set serving.hfToken=$HF_TOKEN.
+  # value. Two supply paths: `make deploy` / `make evals-in-cluster` create
+  # the hf-token Secret in the namespace directly from $HF_TOKEN (the
+  # credential never touches a helm command line or release metadata);
+  # bare `helm upgrade` users may instead --set serving.hfToken=...,
+  # which renders the same Secret chart-managed (the value then lives in
+  # Helm release metadata — the reason the make targets avoid it). Workloads
+  # reference the Secret with optional: true: absent Secret = anonymous
+  # HuggingFace access.
   hfToken: ""
 
   # Rendered only when serving.device: cpu-dev (chart/values-dev.yaml).
@@ -568,10 +575,30 @@ llm-service:
   # subchart's vllm-home volume is an emptyDir.
   modelCache:
     size: 30Gi
-  # Full override of the subchart's volume lists (Helm replaces lists
-  # wholesale, so shm/vllm-chat-templates/vllm-home are re-declared): adds
-  # the model-cache PVC at /model-cache.
+  # Full override of the subchart's env list (Helm replaces lists
+  # wholesale, so HOME/HF_HUB_OFFLINE/VLLM_SKIP_WARMUP are re-declared):
+  # HF_TOKEN moves off the subchart's huggingface-secret (which this chart
+  # had to back with an EMPTY token, breaking anonymous pulls of ungated
+  # repos) onto the shared hf-token Secret with optional: true — absent
+  # Secret = anonymous access, present Secret (chart-managed via
+  # serving.hfToken, or created out-of-band by make deploy) = token.
   servingRuntime:
+    env:
+      - name: HOME
+        value: /vllm
+      - name: HF_HUB_OFFLINE
+        value: "0"
+      - name: VLLM_SKIP_WARMUP
+        value: "true"
+      - name: HF_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: hf-token
+            key: HF_TOKEN
+            optional: true
+    # Full override of the subchart's volume lists (Helm replaces lists
+    # wholesale, so shm/vllm-chat-templates/vllm-home are re-declared): adds
+    # the model-cache PVC at /model-cache.
     volumeMounts:
       - name: shm
         mountPath: /dev/shm

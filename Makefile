@@ -15,11 +15,11 @@ IMAGE_TAG ?= 0.1.0
 ENV_FILE ?= .env
 -include $(ENV_FILE)
 
-# -include populates Make variables only, but HELM_VALUE_FLAGS passes
-# HF_TOKEN to helm through $${HF_TOKEN} shell expansion (keeping the
-# literal token out of make's recipe echo). Shell-export it: without
-# this, a token set only in .env expands empty and silently never
-# reaches the release.
+# -include populates Make variables only; the deploy recipe reads the
+# token through $${HF_TOKEN} shell expansion (keeping the literal token
+# out of make's recipe echo). Shell-export it: without this, a token set
+# only in .env expands empty and the hf-token Secret is silently never
+# created.
 export HF_TOKEN
 
 # CI contract: REGISTRY + VERSION drive build/push/install-test targets.
@@ -271,13 +271,16 @@ DEVICE_VALUES := $(GPU_VALUES) $(DEV_VALUES)
 # helm --set splits values on commas: escape them here (and single-quote
 # the flag below so the shell passes the backslashes through) and a
 # comma-separated GSMA_SOURCES arrives intact.
+# NO credential ever appears here: HF_TOKEN reaches the cluster as the
+# hf-token Secret, created by the deploy recipe straight from the env
+# var (see the hf-token-secret recipe) — a --set would leak it through
+# ps aux, shell logs, and Helm release metadata.
 comma := ,
 GSMA_SOURCES_FOR_HELM = $(subst $(comma),\$(comma),$(GSMA_SOURCES))
 HELM_VALUE_FLAGS = \
 	--set global.imageRegistry=$(IMAGE_REGISTRY) \
 	--set global.imageTag=$(IMAGE_TAG) \
 	$(DEVICE_VALUES) \
-	$(if $(HF_TOKEN),--set serving.hfToken=$${HF_TOKEN},) \
 	$(if $(MODEL_URL),--set serving.cpu.modelUrl=$(MODEL_URL) --set serving.cpu.modelPath=/artifacts/models/$(notdir $(MODEL_URL)),) \
 	$(if $(MODEL_NAME),--set serving.cpu.modelRegistry.modelName=$(MODEL_NAME),) \
 	$(if $(SERVING_CHECKPOINT_URI),--set-string serving.promotedCheckpointUri='$(SERVING_CHECKPOINT_URI)' --set llm-service.models.$(MODEL_SHORT_NAME).enabled=false,) \
@@ -499,7 +502,58 @@ helm-template: helm-dep
 		|| { echo "helm-template FAILED: sdg Job HOME env missing or not /tmp"; exit 1; }; \
 	echo "$$SDG_JOB" | grep -A1 'name: HF_HOME' | grep -q 'value: /tmp' \
 		|| { echo "helm-template FAILED: sdg Job HF_HOME env missing or not under /tmp"; exit 1; }; \
-	echo "gpu+sdg render verified (teacher /dev/shm Memory mount + nodeSelector, sdg Job HOME/HF_HOME)"
+	echo "$$SDG_TEACHER" | grep -q 'runAsNonRoot: true' \
+		|| { echo "helm-template FAILED: sdg-teacher missing container securityContext"; exit 1; }; \
+	echo "$$SDG_JOB" | grep -q 'runAsNonRoot: true' \
+		|| { echo "helm-template FAILED: sdg Job missing container securityContext"; exit 1; }; \
+	# The teacher deliberately carries NO helm-revision annotation (see
+	# sdg-teacher.yaml): every upgrade — including unrelated ones like
+	# `make evals-in-cluster` — must not recycle the ~60GB 2-GPU teacher.
+	if echo "$$SDG_TEACHER" | grep -q 'noka.io/helm-revision'; then \
+		echo "helm-template FAILED: sdg-teacher still rolls on every helm upgrade (helm-revision annotation present)"; exit 1; fi; \
+	echo "gpu+sdg render verified (teacher /dev/shm Memory mount + nodeSelector + securityContext + no upgrade-recycle annotation, sdg Job HOME/HF_HOME + securityContext)"
+	# Secrets hygiene + securityContext (APPENG-7180): every parent
+	# workload declares the restricted-profile container securityContext;
+	# no huggingface-secret with an EMPTY HF_TOKEN is committed (it broke
+	# anonymous pulls); the ServingRuntime reads the shared hf-token
+	# Secret optionally; the chart-managed --set path still works for
+	# bare `helm upgrade` users; and the app pods keep the same-tag
+	# rollout annotation the teacher no longer carries.
+	@set -e; \
+	for tpl in bff ui bootstrap seed model-sync test-model-access; do \
+		DOC="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -s templates/$$tpl.yaml)"; \
+		test -n "$$DOC" \
+			|| { echo "helm-template FAILED: templates/$$tpl.yaml rendered empty"; exit 1; }; \
+		echo "$$DOC" | grep -q 'allowPrivilegeEscalation: false' \
+			|| { echo "helm-template FAILED: $$tpl missing allowPrivilegeEscalation: false"; exit 1; }; \
+		echo "$$DOC" | grep -q 'runAsNonRoot: true' \
+			|| { echo "helm-template FAILED: $$tpl missing runAsNonRoot: true"; exit 1; }; \
+	done; \
+	for tpl_extra in "llama-server:-f chart/values-dev.yaml" "eval-job:--set evals.job.enabled=true --set evals.job.runId=ci" "osft-trainingruntime:--set osft.enabled=true" "embedding-vllm:--set embedding.provider=vllm"; do \
+		tpl="$${tpl_extra%%:*}"; flags="$${tpl_extra#*:}"; \
+		DOC="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) $$flags -s templates/$$tpl.yaml)"; \
+		test -n "$$DOC" \
+			|| { echo "helm-template FAILED: templates/$$tpl.yaml rendered empty ($$flags)"; exit 1; }; \
+		echo "$$DOC" | grep -q 'allowPrivilegeEscalation: false' \
+			|| { echo "helm-template FAILED: $$tpl missing allowPrivilegeEscalation: false"; exit 1; }; \
+		echo "$$DOC" | grep -q 'runAsNonRoot: true' \
+			|| { echo "helm-template FAILED: $$tpl missing runAsNonRoot: true"; exit 1; }; \
+	done; \
+	CPU_RENDER="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE))"; \
+	if echo "$$CPU_RENDER" | grep -q 'huggingface-secret'; then \
+		echo "helm-template FAILED: huggingface-secret still rendered (empty HF_TOKEN broke anonymous HuggingFace pulls)"; exit 1; fi; \
+	echo "$$CPU_RENDER" | grep -A5 'name: HF_TOKEN' | grep -q 'name: hf-token' \
+		|| { echo "helm-template FAILED: ServingRuntime does not reference the hf-token Secret"; exit 1; }; \
+	echo "$$CPU_RENDER" | grep -A5 'name: HF_TOKEN' | grep -q 'optional: true' \
+		|| { echo "helm-template FAILED: hf-token reference is not optional (absent Secret must mean anonymous access)"; exit 1; }; \
+	echo "$$CPU_RENDER" | grep -q 'noka.io/helm-revision' \
+		|| { echo "helm-template FAILED: app pods lost the same-tag rollout (helm-revision) annotation"; exit 1; }; \
+	CHART_MANAGED="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.hfToken=hf-chart-managed-guard)"; \
+	echo "$$CHART_MANAGED" | grep -q 'HF_TOKEN: "hf-chart-managed-guard"' \
+		|| { echo "helm-template FAILED: chart-managed serving.hfToken no longer renders the hf-token Secret"; exit 1; }; \
+	if echo "$$CHART_MANAGED" | grep -q 'huggingface-secret'; then \
+		echo "helm-template FAILED: huggingface-secret rendered from serving.hfToken (only the hf-token Secret may carry the token)"; exit 1; fi; \
+	echo "secrets hygiene verified (restricted securityContext on all parent workloads; no empty-token huggingface-secret; optional hf-token reference; chart-managed hfToken path intact; app pods keep the rollout annotation)"
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \
@@ -582,14 +636,26 @@ helm-guard-render:
 	@helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) $(HELM_VALUE_FLAGS)
 
 ## helm-env-wiring-guard: assert .env deploy variables reach their Helm values
+# HF_TOKEN no longer flows through HELM_VALUE_FLAGS at all (secrets
+# hygiene): the token value must NOT appear anywhere in the render — a
+# reintroduced --set serving.hfToken would put it in the hf-token
+# Secret's stringData — while the workloads' optional secretKeyRef
+# (what the deploy recipe's out-of-band hf-token Secret feeds) must.
+# NOTE: in-recipe `#` comment lines without a trailing backslash split
+# the recipe into separate shells — every variable a grep needs must be
+# assigned after the last such comment line (RENDER here).
 helm-env-wiring-guard:
 	@set -e; \
 	GUARD_ENV=$$(mktemp); \
 	trap 'rm -f "$$GUARD_ENV"' EXIT; \
 	printf 'IMAGE_REGISTRY=quay.io/env-wiring-guard\nNAMESPACE=env-wiring-ns\nHF_TOKEN=hf-env-wiring-guard\nMODEL_URL=https://example.com/env-wiring-guard.gguf\nGSMA_ENABLED=true\nGSMA_SOURCES=3gpp,etsi\nGSMA_PER_SOURCE=3\nGSMA_3GPP_RELEASE=Rel-18\nOGX_WAIT_SECONDS=7\n' > "$$GUARD_ENV"; \
 	RENDER="$$( $(MAKE) --no-print-directory helm-guard-render ENV_FILE="$$GUARD_ENV" HELM_SET= )"; \
-	echo "$$RENDER" | grep -q 'HF_TOKEN: "hf-env-wiring-guard"' \
-		|| { echo "helm-template FAILED: HF_TOKEN set only in .env does not reach serving.hfToken"; exit 1; }; \
+	if echo "$$RENDER" | grep -q 'hf-env-wiring-guard'; then \
+		echo "helm-template FAILED: HF_TOKEN leaked into the helm render — a credential must never pass through HELM_VALUE_FLAGS"; exit 1; fi; \
+	echo "$$RENDER" | grep -A5 'name: HF_TOKEN' | grep -q 'name: hf-token' \
+		|| { echo "helm-template FAILED: workloads do not reference the hf-token Secret"; exit 1; }; \
+	echo "$$RENDER" | grep -A5 'name: HF_TOKEN' | grep -q 'optional: true' \
+		|| { echo "helm-template FAILED: hf-token reference is not optional (absent Secret must mean anonymous access)"; exit 1; }; \
 	echo "$$RENDER" | grep -q 'value: "https://example.com/env-wiring-guard.gguf"' \
 		|| { echo "helm-template FAILED: MODEL_URL set only in .env does not reach serving.cpu.modelUrl"; exit 1; }; \
 	echo "$$RENDER" | grep -A1 'name: GSMA_SOURCES' | grep -q 'value: "3gpp,etsi"' \
@@ -606,23 +672,42 @@ helm-env-wiring-guard:
 		|| { echo "helm-template FAILED: NAMESPACE set only in .env does not reach the release namespace"; exit 1; }; \
 	# env -u HF_TOKEN: the parent's `export HF_TOKEN` (loaded from the
 	# developer's real .env) otherwise leaks into this sub-make — with
-	# no makefile assignment to override it, HELM_VALUE_FLAGS would
-	# pass the token and the "unset stays unset" grep below would
+	# no makefile assignment to override it, the leak greps above would
 	# false-fire. Any future `export` of another .env variable
 	# reintroduces this trap: strip it here too.
 	NEGATIVE="$$( env -u HF_TOKEN $(MAKE) --no-print-directory helm-guard-render ENV_FILE=/dev/null HELM_SET= )"; \
-	if echo "$$NEGATIVE" | grep -q 'name: hf-token'; then \
+	if echo "$$NEGATIVE" | grep -q 'HF_TOKEN: "'; then \
 		echo "helm-template FAILED: hf-token Secret rendered with no HF_TOKEN set"; exit 1; fi; \
 	if echo "$$NEGATIVE" | grep -q 'name: GSMA_SOURCES'; then \
 		echo "helm-template FAILED: GSMA env rendered with no GSMA_ENABLED=true set"; exit 1; fi; \
-	echo "env wiring verified (HF_TOKEN/MODEL_URL/GSMA_*/OGX_WAIT_SECONDS/IMAGE_REGISTRY/NAMESPACE from .env reach their Helm values; unset stays unset)"
+	echo "env wiring verified (HF_TOKEN stays out of helm and reaches the cluster as the out-of-band hf-token Secret; MODEL_URL/GSMA_*/OGX_WAIT_SECONDS/IMAGE_REGISTRY/NAMESPACE from .env reach their Helm values; unset stays unset)"
 
-## deploy: install/upgrade the release (helm-only cluster entry point).
+# Create/update the hf-token Secret from $$HF_TOKEN without the value
+# ever reaching a process command line: the token is passed as a printf
+# ARGUMENT (printf is a shell builtin in bash and dash — keep it that
+# way, an external printf would leak the value into ps aux) and the
+# manifest is piped to `oc apply -f -` over stdin. Workloads read the
+# Secret through an optional: true secretKeyRef (noka.hfTokenEnv) — no
+# Secret = anonymous HuggingFace access.
+
+## hf-token-secret: create/update the hf-token Secret from $HF_TOKEN
+hf-token-secret:
+	@if [ -n "$$HF_TOKEN" ]; then \
+		printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: hf-token\n  namespace: %s\ntype: Opaque\nstringData:\n  HF_TOKEN: "%s"\n' \
+			'$(NAMESPACE)' "$$HF_TOKEN" | oc apply -f -; \
+	else \
+		echo "HF_TOKEN empty — leaving the hf-token Secret untouched (delete it manually to revoke a previously applied token)"; \
+	fi
+
+## deploy: install/upgrade the release (helm-only cluster install entry
+## point; oc additionally manages the hf-token Secret — see
+## hf-token-secret — because Helm must never carry the credential).
 ## Injects the ogx-run-config checksum (see
 ## scripts/ogx-run-config-checksum.sh) as an ogx-ai pod annotation so
 ## run-config changes roll the OGX pods (the subchart has no rollout hook
 ## of its own). A failed checksum render is fatal, never "ogx-ai disabled".
 deploy: helm-dep
+	@$(MAKE) --no-print-directory hf-token-secret
 	@set -e; \
 	OGX_SHA="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) $(HELM_VALUE_FLAGS))"; \
 	if test -n "$$OGX_SHA"; then \
@@ -636,6 +721,7 @@ deploy: helm-dep
 		--timeout $(HELM_TIMEOUT) \
 		$(HELM_VALUE_FLAGS) \
 		$$OGX_SET
+	@$(MAKE) --no-print-directory hf-token-secret
 	@$(MAKE) --no-print-directory deploy-notes
 
 ## deploy-sdg: deploy the GPU+SDG path (gpt-oss-120b teacher + SDG Job).

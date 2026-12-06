@@ -21,13 +21,12 @@ spec:
       # CreateContainerConfigError. uid 1000 needs no passwd entry; the
       # pod writes nothing.
       securityContext:
-        allowPrivilegeEscalation: false
-        capabilities:
-          drop: ["ALL"]
-        runAsNonRoot: true
+        {{- include "noka.containerSecurityContext" . | nindent 8 }}
+        # ubi-minimal defaults to root: pin a numeric uid or Kind's
+        # plain-Kubernetes runAsNonRoot check leaves the pod in
+        # CreateContainerConfigError. uid 1000 needs no passwd entry;
+        # the pod writes nothing.
         runAsUser: 1000
-        seccompProfile:
-          type: RuntimeDefault
       command:
         - /bin/sh
         - -c

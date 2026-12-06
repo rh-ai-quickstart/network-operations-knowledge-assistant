@@ -395,7 +395,7 @@ User-facing configuration lives in `.env` (see `.env.example`) and is picked up 
 | `IMAGE_REGISTRY` | Makefile | Registry for the application images (default `quay.io/rh-ai-quickstart`) |
 | `NAMESPACE` | Makefile | Target namespace (default `noka`) |
 | `SERVING_DEVICE` | Makefile | `cpu` (vLLM CPU + KServe, default), `gpu` (vLLM GPU + KServe, layers `chart/values-gpu.yaml`), or `cpu-dev` (self-serve llama.cpp, layers `chart/values-dev.yaml`) |
-| `HF_TOKEN` | Makefile | Optional HuggingFace token, passed as `serving.hfToken` at deploy time; only needed for gated models |
+| `HF_TOKEN` | Makefile | Optional HuggingFace token; `make deploy` applies it as the `hf-token` Kubernetes Secret (never a helm `--set`). Only needed for gated models |
 | `MODEL_URL` | Makefile | cpu-dev path: GGUF to serve — path, S4 key, and MLflow registry name derive from the filename |
 | `MODEL_NAME` | Makefile | Optional override of the MLflow registered-model name derived from `MODEL_URL` |
 | `VITE_API_BASE_URL` | UI | BFF base URL for local dev; leave empty in-cluster (same-origin `/api`) |
@@ -420,7 +420,7 @@ User-facing configuration lives in `.env` (see `.env.example`) and is picked up 
 ### Security notes
 
 - No external AI API is called in the answer path; the model runs on-cluster, and model endpoints are cluster-local Services with no external Routes.
-- A HuggingFace token is only needed for gated models and is supplied at deploy time (`--set serving.hfToken`), never committed; it is mounted only into serving/ingestion workloads.
+- A HuggingFace token is only needed for gated models and is applied at deploy time as the `hf-token` Kubernetes Secret (via stdin, so it never appears on a process command line or in Helm release metadata), never committed; it is mounted only into serving/ingestion workloads. Bare `helm upgrade --set serving.hfToken=...` still works (chart-managed Secret) but lands the value in Helm release metadata — prefer `make deploy`.
 - The chart ships documented demo credentials for its cluster-internal services (pgvector password, object-store key). These services are ClusterIP-only with no external route, but **change them before any use beyond a demo** via the corresponding `--set` flags.
 - The application pods run under a namespace-scoped ServiceAccount; the only cross-namespace RBAC is the chart-created role binding to the platform MLflow, limited to the release namespace.
 - OpenShift Routes use edge TLS termination; in-cluster MLflow traffic uses TLS with the service CA.

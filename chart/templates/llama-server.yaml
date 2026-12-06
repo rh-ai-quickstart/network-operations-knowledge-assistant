@@ -57,6 +57,8 @@ spec:
         - name: llama-server
           image: "{{ include "noka.image" (dict "root" . "component" (dict "image" "noka-llama-server")) }}"
           imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
           ports:
             - containerPort: 8080
               protocol: TCP
@@ -70,13 +72,7 @@ spec:
             {{- end }}
             - name: CTX_SIZE
               value: {{ .Values.serving.cpu.ctxSize | quote }}
-            {{- with .Values.serving.hfToken }}
-            - name: HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: hf-token
-                  key: HF_TOKEN
-            {{- end }}
+            {{- include "noka.hfTokenEnv" . | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /health

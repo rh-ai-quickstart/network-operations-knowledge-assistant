@@ -42,13 +42,21 @@ spec:
       labels:
         app: sdg-teacher
       annotations:
-        # Forces a rollout on every helm upgrade (see bff.yaml).
-        noka.io/helm-revision: {{ .Release.Revision | quote }}
+        # NO noka.io/helm-revision here (unlike bff/ui/llama-server): that
+        # annotation is the same-tag image-repush rollout mechanism, and
+        # the teacher image is a pinned third-party tag that is never
+        # re-pushed. Recycling the ~60GB 2-GPU teacher on every upgrade
+        # (including unrelated ones like `make evals-in-cluster`) costs
+        # an hour of weight downloads for nothing. Spec changes still
+        # roll the Deployment through the template diff; to force a
+        # restart, delete the pod.
     spec:
       containers:
         - name: vllm
           image: {{ .Values.sdg.teacher.image | quote }}
           imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
           ports:
             - containerPort: 8080
               protocol: TCP
@@ -75,13 +83,7 @@ spec:
               value: /model-cache
             - name: HF_HOME
               value: /model-cache
-            {{- with .Values.serving.hfToken }}
-            - name: HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: hf-token
-                  key: HF_TOKEN
-            {{- end }}
+            {{- include "noka.hfTokenEnv" . | nindent 12 }}
           # vLLM binds its HTTP listener only after engine init, so
           # /health fails for the whole ~60GB download — the startupProbe
           # gates liveness (whose ~10 min budget is far shorter) so the
