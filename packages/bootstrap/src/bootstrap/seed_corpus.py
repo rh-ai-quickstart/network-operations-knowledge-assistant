@@ -11,15 +11,20 @@ strategy so the file processor stores the chunk verbatim instead of
 re-chunking it — and the HierarchicalChunker output is written to S4 as
 the SDG seed dataset (``sdg/ft_dataset.jsonl``).
 
-The attach request stamps the chunk-qualified filename into the file's
-attributes; files whose attachment already reached ``completed`` are
-skipped, so re-running the seed is idempotent at chunk granularity.
-The chunk name carries a content digest, so an edited chunk is
-re-ingested under its new name and the superseded attachment (stale
-chunk of the same source, or a legacy whole-document file from the
-pre-chunking seeding path) is deleted from the store. Attachments left
-in ``failed`` (e.g. by a server-side processing error) are re-uploaded
-and re-attached on the next run.
+The attach request stamps the chunk-qualified filename and the chunking
+strategy identity into the file's attributes; files whose attachment
+already reached ``completed`` under the current strategy are skipped,
+so re-running the seed is idempotent at chunk granularity. The chunk
+name carries a content digest, so an edited chunk is re-ingested under
+its new name and the superseded attachment (stale chunk of the same
+source, or a legacy whole-document file from the pre-chunking seeding
+path) is deleted from the store. A completed attachment stamped with a
+missing or older strategy — e.g. a store seeded before the
+single-chunk strategy landed, whose files the server re-chunked — also
+fails the skip, re-ingests under the current strategy, and has its
+stale copy deleted, so a green re-seed can never leave double-chunked
+chunks behind. Attachments left in ``failed`` (e.g. by a server-side
+processing error) are re-uploaded and re-attached on the next run.
 
 A source that parses to zero chunks (empty, scanned/image-only, or
 corrupt document) fails the seed loudly instead of silently vanishing
@@ -88,6 +93,16 @@ ATTACH_CHUNKING_STRATEGY = {
     "type": "static",
     "static": {"max_chunk_size_tokens": 4096, "chunk_overlap_tokens": 0},
 }
+# Identity of the strategy above, derived so the two cannot drift:
+# stamped into every attach's attributes and compared on re-seed. A
+# completed attachment stamped differently (or not at all) fails the
+# skip and re-ingests, and the stale copy is deleted — the strategy is
+# part of the skip identity because it decides what the server stored.
+ATTACH_CHUNKING_ID = (
+    f"{ATTACH_CHUNKING_STRATEGY['type']}"
+    f"-{ATTACH_CHUNKING_STRATEGY['static']['max_chunk_size_tokens']}"
+    f"-{ATTACH_CHUNKING_STRATEGY['static']['chunk_overlap_tokens']}"
+)
 
 
 class SeedError(Exception):
@@ -191,16 +206,19 @@ def _wait_for_ogx(ogx: OgxClient, timeout_seconds: int | None = None) -> None:
 
 
 def _completed_filenames(store_files: list[dict]) -> set[str]:
-    """Filenames already ingested, from the attach-time attributes.
+    """Filenames already ingested under the current chunking strategy.
 
-    Only ``completed`` attachments count: a ``failed`` entry (or one
-    from a pre-attributes seed run) is re-uploaded and re-attached.
+    Only ``completed`` attachments stamped with ``ATTACH_CHUNKING_ID``
+    count: a ``failed`` entry, one from a pre-attributes seed run, or
+    one attached under an older strategy (whose stored chunks the
+    server re-chunked) is re-uploaded and re-attached.
     """
     return {
         file_object["attributes"]["filename"]
         for file_object in store_files
         if file_object.get("status") == FILE_COMPLETED
         and file_object.get("attributes", {}).get("filename")
+        and file_object["attributes"].get("chunking") == ATTACH_CHUNKING_ID
     }
 
 
@@ -363,7 +381,11 @@ def _seed_chunk(
     ogx.attach_file(
         store_id,
         file_id,
-        attributes={"filename": chunk_name, "source": source_filename},
+        attributes={
+            "filename": chunk_name,
+            "source": source_filename,
+            "chunking": ATTACH_CHUNKING_ID,
+        },
         chunking_strategy=ATTACH_CHUNKING_STRATEGY,
     )
     return _wait_for_file(ogx, store_id, file_id, chunk_name)
@@ -378,12 +400,14 @@ def _delete_superseded(
 ) -> None:
     """Delete completed attachments of this source that this run replaced.
 
-    Two cases: a chunk whose content changed (its digest-qualified name
-    is no longer current) and legacy whole-document files from the
+    Three cases: a chunk whose content changed (its digest-qualified
+    name is no longer current), legacy whole-document files from the
     pre-chunking seeding path (``attributes.filename`` equals the source
-    name). Best effort: a failed delete logs a warning and seeding
-    continues — one stale embedding degrades recall, it does not break
-    the store.
+    name), and an attachment of a current chunk stamped with an older or
+    missing chunking strategy — re-ingested this run under the current
+    one, so its server-side re-chunked copy must not stay behind. Best
+    effort: a failed delete logs a warning and seeding continues — one
+    stale embedding degrades recall, it does not break the store.
     """
     if not current_names:
         # Defense in depth: an empty current set would delete every
@@ -400,7 +424,8 @@ def _delete_superseded(
         attributes = file_object.get("attributes", {})
         name = attributes.get("filename")
         from_this_source = attributes.get("source") == source_filename or name == source_filename
-        if not from_this_source or name in current_names:
+        stale_chunking = attributes.get("chunking") != ATTACH_CHUNKING_ID
+        if not from_this_source or (name in current_names and not stale_chunking):
             continue
         try:
             # Listed file objects carry the id as "id" (OpenAI vector-store

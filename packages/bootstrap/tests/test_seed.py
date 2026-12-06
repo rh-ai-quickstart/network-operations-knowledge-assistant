@@ -8,6 +8,7 @@ import pytest
 from bootstrap.docling_parse import chunk_digest, chunk_filename, parse_markdown, rag_chunks
 from bootstrap.s4 import S4Settings
 from bootstrap.seed_corpus import (
+    ATTACH_CHUNKING_ID,
     ATTACH_CHUNKING_STRATEGY,
     DEFAULT_EMBEDDING_MODEL,
     EMBEDDING_DIMENSION,
@@ -121,6 +122,7 @@ def test_seed_is_idempotent_at_chunk_granularity(tmp_path):
 
     assert len(results) == 3
     assert len(ogx.uploads) == 3  # nothing re-uploaded
+    assert len(ogx.attaches) == 3  # nothing re-attached
     assert ogx.deletes == []  # nothing superseded
     assert len(ogx.list_vector_stores()) == 1  # store reused, not recreated
 
@@ -215,6 +217,74 @@ def test_seed_deletes_legacy_whole_document_files(tmp_path):
     }
     assert "ran/gnb.md" not in remaining
     assert (store["id"], legacy_file_id) in ogx.deletes
+
+
+def test_seed_reingests_files_attached_under_an_old_chunking_strategy(tmp_path):
+    """A store seeded before the single-chunk strategy (APPENG-7177)
+    re-seeds green while keeping the server-side re-chunked chunks,
+    because the strategy was not part of the skip identity. The chunking
+    stamp on the attach attributes now is: those files fail the skip,
+    re-attach under the current strategy, and the stale attachments are
+    deleted."""
+    s3, ogx = make_clients(tmp_path)
+    store = ogx.create_vector_store(
+        name=STORE_NAME,
+        provider_id="pgvector",
+        embedding_model=DEFAULT_EMBEDDING_MODEL,
+        embedding_dimension=EMBEDDING_DIMENSION,
+    )
+    # Pre-strategy seeding: the pre-7177 attach call — chunk-named and
+    # source-stamped, but no chunking_strategy and no chunking stamp.
+    document = parse_markdown("core.md", CORE_MD)
+    stale_texts = list(rag_chunks(document))
+    stale_file_ids = []
+    for index, chunk_text in enumerate(stale_texts):
+        name = chunk_filename("core.md", index, chunk_digest(chunk_text))
+        file_id = ogx.upload_file(name, chunk_text.encode("utf-8"))
+        ogx.attach_file(store["id"], file_id, attributes={"filename": name, "source": "core.md"})
+        stale_file_ids.append(file_id)
+
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+
+    core_names = expected_chunk_names("core.md", CORE_MD)
+    assert set(core_names) <= set(results)
+    # every core.md chunk re-attached under the current strategy ...
+    strategized = {
+        attach["attributes"]["filename"]
+        for attach in ogx.attaches
+        if attach["attributes"].get("source") == "core.md"
+        and attach["chunking_strategy"] == ATTACH_CHUNKING_STRATEGY
+    }
+    assert strategized == set(core_names)
+    # ... the stale attachments were deleted, not left behind the skip ...
+    assert all((store["id"], file_id) in ogx.deletes for file_id in stale_file_ids)
+    # ... and what remains of the source is stamped current and verbatim.
+    remaining = [
+        file_object
+        for file_object in ogx.list_store_files(store["id"])
+        if file_object["attributes"].get("source") == "core.md"
+    ]
+    assert {file_object["attributes"]["filename"] for file_object in remaining} == set(core_names)
+    assert all(
+        file_object["attributes"]["chunking"] == ATTACH_CHUNKING_ID for file_object in remaining
+    )
+    stored_chunks = {
+        file_object["attributes"]["filename"]: file_object["chunks"] for file_object in remaining
+    }
+    for name, chunk_text in zip(core_names, stale_texts, strict=True):
+        assert stored_chunks[name] == [chunk_text]
+
+    # Idempotency preserved: the run after the repair is a no-op.
+    uploads_before, attaches_before = len(ogx.uploads), len(ogx.attaches)
+    results = seed_corpus(
+        settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
+    )
+    assert len(results) == 3
+    assert len(ogx.uploads) == uploads_before  # nothing re-uploaded
+    assert len(ogx.attaches) == attaches_before  # nothing re-attached
+    assert ogx.deletes == [(store["id"], file_id) for file_id in stale_file_ids]
 
 
 def test_seed_retries_chunks_that_failed_attachment(tmp_path):
