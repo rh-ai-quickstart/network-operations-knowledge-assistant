@@ -1,5 +1,17 @@
-# Root project: shared tooling configuration only.
-# Each Python service under packages/ is its own uv project.
+# Root project: shared tooling configuration only. It is a *virtual* uv
+# workspace root (no [project] table): the Python services under packages/
+# are workspace members sharing this directory's single uv.lock and .venv.
+# packages/ui is a pnpm workspace member (no pyproject.toml), so the member
+# list is explicit rather than a packages/* glob.
+[tool.uv.workspace]
+members = [
+    "packages/api",
+    "packages/bootstrap",
+    "packages/evals",
+    "packages/osft-trainer",
+    "packages/pipeline",
+]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"

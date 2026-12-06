@@ -133,14 +133,12 @@ OSFT_IMAGES := noka-osft-trainer
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
-	@for pkg in $(PY_PACKAGES); do \
-		echo ">> uv sync $$pkg"; \
-		(cd $$pkg && uv sync) || exit 1; \
-	done
-# The sdg extra is installed in dev/CI too, not just the image: the SDG
-# tests resolve the real bundled flows against the locked sdg_hub.
-	@echo ">> uv sync packages/bootstrap --extra sdg"
-	@cd packages/bootstrap && uv sync --extra sdg
+# One uv workspace (root pyproject.toml) shares a single uv.lock and a
+# single root .venv across all Python packages: --all-packages installs
+# every member plus its dev group. The sdg extra is installed in dev/CI
+# too, not just the image: the SDG tests resolve the real bundled flows
+# against the locked sdg_hub (bootstrap is the only member defining it).
+	uv sync --all-packages --extra sdg
 	pnpm install
 
 ## lint: ruff (Python) + eslint (UI)
@@ -257,7 +255,7 @@ push-osft-images:
 	done
 
 containers-build-api:
-	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-bff:$(IMAGE_TAG) -f packages/api/Containerfile packages/api
+	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-bff:$(IMAGE_TAG) -f packages/api/Containerfile .
 
 # UI and bootstrap build from the repo root: the UI needs the pnpm workspace,
 # the bootstrap image bakes in the corpus/ runbooks.

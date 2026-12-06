@@ -69,7 +69,8 @@ testpaths = ["tests"]
 package = true
 
 [tool.uv.sources]
-noka-osft-trainer = { path = "../osft-trainer" }
+# Workspace member (was a path source before the uv workspace merge).
+noka-osft-trainer = { workspace = true }
 
 [tool.uv.build-backend]
 module-name = "bootstrap"

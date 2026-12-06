@@ -13,12 +13,16 @@ COPY --from=uv /uv /uvx /bin/
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 # Build context is the REPOSITORY ROOT (the image bakes in the corpus/).
-COPY packages/bootstrap/pyproject.toml packages/bootstrap/uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-install-project --no-dev --extra sdg
-COPY packages/bootstrap/src ./src
+# The uv workspace lock lives at the root: copy the workspace pyproject.toml
+# + uv.lock and this member's pyproject.toml at their workspace-relative
+# paths. --frozen needs no other members' metadata.
+COPY pyproject.toml uv.lock ./
+COPY packages/bootstrap/pyproject.toml packages/bootstrap/pyproject.toml
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --package noka-bootstrap --no-install-project --no-dev --extra sdg
+COPY packages/bootstrap/src packages/bootstrap/src
 # --no-editable: bake a real wheel into site-packages; /app/src is not
 # copied to the runtime stage.
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-editable --extra sdg
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --package noka-bootstrap --no-dev --no-editable --extra sdg
 
 FROM ${BASE_IMAGE} AS runtime
 USER root

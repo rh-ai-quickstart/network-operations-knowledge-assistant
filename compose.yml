@@ -109,7 +109,10 @@ services:
 
   bff:
     build:
-      context: packages/api
+      # Root context: the Containerfile needs the workspace-root
+      # pyproject.toml + uv.lock, not just packages/api.
+      context: .
+      dockerfile: packages/api/Containerfile
     environment:
       OGX_BASE_URL: http://ogx:8321
       # OGX provider-qualified id — must match compose/ogx-config.yaml's

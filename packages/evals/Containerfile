@@ -13,13 +13,17 @@ USER root
 COPY --from=uv /uv /uvx /bin/
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
-# Build context is the REPOSITORY ROOT (same as the bootstrap image).
-COPY packages/evals/pyproject.toml packages/evals/uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --group runners --no-install-project --no-dev
-COPY packages/evals/src ./src
+# Build context is the REPOSITORY ROOT (same as the bootstrap image). The
+# uv workspace lock lives at the root: copy the workspace pyproject.toml +
+# uv.lock and this member's pyproject.toml at their workspace-relative
+# paths. --frozen needs no other members' metadata.
+COPY pyproject.toml uv.lock ./
+COPY packages/evals/pyproject.toml packages/evals/pyproject.toml
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --package noka-evals --group runners --no-install-project --no-dev
+COPY packages/evals/src packages/evals/src
 # --no-editable: bake a real wheel into site-packages; /app/src is not
 # copied to the runtime stage.
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --group runners --no-dev --no-editable
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --package noka-evals --group runners --no-dev --no-editable
 
 FROM ${BASE_IMAGE} AS runtime
 USER root
