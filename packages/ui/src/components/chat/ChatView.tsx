@@ -60,19 +60,21 @@ export function ChatView() {
     stop,
     startNewChat,
     loadSession,
-    removeSession,
   } = useChat()
   const { unavailable, isLoading: readinessLoading } = useReadiness()
   const { sessions, remove } = useSessions()
   const [isHistoryOpen, setIsHistoryOpen] = useState(false)
   const [composerText, setComposerText] = useState("")
 
+  // Exactly one DELETE per removal: the react-query mutation issues it and
+  // refreshes the session list on success. Removing the active session
+  // resets the chat; a failed delete (e.g. 404 race) leaves it untouched.
   const handleDelete = useCallback(
     async (sessionId: string) => {
       await remove.mutateAsync(sessionId)
-      await removeSession(sessionId)
+      if (activeSessionId === sessionId) startNewChat()
     },
-    [remove, removeSession],
+    [remove, activeSessionId, startNewChat],
   )
 
   // Memoized so keystrokes in the composer and status-poll re-renders do

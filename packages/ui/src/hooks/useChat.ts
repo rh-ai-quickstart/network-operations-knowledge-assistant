@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
-  deleteSession,
   fetchSession,
   streamChat,
   type ChatEvent,
@@ -54,6 +53,9 @@ export function useChat() {
   useEffect(
     () => () => {
       if (flushHandleRef.current !== null) cancelAnimationFrame(flushHandleRef.current)
+      // Unmount aborts the in-flight stream so its callbacks cannot touch
+      // state (or the network) after the component is gone.
+      abortRef.current?.abort()
     },
     [],
   )
@@ -129,41 +131,50 @@ export function useChat() {
     [flushMessages, patchLastMessage, replaceMessages],
   )
 
-  /** Abort the in-flight stream; the partial answer (if any) is kept. */
-  const stop = useCallback(() => {
+  /**
+   * Abort the in-flight stream (if any). Switching sessions, starting a new
+   * chat, unmounting, and the Stop button all funnel through here: a stream
+   * left running would splice its deltas into the newly loaded history.
+   */
+  const abortActiveStream = useCallback(() => {
     abortRef.current?.abort()
   }, [])
 
+  /** Abort the in-flight stream; the partial answer (if any) is kept. */
+  const stop = useCallback(() => {
+    abortActiveStream()
+  }, [abortActiveStream])
+
   const startNewChat = useCallback(() => {
+    abortActiveStream()
     sessionIdRef.current = null
     setActiveSessionId(null)
     setError(null)
     setLastDeps(null)
     replaceMessages([])
-  }, [replaceMessages])
+  }, [abortActiveStream, replaceMessages])
 
   const loadSession = useCallback(
     async (sessionId: string) => {
+      abortActiveStream()
       try {
         const session = await fetchSession(sessionId)
         sessionIdRef.current = sessionId
         setActiveSessionId(sessionId)
         setError(null)
         setLastDeps(null)
-        replaceMessages(session.messages.map((message) => ({ ...message, citations: [] })))
+        replaceMessages(
+          session.messages.map((message) => ({
+            role: message.role,
+            content: message.content,
+            citations: message.citations ?? [],
+          })),
+        )
       } catch {
         setError(CHAT_ERROR_MESSAGE)
       }
     },
-    [replaceMessages],
-  )
-
-  const removeSession = useCallback(
-    async (sessionId: string) => {
-      await deleteSession(sessionId)
-      if (sessionIdRef.current === sessionId) startNewChat()
-    },
-    [startNewChat],
+    [abortActiveStream, replaceMessages],
   )
 
   return {
@@ -176,7 +187,6 @@ export function useChat() {
     stop,
     startNewChat,
     loadSession,
-    removeSession,
   }
 }
 

@@ -28,6 +28,8 @@ export interface SessionSummary {
 export interface StoredMessage {
   role: "user" | "assistant"
   content: string
+  /** Present on assistant messages; older sessions may lack the key. */
+  citations?: Citation[]
 }
 
 export type ServiceHealth = "up" | "down" | "unknown"

@@ -92,10 +92,13 @@ class ChatService:
             return
 
         assistant_text: list[str] = []
+        citations: list[dict] = []
         try:
             async for event in self._keepalive_wrapped(self._messages(session_id)):
                 if event["type"] == EVENT_DELTA:
                     assistant_text.append(event["text"])
+                elif event["type"] == EVENT_CITATIONS:
+                    citations.extend(event["citations"])
                 yield event
         except OgxUnavailableError:
             checks[DEP_MODEL] = False
@@ -105,8 +108,16 @@ class ChatService:
             return
 
         if assistant_text:
+            # Citations ride on the stored assistant message so a session
+            # reload (GET /api/sessions/{id}) re-renders them; only
+            # role/content are replayed as OGX context in _messages().
             self._sessions.append(
-                session_id, {"role": ROLE_ASSISTANT, "content": "".join(assistant_text)}
+                session_id,
+                {
+                    "role": ROLE_ASSISTANT,
+                    "content": "".join(assistant_text),
+                    "citations": citations,
+                },
             )
         yield {
             "type": EVENT_DONE,

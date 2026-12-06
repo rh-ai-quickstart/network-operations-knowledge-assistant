@@ -180,6 +180,30 @@ def test_chat_citations_carry_scores_and_quotes(client):
 
 
 @respx.mock
+def test_chat_persists_citations_on_the_assistant_message(client):
+    # Citations must survive the session store: a reload (GET
+    # /api/sessions/{id}) re-renders them in the UI.
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    response = client.post("/api/chat", json={"message": "BGP flap recovery?"})
+    session_id = parse_sse(response.text)[0]["session_id"]
+
+    fetched = client.get(f"/api/sessions/{session_id}")
+    assert fetched.status_code == 200
+    messages = fetched.json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    # Same citation shape as the live citations event, score included
+    # (None here: the SSE fixture has no file_search_call results).
+    assert messages[1]["citations"] == [
+        {
+            "file_id": "file-1",
+            "filename": None,
+            "quote": "flap dampening thresholds",
+            "score": None,
+        }
+    ]
+
+
+@respx.mock
 def test_chat_returns_session_history_on_followup(client):
     respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
     first = client.post("/api/chat", json={"message": "first question"})

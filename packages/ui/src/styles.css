@@ -40,7 +40,8 @@
 /* ------------------------------------------------------ typography */
 
 /* Red Hat Display carries headings and the brand; Red Hat Text (the
-   PatternFly default body face, loaded in index.html) carries prose. */
+   PatternFly default body face, self-hosted via @fontsource in main.tsx)
+   carries prose. */
 .pf-v6-c-title,
 .app-title,
 .welcome-hero .pf-v6-c-content--h1 {
@@ -213,6 +214,18 @@
   display: flex;
   align-items: baseline;
   gap: 0.5rem;
+}
+
+/* The expander takes the remaining header width next to the index badge. */
+.citation-expander {
+  flex: 1;
+  min-width: 0;
+}
+
+.citation-quote {
+  margin: 0;
+  padding-left: 0.75rem;
+  border-left: 2px solid var(--noka-signal);
 }
 
 .citation-index {

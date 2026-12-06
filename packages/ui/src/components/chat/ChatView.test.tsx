@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { render, screen } from "@testing-library/react"
+import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { ChatView } from "./ChatView"
@@ -28,6 +28,33 @@ function stubFetch(chatEvents: object[], checks: Record<string, boolean> = { ogx
     if (url.endsWith("/api/sessions")) return jsonResponse([])
     if (init?.method === "DELETE") return jsonResponse({ status: "deleted" })
     return sseResponse(chatEvents)
+  })
+}
+
+const STORED_SESSION = {
+  session_id: "s1",
+  messages: [
+    { role: "user", content: "first question" },
+    {
+      role: "assistant",
+      content: "stored answer",
+      citations: [{ file_id: "f1", filename: "bgp-flap-recovery.md", quote: "stored quote" }],
+    },
+  ],
+}
+
+/** Fetch stub with one stored session (s1) in the history list. */
+function stubFetchWithSession() {
+  return vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith("/ready")) return jsonResponse({ status: "ready", checks: { ogx: true } })
+    if (url.endsWith("/api/sessions/s1")) return jsonResponse(STORED_SESSION)
+    if (url.endsWith("/api/sessions"))
+      return jsonResponse([
+        { id: "s1", preview: "first question", created_at: 1, message_count: 2 },
+      ])
+    if (init?.method === "DELETE") return jsonResponse({ status: "deleted" })
+    return sseResponse([])
   })
 }
 
@@ -84,6 +111,13 @@ describe("ChatView", () => {
     await screen.findByText("Check the transport path first.")
     expect(screen.getByText("bgp-flap-recovery.md")).toBeInTheDocument()
     expect(screen.getByText("Backend: ready")).toBeInTheDocument()
+
+    // Citations collapse to the source filename; clicking reveals the
+    // retrieved passage (demo-script interaction). The collapsed content
+    // stays mounted but hidden.
+    expect(screen.getByText("check the link")).not.toBeVisible()
+    await user.click(screen.getByRole("button", { name: "bgp-flap-recovery.md" }))
+    await waitFor(() => expect(screen.getByText("check the link")).toBeVisible())
   })
 
   it("shows a degraded alert when the done event carries degraded deps", async () => {
@@ -168,5 +202,34 @@ describe("ChatView", () => {
     expect(sendButton).toBeEnabled()
     await user.click(sendButton)
     await screen.findByText("follow up")
+  })
+
+  it("issues exactly one DELETE per session removal and resets the active chat", async () => {
+    // Regression: the delete handler used to call two DELETEs (the sessions
+    // mutation and the chat hook's removeSession) — the second 404'd and
+    // skipped the startNewChat reset.
+    const fetchMock = stubFetchWithSession()
+    vi.stubGlobal("fetch", fetchMock)
+    renderChatView()
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("button", { name: "Chat history drawer" }))
+    // Load s1 so it is the active conversation, then delete it.
+    await user.click(screen.getByText("first question"))
+    await screen.findByText("stored answer")
+
+    // The kebab renders as a menuitem toggle, not a plain button.
+    await user.click(screen.getByRole("menuitem", { name: "Conversation options" }))
+    await user.click(screen.getByText("Delete"))
+
+    const deleteCalls = fetchMock.mock.calls.filter(
+      (call) => (call[1] as RequestInit | undefined)?.method === "DELETE",
+    )
+    expect(deleteCalls).toHaveLength(1)
+    expect(String(deleteCalls[0][0])).toBe("/api/sessions/s1")
+    // Removing the active session starts a new chat: the welcome prompts
+    // return and the stored messages are gone.
+    await screen.findByText("Alarm triage")
+    expect(screen.queryByText("stored answer")).not.toBeInTheDocument()
   })
 })

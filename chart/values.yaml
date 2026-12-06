@@ -101,8 +101,10 @@ ui:
   # non-OpenShift clusters (Kind CI) and port-forward instead.
   route:
     enabled: true
-    # -- Must outlast the quiet gap before the model's first token.
-    timeout: 5m
+    # -- Must outlast the BFF's whole chat stream: bff.modelTimeoutSeconds
+    # (900s) bounds only the quiet gap before the next token, so a full
+    # answer can stream for longer. Keep this >= modelTimeoutSeconds.
+    timeout: 16m
     # -- Empty = the cluster's auto-generated route domain.
     host: ""
     path: ""
