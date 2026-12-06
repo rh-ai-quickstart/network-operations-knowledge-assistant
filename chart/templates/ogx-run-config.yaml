@@ -137,6 +137,12 @@ data:
       file_processors:
       - provider_id: auto
         provider_type: inline::auto
+        config:
+          # clean_text would collapse whitespace runs and drop blank
+          # lines before chunking; the seed job's pre-chunked uploads
+          # (static single-chunk strategy, bootstrap.seed_corpus
+          # ATTACH_CHUNKING_STRATEGY) must land byte-exact, so it is off.
+          clean_text: false
       files:
       - provider_id: meta-reference-files
         provider_type: inline::localfs

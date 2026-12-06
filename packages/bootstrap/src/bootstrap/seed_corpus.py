@@ -6,9 +6,10 @@ the pinned markdown adapter, PDF/DOCX/HTML/PPTX via the docling
 converter. From that single parse the HybridChunker chunks (token
 counts from a HuggingFace tokenizer when the Hub is reachable, else the
 offline whitespace fallback) are uploaded to OGX and attached — OGX
-embeds each pre-chunked file on attach — and the HierarchicalChunker
-output is written to S4 as the SDG seed dataset
-(``sdg/ft_dataset.jsonl``).
+embeds each pre-chunked file on attach, with a static single-chunk
+strategy so the file processor stores the chunk verbatim instead of
+re-chunking it — and the HierarchicalChunker output is written to S4 as
+the SDG seed dataset (``sdg/ft_dataset.jsonl``).
 
 The attach request stamps the chunk-qualified filename into the file's
 attributes; files whose attachment already reached ``completed`` are
@@ -68,6 +69,20 @@ INGEST_S3_PREFIXES = (CORPUS_S3_PREFIX, DOCUMENTS_S3_PREFIX)
 # model's tokenizer family, tokenizer files only (no weights). Any
 # AutoTokenizer-loadable model works; override for offline mirrors.
 DEFAULT_CHUNK_TOKENIZER_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+# Attach-time chunking strategy: store each pre-chunked upload verbatim.
+# An omitted strategy (or ``auto``) makes OGX's file processor re-chunk
+# the file server-side — 800-token windows with 400-token overlap — so
+# an oversized seed chunk would be split a second time and what lands in
+# pgvector would no longer match the HybridChunker output. ``static``
+# with the attach API's hard max window (4096 tokens) and zero overlap
+# keeps every file a single chunk: HybridChunker caps chunks at 512
+# tokens (DEFAULT_CHUNK_MAX_TOKENS), leaving 8x headroom. A chunk larger
+# than 4096 tokens cannot be expressed by this API — the chunker cap
+# must stay well below it.
+ATTACH_CHUNKING_STRATEGY = {
+    "type": "static",
+    "static": {"max_chunk_size_tokens": 4096, "chunk_overlap_tokens": 0},
+}
 
 
 class SeedError(Exception):
@@ -332,7 +347,10 @@ def _seed_chunk(
     logger.info("uploading %s (%d chars) to OGX", chunk_name, len(chunk_text))
     file_id = ogx.upload_file(chunk_name, chunk_text.encode("utf-8"))
     ogx.attach_file(
-        store_id, file_id, attributes={"filename": chunk_name, "source": source_filename}
+        store_id,
+        file_id,
+        attributes={"filename": chunk_name, "source": source_filename},
+        chunking_strategy=ATTACH_CHUNKING_STRATEGY,
     )
     return _wait_for_file(ogx, store_id, file_id, chunk_name)
 

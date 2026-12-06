@@ -512,8 +512,9 @@ ogx-ai:
     - name: FILES_STORAGE_DIR
       value: /.llama/distributions/starter/files
   # Mount the parent-chart ogx-run-config ConfigMap (adds the
-  # file_processors provider the subchart omits). Helm replaces these lists
-  # wholesale, so the subchart defaults are re-declared.
+  # file_processors provider the subchart omits, with clean_text off so
+  # the seed job's pre-chunked uploads land verbatim). Helm replaces
+  # these lists wholesale, so the subchart defaults are re-declared.
   volumes:
     - name: run-config-volume
       configMap:

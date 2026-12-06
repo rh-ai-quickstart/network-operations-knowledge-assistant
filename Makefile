@@ -574,6 +574,14 @@ helm-template: helm-dep
 		|| { echo "helm-template FAILED: ogx-run-config checksum annotation missing from the ogx-ai Deployment"; exit 1; }; \
 	echo "chart renders cleanly (cpu + gpu + cpu-dev + sdg + guardrails + pipelines + gsma + osft + evals)"; \
 	echo "ogx-run-config checksum verified (changes with config content, renders as ogx-ai pod annotation)"; \
+	# The seed job attaches pre-chunked files with a static single-chunk
+	# strategy (bootstrap ATTACH_CHUNKING_STRATEGY); the inline::auto
+	# processor it flows through must not normalize whitespace either, or
+	# the stored chunk text would drift from what was seeded.
+	RUNCFG="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -s templates/ogx-run-config.yaml)"; \
+	echo "$$RUNCFG" | grep -A7 'provider_type: inline::auto' | grep -q 'clean_text: false' \
+		|| { echo "helm-template FAILED: inline::auto file processor must render clean_text: false (pre-chunked seed uploads must land verbatim)"; exit 1; }; \
+	echo "ogx run-config file processor verified (inline::auto with clean_text off: seed chunks land byte-exact)"; \
 	# Only the parent chart's documents below: subcharts read raw values
 	# and legitimately keep short names. Caveat: the ogx-ai subchart's own
 	# run-config ConfigMap still renders the unprefixed URL — harmless

@@ -113,7 +113,11 @@ class OgxClient:
         return file_id
 
     def attach_file(
-        self, vector_store_id: str, file_id: str, attributes: dict | None = None
+        self,
+        vector_store_id: str,
+        file_id: str,
+        attributes: dict | None = None,
+        chunking_strategy: dict | None = None,
     ) -> dict:
         """Attach an uploaded file to a store; OGX chunks and embeds.
 
@@ -121,10 +125,17 @@ class OgxClient:
         metadata). The seeder stamps the source filename there — the file
         listing has no filename field of its own, so this is the only way
         to recognize an already-ingested file on a later run.
+
+        ``chunking_strategy`` overrides the server default (``auto``:
+        800-token windows with 400-token overlap) for this one attach.
+        The seeder passes a single-chunk ``static`` strategy so its
+        pre-chunked uploads are stored verbatim, not re-chunked.
         """
         json_body: dict = {"file_id": file_id}
         if attributes:
             json_body["attributes"] = attributes
+        if chunking_strategy:
+            json_body["chunking_strategy"] = chunking_strategy
         return self._request(
             "POST",
             f"{VECTOR_STORES_PATH}/{vector_store_id}/files",

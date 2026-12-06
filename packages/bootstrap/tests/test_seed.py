@@ -8,14 +8,16 @@ import pytest
 from bootstrap.docling_parse import chunk_digest, chunk_filename, parse_markdown, rag_chunks
 from bootstrap.s4 import S4Settings
 from bootstrap.seed_corpus import (
+    ATTACH_CHUNKING_STRATEGY,
     DEFAULT_EMBEDDING_MODEL,
     EMBEDDING_DIMENSION,
     SeedError,
     _chunk_tokenizer,
+    _seed_chunk,
     seed_corpus,
 )
 
-from tests.fake_ogx import FakeOgxClient
+from tests.fake_ogx import AUTO_CHUNK_WINDOW_TOKENS, FakeOgxClient
 from tests.fake_s3 import FakeS3Client
 from tests.test_docling_parse import make_docx, make_html, make_pdf
 
@@ -120,6 +122,53 @@ def test_seed_is_idempotent_at_chunk_granularity(tmp_path):
     assert len(ogx.uploads) == 3  # nothing re-uploaded
     assert ogx.deletes == []  # nothing superseded
     assert len(ogx.list_vector_stores()) == 1  # store reused, not recreated
+
+
+def test_seed_attaches_every_chunk_with_the_single_chunk_strategy(tmp_path):
+    """Every attach carries the static single-chunk strategy, so OGX's
+    inline::auto file processor stores the pre-chunked uploads verbatim
+    instead of re-chunking them server-side."""
+    s3, ogx = make_clients(tmp_path)
+
+    seed_corpus(settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3)
+
+    assert ogx.attaches
+    assert all(attach["chunking_strategy"] == ATTACH_CHUNKING_STRATEGY for attach in ogx.attaches)
+
+
+def test_seed_stores_an_oversized_chunk_verbatim(tmp_path):
+    """A chunk bigger than OGX's auto window lands as exactly one stored
+    chunk, byte-identical to the seeded text — no second-pass splitting."""
+    s3, ogx = make_clients(tmp_path)
+    store_id = ogx.create_vector_store(
+        name=STORE_NAME,
+        provider_id="pgvector",
+        embedding_model=DEFAULT_EMBEDDING_MODEL,
+        embedding_dimension=EMBEDDING_DIMENSION,
+    )["id"]
+    # Oversized vs the server's 800-token auto window, still under the
+    # strategy's 4096-token static window: the double-chunking case the
+    # strategy must prevent.
+    oversized = "\n".join(f"paragraph {index} of the oversized chunk." for index in range(400))
+    assert len(oversized.split()) > AUTO_CHUNK_WINDOW_TOKENS
+
+    status = _seed_chunk("core.md#chunk-0000-deadbeef.md", oversized, "core.md", ogx, store_id)
+
+    assert status == "completed"
+    (file_object,) = ogx.list_store_files(store_id)
+    assert file_object["chunks"] == [oversized]
+
+    # Contrast — the same content attached without a strategy (the
+    # server default, auto) is what the fix prevents: several stored
+    # chunks that no longer match the seeded chunk boundaries.
+    unstrategized_id = ogx.upload_file("core.md#chunk-0000-deadbeef.md", oversized.encode("utf-8"))
+    ogx.attach_file(store_id, unstrategized_id)
+    (unstrategized,) = [
+        file_object
+        for file_object in ogx.list_store_files(store_id)
+        if file_object["id"] == unstrategized_id
+    ]
+    assert len(unstrategized["chunks"]) > 1
 
 
 def test_seed_reingests_edited_chunks_and_deletes_stale_ones(tmp_path):
