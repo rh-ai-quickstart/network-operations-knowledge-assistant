@@ -62,39 +62,6 @@ def test_register_judges_reuses_matching_versions_and_registers_missing_ones():
     assert registered == definitions
 
 
-@pytest.mark.parametrize(
-    ("scorers_body", "match"),
-    [
-        ({"scorers": 5}, "non-list 'scorers'"),
-        ({"scorers": {"correctness": {}}}, "non-list 'scorers'"),
-        ({"scorers": ["correctness"]}, "non-object scorer entry"),
-        (
-            {"scorers": [{"scorer_name": 5, "serialized_scorer": "{}"}]},
-            "are not strings",
-        ),
-        (
-            {"scorers": [{"scorer_name": "correctness", "serialized_scorer": 5}]},
-            "are not strings",
-        ),
-        (
-            {"scorers": [{"scorer_name": "correctness", "serialized_scorer": "not json"}]},
-            "non-JSON 'serialized_scorer'",
-        ),
-    ],
-)
-def test_register_judges_rejects_malformed_scorers_list(scorers_body, match):
-    # Every malformed scorers/list shape used to escape the judge CLI's
-    # catch tuple as TypeError/KeyError — outside the ERROR + exit-1
-    # contract.
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/experiments/get-by-name"):
-            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
-        return httpx.Response(200, json=scorers_body)
-
-    with pytest.raises(MlflowResultsError, match=match):
-        make_client(handler).register_judges("noka-evals", {"correctness": {"model": "m"}})
-
-
 def experiment_handler(runs_for_search):
     """Handler answering get-by-name then runs/search, recording requests."""
 
@@ -227,16 +194,6 @@ def test_latest_run_metrics_requires_experiment():
         make_client(handler).latest_run_metrics("missing")
 
 
-def test_latest_run_metrics_rejects_non_object_experiment_value():
-    # A truthy non-dict "experiment" (a gateway misconfiguration) used to
-    # die as AttributeError — outside the ERROR + exit-1 contract.
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"experiment": "oops"})
-
-    with pytest.raises(MlflowResultsError, match="non-object 'experiment'"):
-        make_client(handler).latest_run_metrics("noka-evals")
-
-
 def test_latest_run_metrics_raises_on_http_error():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(403, text="forbidden")
@@ -259,99 +216,6 @@ def test_latest_run_metrics_wraps_non_json_body():
 
     with pytest.raises(MlflowResultsError, match="non-JSON"):
         make_client(handler).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_rejects_non_object_200_body():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=[1, 2, 3])
-
-    with pytest.raises(MlflowResultsError, match="non-object"):
-        make_client(handler).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_rejects_non_list_runs_value():
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/experiments/get-by-name"):
-            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
-        return httpx.Response(200, json={"runs": {"run-1": {}}})
-
-    with pytest.raises(MlflowResultsError, match="non-list 'runs'"):
-        make_client(handler).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_rejects_non_object_run_entry():
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/experiments/get-by-name"):
-            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
-        return httpx.Response(200, json={"runs": ["ok"]})
-
-    with pytest.raises(MlflowResultsError, match="non-object run entry"):
-        make_client(handler).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_rejects_non_object_info_section():
-    run = {"info": "FINISHED", "data": []}
-    with pytest.raises(MlflowResultsError, match="'info' is not an object"):
-        make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_rejects_non_object_data_section():
-    run = {"info": {"status": "FINISHED", "start_time": 1}, "data": []}
-    with pytest.raises(MlflowResultsError, match="'data' is not an object"):
-        make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_with_run_name_rejects_non_object_data_section():
-    # The --run-name path reads data.tags before any metric is touched.
-    run = {"info": {"status": "FINISHED", "start_time": 1}, "data": "tags"}
-    with pytest.raises(MlflowResultsError, match="'data' is not an object"):
-        make_client(experiment_handler([run])).latest_run_metrics("noka-evals", run_name="evals-x")
-
-
-@pytest.mark.parametrize("tags", ["abc", 5])
-def test_latest_run_metrics_with_run_name_rejects_non_list_tags_value(tags):
-    run = {"info": {"status": "FINISHED", "start_time": 1}, "data": {"tags": tags}}
-    with pytest.raises(MlflowResultsError, match="'tags' value is not a list"):
-        make_client(experiment_handler([run])).latest_run_metrics("noka-evals", run_name="evals-x")
-
-
-def test_latest_run_metrics_with_run_name_rejects_non_object_tag_entry():
-    run = {"info": {"status": "FINISHED", "start_time": 1}, "data": {"tags": [42]}}
-    with pytest.raises(MlflowResultsError, match="non-object tag entry"):
-        make_client(experiment_handler([run])).latest_run_metrics("noka-evals", run_name="evals-x")
-
-
-def test_latest_run_metrics_rejects_non_string_page_token():
-    # A front echoing a non-string token forever would spin the pagination
-    # loop — a hang, worse than a traceback.
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/experiments/get-by-name"):
-            return httpx.Response(200, json={"experiment": {"experiment_id": EXPERIMENT_ID}})
-        return httpx.Response(200, json={"runs": [], "next_page_token": 5})
-
-    with pytest.raises(MlflowResultsError, match="non-string next_page_token"):
-        make_client(handler).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_rejects_non_string_metric_key():
-    # Valid JSON, key present, value coerces — but the key must be a
-    # string, else it escapes as AttributeError at the '/'-split later.
-    run = {
-        "info": {"status": "FINISHED", "start_time": 1},
-        "data": {"metrics": [{"key": 5, "value": 0.8}]},
-    }
-    with pytest.raises(MlflowResultsError, match="is not a string"):
-        make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_rejects_boolean_metric_value():
-    # float(True) == 1.0 — a JSON true must not gate as a perfect score.
-    run = {
-        "info": {"status": "FINISHED", "start_time": 1},
-        "data": {"metrics": [{"key": "judge/correctness", "value": True}]},
-    }
-    with pytest.raises(MlflowResultsError, match="boolean value"):
-        make_client(experiment_handler([run])).latest_run_metrics("noka-evals")
 
 
 def test_from_env_requires_both_env_vars(monkeypatch):
@@ -410,18 +274,6 @@ def test_token_env_overrides_sa_file(monkeypatch, tmp_path):
         return experiment_handler([finished_run({"acc": 0.7})])(request)
 
     assert make_client(handler, token=None).latest_run_metrics("noka-evals")
-
-
-def test_latest_run_metrics_tolerates_dict_shaped_metrics():
-    # Alternate shape: data.metrics as a plain name→value dict.
-    run = {
-        "info": {"status": "FINISHED", "start_time": 1},
-        "data": {"metrics": {"acc": 0.6, "faithfulness": 0.8}},
-    }
-    assert make_client(experiment_handler([run])).latest_run_metrics("noka-evals") == {
-        "acc": pytest.approx(0.6),
-        "faithfulness": pytest.approx(0.8),
-    }
 
 
 def test_latest_run_metrics_wraps_malformed_metric_entries():

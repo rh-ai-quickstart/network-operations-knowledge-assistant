@@ -1,11 +1,19 @@
 """OSFT mechanics (torch required — skipped when torch is not installed).
 
-Install the heavy runtime to run these: uv sync --group train
+The skip is intentional: torch comes from the heavy ``train`` dependency
+group (``uv sync --group train``), which ``make test`` never installs.
+These tests still run in CI — the ``osft-trainer-torch-tests`` job in
+``.github/workflows/pr-checks.yml`` syncs the group and runs pytest on
+CPU-only tiny models.
 """
 
 import pytest
 
-torch = pytest.importorskip("torch")
+torch = pytest.importorskip(
+    "torch",
+    reason="torch is in the heavy 'train' dependency group; run in CI's "
+    "osft-trainer-torch-tests job, or locally with: uv sync --group train",
+)
 from noka_osft.osft import (  # noqa: E402
     OsftLinear,
     adapter_rank,

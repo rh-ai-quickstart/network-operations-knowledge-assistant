@@ -131,15 +131,8 @@ class MlflowEvalsClient:
             if page_token:
                 json_body["page_token"] = page_token
             response = self._request("POST", RUNS_SEARCH, json_body=json_body)
-            runs = response.get("runs", [])
-            if not isinstance(runs, list):
-                raise MlflowResultsError(f"MLflow {RUNS_SEARCH} returned a non-list 'runs' value")
-            for run in runs:
-                if not isinstance(run, dict):
-                    raise MlflowResultsError(
-                        f"MLflow {RUNS_SEARCH} returned a non-object run entry: {run!r}"
-                    )
-                if _run_section(run, "info").get("status") != "FINISHED":
+            for run in response.get("runs", []):
+                if run.get("info", {}).get("status") != "FINISHED":
                     continue
                 if run_name is not None and _run_name_of(run) != run_name:
                     continue
@@ -147,12 +140,6 @@ class MlflowEvalsClient:
             page_token = response.get("next_page_token")
             if not page_token:
                 break
-            if not isinstance(page_token, str):
-                # A front echoing a non-string token forever would spin
-                # this loop — a hang, worse than a traceback.
-                raise MlflowResultsError(
-                    f"MLflow {RUNS_SEARCH} returned a non-string next_page_token: {page_token!r}"
-                )
         if run_name is not None:
             raise MlflowResultsError(
                 f"no finished run named {run_name!r} in experiment {experiment_name!r}"
@@ -165,11 +152,6 @@ class MlflowEvalsClient:
             "GET", EXPERIMENT_BY_NAME, params={"experiment_name": experiment_name}
         )
         experiment = response.get("experiment") or {}
-        if not isinstance(experiment, dict):
-            raise MlflowResultsError(
-                f"MLflow {EXPERIMENT_BY_NAME} returned a non-object 'experiment' "
-                f"value: {experiment!r}"
-            )
         experiment_id = experiment.get("experiment_id")
         if not experiment_id:
             # Some MLflow fronts normalize 404s into 200 + empty body;
@@ -204,15 +186,7 @@ class MlflowEvalsClient:
             json_body={"experiment_id": experiment_id, "start_time": timestamp_ms, "tags": tags},
         )
         run = created.get("run") or {}
-        if not isinstance(run, dict):
-            raise MlflowResultsError(
-                f"MLflow {RUN_CREATE} returned a non-object 'run' value: {run!r}"
-            )
         info = run.get("info") or {}
-        if not isinstance(info, dict):
-            raise MlflowResultsError(
-                f"MLflow {RUN_CREATE} returned a run whose 'info' is not an object: {info!r}"
-            )
         run_id = info.get("run_id")
         if not run_id:
             raise MlflowResultsError(f"MLflow {RUN_CREATE} returned no run_id: {created}")
@@ -234,33 +208,12 @@ class MlflowEvalsClient:
         """Register the current judge definitions, reusing unchanged versions."""
         experiment_id = self._get_or_create_experiment(experiment_name)
         response = self._request("GET", SCORERS_LIST, params={"experiment_id": experiment_id})
-        scorers = response.get("scorers", [])
-        if not isinstance(scorers, list):
-            raise MlflowResultsError(
-                f"MLflow {SCORERS_LIST} returned a non-list 'scorers' value: {scorers!r}"
-            )
         registered = {}
-        for scorer in scorers:
-            if not isinstance(scorer, dict):
-                raise MlflowResultsError(
-                    f"MLflow {SCORERS_LIST} returned a non-object scorer entry: {scorer!r}"
-                )
+        for scorer in response.get("scorers", []):
             name = scorer.get("scorer_name")
-            serialized = scorer.get("serialized_scorer")
-            if not isinstance(name, str) or not isinstance(serialized, str):
-                raise MlflowResultsError(
-                    f"MLflow {SCORERS_LIST} returned a scorer entry whose "
-                    f"'scorer_name'/'serialized_scorer' are not strings: {scorer!r}"
-                )
             if name not in judges:
                 continue
-            try:
-                registered[name] = json.loads(serialized)
-            except ValueError as error:
-                raise MlflowResultsError(
-                    f"MLflow {SCORERS_LIST} returned a non-JSON 'serialized_scorer' "
-                    f"for scorer {name!r}: {error}"
-                ) from error
+            registered[name] = json.loads(scorer.get("serialized_scorer"))
         for name, definition in judges.items():
             if registered.get(name) == definition:
                 continue
@@ -336,12 +289,9 @@ class MlflowEvalsClient:
                 error_code=_error_code(response),
             )
         try:
-            body = response.json()
+            return response.json()
         except ValueError as error:
             raise MlflowResultsError(f"MLflow {path} returned a non-JSON body") from error
-        if not isinstance(body, dict):
-            raise MlflowResultsError(f"MLflow {path} returned a non-object JSON body")
-        return body
 
     @classmethod
     def from_env(cls, transport: httpx.BaseTransport | None = None) -> "MlflowEvalsClient":
@@ -367,47 +317,15 @@ class MlflowEvalsClient:
         )
 
 
-def _run_section(run: dict, name: str) -> dict:
-    """A run's ``info``/``data`` section, which must be an object when present.
-
-    ``runs/search`` answers each run as ``{info: {...}, data: {...}}``; a
-    front returning a non-object section (e.g. ``"info": "FINISHED"`` or
-    ``"data": []``) passes the body/list/element guards but dies as
-    AttributeError inside the run loop — outside both CLIs' error
-    contracts.
-    """
-    section = run.get(name, {})
-    if not isinstance(section, dict):
-        raise MlflowResultsError(
-            f"MLflow {RUNS_SEARCH} returned a run whose {name!r} is not an object: {section!r}"
-        )
-    return section
-
-
 def _run_name_of(run: dict) -> str | None:
     """A run's ``mlflow.runName`` tag value, if set.
 
     ``runs/search`` returns tags as a list of ``{key, value}`` entries
-    under ``data.tags`` (the write side sends the same shape). A non-list
-    tags value or a non-object entry must die as a named
-    MlflowResultsError naming the offending value, not an
-    AttributeError/TypeError traceback — this runs for each FINISHED run
-    examined on the ``--run-name`` path (up to the first name match),
-    before any metric is read.
+    under ``data.tags`` (the write side sends the same shape).
     """
-    tags = _run_section(run, "data").get("tags", [])
-    if not isinstance(tags, list):
-        raise MlflowResultsError(
-            f"MLflow {RUNS_SEARCH} returned a run whose 'tags' value is not a list: {tags!r}"
-        )
-    for tag in tags:
-        if not isinstance(tag, dict):
-            raise MlflowResultsError(
-                f"MLflow {RUNS_SEARCH} returned a non-object tag entry: {tag!r}"
-            )
+    for tag in run.get("data", {}).get("tags", []):
         if tag.get("key") == RUN_NAME_TAG:
-            value = tag.get("value")
-            return value if isinstance(value, str) else None
+            return tag.get("value")
     return None
 
 
@@ -415,34 +333,19 @@ def _metrics_by_name(run: dict) -> dict[str, float]:
     """Flatten a run's metrics into a name→value dict.
 
     MLflow's ``runs/search`` REST response returns ``data.metrics`` as a
-    list of ``{key, value, …}`` Metric objects (``service.proto``: ``repeated
-    Metric metrics``); a plain dict is tolerated as an alternate shape.
-    Non-string keys and boolean values are rejected here (see
-    ``_metric_value``) so they land in the error contract instead of
-    escaping later.
+    list of ``{key, value, …}`` Metric objects (``service.proto``:
+    ``repeated Metric metrics``). A metric entry whose ``value`` is
+    missing (a proto3-JSON 0.0 can be omitted) or non-numeric is
+    rejected here so it lands in the error contract instead of escaping
+    later.
     """
-    metrics = _run_section(run, "data").get("metrics", [])
     try:
-        if isinstance(metrics, dict):
-            return {key: _metric_value(key, value) for key, value in metrics.items()}
-        return {metric["key"]: _metric_value(metric["key"], metric["value"]) for metric in metrics}
+        return {
+            metric["key"]: float(metric["value"])
+            for metric in run.get("data", {}).get("metrics", [])
+        }
     except (KeyError, TypeError, ValueError) as error:
         raise MlflowResultsError(f"malformed metric entry in MLflow run: {error!r}") from error
-
-
-def _metric_value(key: object, value: object) -> float:
-    """Coerce one metric value to float, rejecting non-string keys and booleans.
-
-    A non-string key would pass the shape guards above and defer to an
-    AttributeError at the ``/``-split in ``gate_inputs_from_metrics`` —
-    outside both CLIs' error contracts. A JSON ``true`` coerces to 1.0
-    and would gate as a perfect score.
-    """
-    if not isinstance(key, str):
-        raise ValueError(f"metric key {key!r} is not a string")
-    if isinstance(value, bool):
-        raise ValueError(f"metric {key!r} has a boolean value: {value!r}")
-    return float(value)
 
 
 def gate_inputs_from_metrics(

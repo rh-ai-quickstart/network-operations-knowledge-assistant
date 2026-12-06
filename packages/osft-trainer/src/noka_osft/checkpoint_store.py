@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from boto3.s3.transfer import TransferConfig
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 
 from noka_osft.s4 import S4Settings, parse_s3_uri, s4_client
 
@@ -44,15 +44,6 @@ CONDITIONAL_WRITE_CONFLICT_CODES = frozenset({"PreconditionFailed", "Conditional
 CONDITIONAL_WRITE_UNSUPPORTED_CODES = frozenset(
     {"NotImplemented", "NotImplementedException", "NotImplementedError"}
 )
-# Some S3-compatible servers answer non-XML error bodies, so botocore
-# reports Code as the bare HTTP status ("412", "501") — honor both forms.
-# 409 is included alongside 412: it is the status of
-# ConditionalRequestConflict (the in-flight-operation collision), and the
-# other S3 409s (OperationAborted) answer bucket-level operations a
-# marker put never makes, so a bare 409 here is the concurrent-run
-# scenario.
-CONDITIONAL_WRITE_CONFLICT_STATUSES = frozenset({412, 409})
-CONDITIONAL_WRITE_UNSUPPORTED_STATUSES = frozenset({501})
 
 
 class CheckpointUploadError(Exception):
@@ -179,85 +170,14 @@ def uploaded_checkpoint_uri(
 
 def _conditional_put_conflict(error: ClientError) -> bool:
     """The conditional marker put lost the race (name taken, in-flight or not)."""
-    response = error.response or {}
-    code = (response.get("Error") or {}).get("Code", "")
-    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
-    return code in CONDITIONAL_WRITE_CONFLICT_CODES or status in CONDITIONAL_WRITE_CONFLICT_STATUSES
+    code = ((error.response or {}).get("Error") or {}).get("Code", "")
+    return code in CONDITIONAL_WRITE_CONFLICT_CODES
 
 
 def _conditional_put_unsupported(error: ClientError) -> bool:
     """The store announced it has no conditional writes."""
-    response = error.response or {}
-    code = (response.get("Error") or {}).get("Code", "")
-    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
-    return (
-        code in CONDITIONAL_WRITE_UNSUPPORTED_CODES
-        or status in CONDITIONAL_WRITE_UNSUPPORTED_STATUSES
-    )
-
-
-def _probe_error_detail(error: Exception) -> str:
-    """What the probe's failed PUT actually said, for the warning.
-
-    A ``ClientError``'s class name carries zero information (it is
-    always "ClientError"), so report the response's error code and HTTP
-    status instead — the status is the meaningful signal on non-XML
-    stores. botocore's transport errors (``BotoCoreError`` subclasses)
-    have no response, but their class names (EndpointConnectionError,
-    ReadTimeoutError, ...) are themselves the diagnosis.
-    """
-    if not isinstance(error, ClientError):
-        return error.__class__.__name__
-    response = error.response or {}
-    code = (response.get("Error") or {}).get("Code", "")
-    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
-    details = [f"code {code}"] if code else []
-    if status:
-        details.append(f"HTTP status {status}")
-    return ", ".join(details) if details else "no error detail"
-
-
-def _verify_conditional_write_enforced(client, bucket: str, marker_key: str) -> None:
-    """Warn when the store silently ignores ``IfNoneMatch`` and answers 200.
-
-    The marker put itself sees the enforced (PreconditionFailed /
-    ConditionalRequestConflict) and the announced-unsupported
-    (NotImplemented) behaviors, but not the third common S3-compatible
-    one: ignoring unknown parameters and returning 200 OK. On such a
-    store the conditional put succeeds even when the marker exists —
-    the race undetected, no warning fired. Probe it by conditionally
-    re-putting the marker this run just wrote: a compliant store must
-    refuse its own just-written object, so a 200 means the header is
-    ignored and the concurrent-run race this guard exists for would go
-    undetected — warn loudly. Any other error leaves enforcement
-    unconfirmed; the upload itself already succeeded, so warn rather
-    than fail — including botocore's transport errors
-    (``BotoCoreError``, not ``ClientError``), which must not fail the
-    upload after its data already landed. The probe reuses the marker
-    as its test key (same empty body), so it costs one extra PUT and
-    no cleanup.
-    """
-    try:
-        client.put_object(Bucket=bucket, Key=marker_key, Body=b"", IfNoneMatch="*")
-    except (ClientError, BotoCoreError) as error:
-        # Only a parsed HTTP response can carry a conflict; transport
-        # errors simply leave enforcement unconfirmed.
-        conflict = isinstance(error, ClientError) and _conditional_put_conflict(error)
-        if not conflict:
-            logger.warning(
-                "could not confirm S4 enforces conditional writes (%s) — a concurrent "
-                "same-name run may go undetected (bump checkpoint names per run, "
-                "as the chart documents)",
-                _probe_error_detail(error),
-            )
-        return
-    logger.warning(
-        "S4 ignored IfNoneMatch on the completion-marker re-put, or the marker "
-        "was deleted between the write and the probe (operator cleanup, external "
-        "tool) — either way conditional writes cannot be trusted here; a "
-        "concurrent same-name run would not be detected (bump checkpoint names "
-        "per run, as the chart documents)"
-    )
+    code = ((error.response or {}).get("Error") or {}).get("Code", "")
+    return code in CONDITIONAL_WRITE_UNSUPPORTED_CODES
 
 
 def _write_completion_marker(client, bucket: str, marker_key: str, checkpoint_name: str) -> None:
@@ -277,9 +197,7 @@ def _write_completion_marker(client, bucket: str, marker_key: str, checkpoint_na
 
     Stores without conditional-write support answer ``NotImplemented``:
     degrade to the unconditional write (today's behavior) with a loud
-    warning rather than failing every deploy on such a store. Stores
-    that silently ignore ``IfNoneMatch`` are caught by the follow-up
-    enforcement probe (``_verify_conditional_write_enforced``).
+    warning rather than failing every deploy on such a store.
     """
     try:
         client.put_object(Bucket=bucket, Key=marker_key, Body=b"", IfNoneMatch="*")
@@ -301,7 +219,6 @@ def _write_completion_marker(client, bucket: str, marker_key: str, checkpoint_na
             client.put_object(Bucket=bucket, Key=marker_key, Body=b"")
             return
         raise
-    _verify_conditional_write_enforced(client, bucket, marker_key)
 
 
 def upload_checkpoint(

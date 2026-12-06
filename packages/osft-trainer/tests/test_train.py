@@ -1,7 +1,11 @@
 """End-to-end training on a tiny CPU model (torch + transformers required —
 skipped when the heavy ``train`` dependency group is not installed).
 
-Installs the heavy runtime with: uv sync --group train
+The skip is intentional: the runtime comes from the heavy ``train``
+dependency group (``uv sync --group train``), which ``make test`` never
+installs. These tests still run in CI — the ``osft-trainer-torch-tests``
+job in ``.github/workflows/pr-checks.yml`` syncs the group and runs
+pytest on CPU-only tiny models.
 """
 
 import json
@@ -9,8 +13,16 @@ from pathlib import Path
 
 import pytest
 
-torch = pytest.importorskip("torch")
-transformers = pytest.importorskip("transformers")
+torch = pytest.importorskip(
+    "torch",
+    reason="torch is in the heavy 'train' dependency group; run in CI's "
+    "osft-trainer-torch-tests job, or locally with: uv sync --group train",
+)
+transformers = pytest.importorskip(
+    "transformers",
+    reason="transformers is in the heavy 'train' dependency group; run in CI's "
+    "osft-trainer-torch-tests job, or locally with: uv sync --group train",
+)
 
 from noka_osft.checkpoint_store import CheckpointUploadError, UploadResult  # noqa: E402
 from noka_osft.config import TrainConfig  # noqa: E402
