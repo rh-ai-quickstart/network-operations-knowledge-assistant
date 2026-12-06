@@ -95,9 +95,17 @@ apply_credentials() {
 	fi
 }
 # Applied BEFORE the upgrade (post-upgrade hooks and the eval Job need
-# them) and again AFTER: an old release may still own a chart-managed
-# copy from the previous --set flow, which this upgrade deletes — the
-# second apply restores it (a one-time migration; a no-op afterwards).
+# them) and again AFTER (and on upgrade failure): an old release may
+# still own a chart-managed copy from the previous --set flow, which
+# this upgrade deletes — helm's deletion is stored-manifest-diff based,
+# so the pre-upgrade apply cannot prevent it; the post-upgrade apply
+# restores it. One-time migration caveat: during that single upgrading
+# run the deletion lands before the re-apply, so the post-upgrade hooks
+# and the eval Job of THAT run may briefly see the Secret missing
+# (workloads read it with optional: true -> anonymous access). Default
+# models and datasets are ungated, so only gated-content users are
+# affected, on that single run. Afterwards the out-of-band copy is the
+# only one and every apply here is a no-op refresh.
 apply_credentials
 
 # Clear the credential values from the release: the upgrade uses
@@ -153,6 +161,10 @@ Check:   oc get -n $NAMESPACE job/$job
 Logs:    oc logs -n $NAMESPACE job/$job
 Cleanup: oc delete -n $NAMESPACE job/$job
 EOF
+	# A failed upgrade may already have deleted a chart-managed copy of
+	# the Secrets (see apply_credentials above) — re-apply so the
+	# out-of-band copies survive the failure instead of staying deleted.
+	apply_credentials
 	exit 1
 fi
 

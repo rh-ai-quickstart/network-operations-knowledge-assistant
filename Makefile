@@ -506,9 +506,16 @@ helm-template: helm-dep
 		|| { echo "helm-template FAILED: sdg-teacher missing container securityContext"; exit 1; }; \
 	echo "$$SDG_JOB" | grep -q 'runAsNonRoot: true' \
 		|| { echo "helm-template FAILED: sdg Job missing container securityContext"; exit 1; }; \
-	# The teacher deliberately carries NO helm-revision annotation (see
-	# sdg-teacher.yaml): every upgrade — including unrelated ones like
-	# `make evals-in-cluster` — must not recycle the ~60GB 2-GPU teacher.
+	# The teacher deliberately carries NO helm-revision annotation (see \
+	# sdg-teacher.yaml): every upgrade — including unrelated ones like \
+	# `make evals-in-cluster` — must not recycle the ~60GB 2-GPU teacher. \
+	# The trailing backslashes keep these comment lines inside the same \
+	# shell as the SDG_TEACHER assignment — without them make splits the \
+	# recipe at each newline and the guard below greps an unset variable \
+	# (the exact hazard the NOTE above helm-env-wiring-guard documents). \
+	# The comment in sdg-teacher.yaml is a non-rendered {{/* */}} block, \
+	# so the rendered manifest carries no literal noka.io/helm-revision \
+	# string for this grep to false-fail on. \
 	if echo "$$SDG_TEACHER" | grep -q 'noka.io/helm-revision'; then \
 		echo "helm-template FAILED: sdg-teacher still rolls on every helm upgrade (helm-revision annotation present)"; exit 1; fi; \
 	echo "gpu+sdg render verified (teacher /dev/shm Memory mount + nodeSelector + securityContext + no upgrade-recycle annotation, sdg Job HOME/HF_HOME + securityContext)"
@@ -689,10 +696,16 @@ helm-env-wiring-guard:
 # manifest is piped to `oc apply -f -` over stdin. Workloads read the
 # Secret through an optional: true secretKeyRef (noka.hfTokenEnv) — no
 # Secret = anonymous HuggingFace access.
+# The namespace is created if missing: `deploy` runs this recipe BEFORE
+# `helm upgrade --create-namespace`, so on a first deploy to a fresh
+# namespace with a token in .env the oc apply would otherwise fail with
+# "namespaces ... not found" and abort the deploy.
 
 ## hf-token-secret: create/update the hf-token Secret from $HF_TOKEN
 hf-token-secret:
 	@if [ -n "$$HF_TOKEN" ]; then \
+		oc get namespace "$(NAMESPACE)" >/dev/null 2>&1 \
+			|| oc create namespace "$(NAMESPACE)"; \
 		printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: hf-token\n  namespace: %s\ntype: Opaque\nstringData:\n  HF_TOKEN: "%s"\n' \
 			'$(NAMESPACE)' "$$HF_TOKEN" | oc apply -f -; \
 	else \
@@ -701,7 +714,11 @@ hf-token-secret:
 
 ## deploy: install/upgrade the release (helm-only cluster install entry
 ## point; oc additionally manages the hf-token Secret — see
-## hf-token-secret — because Helm must never carry the credential).
+## hf-token-secret — because Helm must never carry the credential). The
+## Secret is re-applied after the upgrade AND on upgrade failure: the
+## first upgrade off the old --set flow deletes the chart-managed copy
+## helm still owns (manifest-diff deletion; the pre-upgrade apply cannot
+## prevent it), and a failed upgrade must not leave it deleted.
 ## Injects the ogx-run-config checksum (see
 ## scripts/ogx-run-config-checksum.sh) as an ogx-ai pod annotation so
 ## run-config changes roll the OGX pods (the subchart has no rollout hook
@@ -716,11 +733,18 @@ deploy: helm-dep
 	else \
 		echo "ogx-ai disabled — no ogx-run-config in the render, skipping rollout checksum"; \
 	fi; \
+	# A failed upgrade may already have deleted a chart-managed hf-token \
+	# Secret (one-time migration off the pre-APPENG-7180 --set flow: helm \
+	# deletes on stored-manifest diff, so the pre-upgrade apply cannot \
+	# prevent it) — re-apply so the out-of-band copy survives the failure. \
 	helm upgrade --install $(HELM_RELEASE) chart/ \
 		--namespace $(NAMESPACE) $(CREATE_NAMESPACE) \
 		--timeout $(HELM_TIMEOUT) \
 		$(HELM_VALUE_FLAGS) \
-		$$OGX_SET
+		$$OGX_SET || { \
+		$(MAKE) --no-print-directory hf-token-secret; \
+		echo "deploy FAILED: helm upgrade error (hf-token Secret re-applied)"; \
+		exit 1; }
 	@$(MAKE) --no-print-directory hf-token-secret
 	@$(MAKE) --no-print-directory deploy-notes
 

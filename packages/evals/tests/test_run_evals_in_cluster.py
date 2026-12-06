@@ -165,6 +165,27 @@ def test_job_failed_verdict_fails_the_gate(tmp_path):
     assert f"oc logs -n noka-test job/evals-{run_id}" in result.stdout
 
 
+def test_upgrade_failure_still_restores_credentials(tmp_path):
+    # A failed upgrade may already have deleted a chart-managed Secret
+    # copy (one-time migration off the --set flow — helm deletes on
+    # stored-manifest diff): the failure branch must re-apply the
+    # out-of-band copies before exiting, or the Secrets stay deleted
+    # with no release left to restore them.
+    result = run_wait_script(
+        tmp_path,
+        helm_exit=1,
+        hf_token="hf-test-token",
+        judge_api_key="judge-key-test",
+    )
+    assert result.returncode == 1
+    assert "helm upgrade failed" in result.stderr
+    applied = (tmp_path / "oc-apply.txt").read_text()
+    # Pre-upgrade apply + failure-branch re-apply: two of each Secret.
+    assert applied.count("name: hf-token") == 2
+    assert applied.count("name: eval-judge-key") == 2
+    assert 'HF_TOKEN: "hf-test-token"' in applied
+
+
 def test_credentials_travel_as_secrets_never_helm_args(tmp_path):
     # APPENG-7180 secrets hygiene: HF_TOKEN / EVAL_JUDGE_API_KEY must
     # reach the cluster as Kubernetes Secrets applied over stdin — never
