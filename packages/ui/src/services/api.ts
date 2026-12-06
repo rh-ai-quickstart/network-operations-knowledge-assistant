@@ -14,6 +14,8 @@ export interface Citation {
   file_id: string
   filename: string | null
   quote: string | null
+  /** Passage relevance score from OGX file_search results, when available. */
+  score: number | null
 }
 
 export interface SessionSummary {
@@ -79,7 +81,9 @@ export function fetchSessions(): Promise<SessionSummary[]> {
   return fetchJson<SessionSummary[]>("/api/sessions")
 }
 
-export function fetchSession(id: string): Promise<{ session_id: string; messages: StoredMessage[] }> {
+export function fetchSession(
+  id: string,
+): Promise<{ session_id: string; messages: StoredMessage[] }> {
   return fetchJson(`/api/sessions/${id}`)
 }
 

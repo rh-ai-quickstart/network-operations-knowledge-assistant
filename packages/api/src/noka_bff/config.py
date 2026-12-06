@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     # exceed the largest expected prompt. The CPU demo path (8k ctx) should
     # override lower via OGX_MAX_OUTPUT_TOKENS.
     ogx_max_output_tokens: int = 32768
+    # How long a name-resolved vector-store id stays cached. A re-seed
+    # recreates the store under a new vs_<uuid>; without expiry (or a 404
+    # invalidation on /search) the BFF would serve the stale id until a
+    # restart.
+    ogx_vector_store_ttl_seconds: float = 300.0
     model_timeout_seconds: float = 60.0
     chat_system_prompt: str = DEFAULT_SYSTEM_PROMPT
     # Services-status probes (GET /api/status); an empty URL skips the probe.
@@ -67,6 +72,11 @@ class Settings(BaseSettings):
     # matches the guardrails config's main model.
     guardrails_check_model: str = DEFAULT_GUARDRAILS_CHECK_MODEL
     status_timeout_seconds: float = 3.0
+    # Probes skip TLS verification by default: cluster-internal endpoints
+    # (e.g. the RHOAI MLflow at https://...:8443) serve self-signed
+    # certificates and the probe only checks reachability. Set
+    # STATUS_TLS_VERIFY=true when every probe URL presents a trusted CA.
+    status_tls_verify: bool = False
     cors_origins: str = DEFAULT_CORS_ORIGINS
     max_sessions: int = 100
     max_history_messages: int = 20

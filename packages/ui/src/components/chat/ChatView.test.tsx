@@ -63,7 +63,14 @@ describe("ChatView", () => {
         { type: "delta", text: "Check the transport path first." },
         {
           type: "citations",
-          citations: [{ file_id: "f1", filename: "bgp-flap-recovery.md", quote: "check the link" }],
+          citations: [
+            {
+              file_id: "f1",
+              filename: "bgp-flap-recovery.md",
+              quote: "check the link",
+              score: 0.87,
+            },
+          ],
         },
         { type: "done", model: "gpt-oss-20b", deps: { status: "ok" } },
       ]),

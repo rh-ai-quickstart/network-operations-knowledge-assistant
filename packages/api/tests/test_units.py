@@ -47,13 +47,163 @@ COMPLETED_RESPONSE = {
 def test_extract_citations_dedupes_and_ignores_other_annotation_types():
     citations = extract_citations(COMPLETED_RESPONSE)
     assert citations == [
-        {"file_id": "file-1", "filename": None, "quote": "quote A"},
-        {"file_id": "file-2", "filename": "bgp-flap-runbook.md", "quote": None},
+        {"file_id": "file-1", "filename": None, "quote": "quote A", "score": None},
+        {
+            "file_id": "file-2",
+            "filename": "bgp-flap-runbook.md",
+            "quote": None,
+            "score": None,
+        },
     ]
 
 
 def test_extract_citations_handles_empty_response():
     assert extract_citations({}) == []
+
+
+def test_extract_citations_merges_scores_and_quotes_from_file_search_results():
+    # Annotations mark what the model cited but omit the relevance score
+    # and usually the quote; both come from file_search_call.results
+    # (present because the request asks for them via "include").
+    response = {
+        "output": [
+            {
+                "type": "file_search_call",
+                "results": [
+                    {
+                        "file_id": "file-1",
+                        "filename": "ran/gnb#chunk-0003-1a2b3c4d.md",
+                        "score": 0.87,
+                        "text": "cell outage recovery procedure",
+                    }
+                ],
+            },
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {"type": "file_citation", "file_citation": {"file_id": "file-1"}}
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+
+    citations = extract_citations(response)
+
+    assert citations == [
+        {
+            "file_id": "file-1",
+            "filename": "ran/gnb.md",
+            "quote": "cell outage recovery procedure",
+            "score": 0.87,
+        }
+    ]
+
+
+def test_extract_citations_prefers_annotation_quote_and_filename_over_passage():
+    # The annotation's own quote/filename win; the passage fills only gaps.
+    response = {
+        "output": [
+            {
+                "type": "file_search_call",
+                "results": [
+                    {
+                        "file_id": "file-1",
+                        "filename": "ip-transport/bgp-flap-recovery.md",
+                        "score": 0.5,
+                        "text": "passage text",
+                    }
+                ],
+            },
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {
+                                "type": "file_citation",
+                                "file_citation": {
+                                    "file_id": "file-1",
+                                    "filename": "ran/gnb.md",
+                                    "quote": "annotation quote",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+
+    citations = extract_citations(response)
+
+    assert citations[0]["quote"] == "annotation quote"
+    assert citations[0]["filename"] == "ran/gnb.md"
+    assert citations[0]["score"] == 0.5
+
+
+def test_extract_citations_falls_back_to_annotation_file_id():
+    # OGX sometimes puts the id on the annotation itself; without the
+    # fallback both citations collapse to "" and dedupe onto each other.
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {
+                                "type": "file_citation",
+                                "file_citation": {"filename": "a.md"},
+                                "file_id": "file-a",
+                            },
+                            {
+                                "type": "file_citation",
+                                "file_citation": {"filename": "b.md"},
+                                "file_id": "file-b",
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    citations = extract_citations(response)
+
+    assert [citation["file_id"] for citation in citations] == ["file-a", "file-b"]
+
+
+def test_extract_citations_orders_by_marker_ids_when_they_match():
+    # Citations whose file_id matches a [n] anchor marker come first, in
+    # marker order, so card numbering matches the inline anchors.
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {"type": "file_citation", "file_citation": {"file_id": "file-1"}},
+                            {"type": "file_citation", "file_citation": {"file_id": "file-2"}},
+                            {"type": "file_citation", "file_citation": {"file_id": "file-3"}},
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    citations = extract_citations(response, marker_ids=["file-3", "file-1"])
+
+    assert [citation["file_id"] for citation in citations] == ["file-3", "file-1", "file-2"]
 
 
 def test_normalize_chunks_strips_chunk_suffix_from_document_name():

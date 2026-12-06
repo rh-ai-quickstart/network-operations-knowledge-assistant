@@ -18,18 +18,22 @@ from noka_bff.routes import chat, health, moderations, retrieve, sessions, statu
 from noka_bff.services.guardrails_client import GuardrailsClient
 from noka_bff.services.ogx_client import OgxClient
 from noka_bff.services.sessions import SessionStore
+from noka_bff.services.status import create_status_client
 from noka_bff.version import __version__
 
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
-    # Close both httpx clients; try/finally so a failure closing one does
-    # not leak the other's pool.
+    # Close the shared httpx clients; try/finally so a failure closing one
+    # does not leak the others' pools.
     try:
         await app.state.ogx.aclose()
     finally:
-        await app.state.guardrails.aclose()
+        try:
+            await app.state.status_client.aclose()
+        finally:
+            await app.state.guardrails.aclose()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -47,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.ogx = OgxClient(settings)
     app.state.guardrails = GuardrailsClient(settings)
+    app.state.status_client = create_status_client(settings)
 
     app.add_middleware(
         CORSMiddleware,

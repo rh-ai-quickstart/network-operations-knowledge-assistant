@@ -6,6 +6,7 @@ pgvector or the embedding model directly.
 
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 
 import httpx
@@ -17,12 +18,18 @@ EVENT_ERROR = "error"
 SSE_DATA_PREFIX = "data: "
 SSE_DONE_SENTINEL = "data: [DONE]"
 FILE_SEARCH_TOOL_TYPE = "file_search"
+# Ask /v1/responses to return the retrieved passages (file_id, filename,
+# score, text) on the completed response — annotations alone omit the
+# relevance score and usually the quote.
+FILE_SEARCH_RESULTS_INCLUDE = "file_search_call.results"
 VECTOR_STORES_PATH = "/v1/vector_stores"
 VECTOR_STORE_LIST_PAGE_SIZE = 100
 UUID_MARKER_START = "<|"
 UUID_MARKER_LENGTH = len("<|00000000-0000-0000-0000-000000000000|>")
+# The captured id is the cited chunk's file_id — the model stamps it as a
+# <|uuid|> marker, and citation cards are ordered to match the anchors.
 UUID_MARKER_PATTERN = re.compile(
-    r"<\|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\|>", re.IGNORECASE
+    r"<\|(?P<file_id>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\|>", re.IGNORECASE
 )
 # Seeder-stamped filenames carry a chunk suffix
 # ("ran/gnb#chunk-0003-1a2b3c4d.md") — strip it so users see the source
@@ -39,6 +46,7 @@ class OgxClient:
         self._settings = settings
         self._client = httpx.AsyncClient(timeout=settings.model_timeout_seconds)
         self._resolved_store_id: str | None = None
+        self._resolved_at: float = 0.0
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -62,10 +70,15 @@ class OgxClient:
         the store with a fixed name, so the BFF looks it up. An explicit
         ``ogx_vector_store_id`` setting short-circuits the lookup. Returns
         None when the store is absent (seed job not finished yet).
+
+        The name→id mapping is cached for
+        ``ogx_vector_store_ttl_seconds``: a re-seed recreates the store
+        under a new id, and serving the stale id forever would break
+        retrieval until a BFF restart.
         """
         if self._settings.ogx_vector_store_id:
             return self._settings.ogx_vector_store_id
-        if self._resolved_store_id:
+        if self._resolved_store_id and not self._resolution_expired():
             return self._resolved_store_id
         params: dict = {"limit": VECTOR_STORE_LIST_PAGE_SIZE}
         while True:
@@ -78,11 +91,22 @@ class OgxClient:
             for store in page.get("data", []):
                 if store.get("name") == self._settings.ogx_vector_store_name:
                     self._resolved_store_id = store["id"]
+                    self._resolved_at = time.monotonic()
                     return self._resolved_store_id
             after = page.get("next_page")
             if not after or not page.get("has_more"):
                 return None
             params["after"] = after
+
+    def _resolution_expired(self) -> bool:
+        return (time.monotonic() - self._resolved_at) >= (
+            self._settings.ogx_vector_store_ttl_seconds
+        )
+
+    def _invalidate_resolved_store_id(self) -> None:
+        """Drop the cached id so the next use re-resolves it by name."""
+        self._resolved_store_id = None
+        self._resolved_at = 0.0
 
     async def vector_store_ready(self) -> bool:
         """True when the configured vector store exists and is reachable."""
@@ -108,6 +132,9 @@ class OgxClient:
                     "vector_store_ids": [vector_store_id],
                 }
             ]
+            # Without this the completed response carries only bare
+            # annotations — no passage scores, usually no quotes.
+            body["include"] = [FILE_SEARCH_RESULTS_INCLUDE]
         if self._settings.guardrails_enabled:
             # OGX moderates only requests that opt in via this flag; the
             # moderation endpoint itself is server-side config.
@@ -141,20 +168,25 @@ class OgxClient:
 
     async def _parse_sse(self, response: httpx.Response) -> AsyncIterator[dict]:
         pending_text = ""
+        # Cited file_id -> [n] anchor number, in order of first appearance.
+        # Per-stream state, so concurrent chats number anchors independently.
+        anchors: dict[str, int] = {}
         async for line in response.aiter_lines():
             if not line.startswith(SSE_DATA_PREFIX) or line == SSE_DONE_SENTINEL:
                 continue
             payload = json.loads(line[len(SSE_DATA_PREFIX) :])
             event_type = payload.get("type", "")
             if event_type == EVENT_OUTPUT_TEXT_DELTA:
-                text, pending_text = _filter_uuid_markers(pending_text + payload.get("delta", ""))
+                text, pending_text = _convert_uuid_markers(
+                    pending_text + payload.get("delta", ""), anchors
+                )
                 if text:
                     yield {"type": "delta", "text": text}
             elif event_type == EVENT_COMPLETED:
                 if pending_text:
                     yield {"type": "delta", "text": pending_text}
                     pending_text = ""
-                citations = extract_citations(payload.get("response", {}))
+                citations = extract_citations(payload.get("response", {}), list(anchors))
                 if citations:
                     yield {"type": "citations", "citations": citations}
             elif event_type == EVENT_RESPONSE_FAILED:
@@ -176,39 +208,85 @@ class OgxClient:
 
         Raises OgxUnavailableError when the store is not resolvable (seed
         job not finished) or OGX is unreachable — callers degrade gracefully.
+
+        A 404 means the cached store id went stale (the store was deleted
+        and re-created by a re-seed): the id is invalidated, re-resolved by
+        name, and the search retried once before failing.
         """
+        vector_store_id = await self._required_store_id()
+        response = await self._post_search(vector_store_id, query, top_k)
+        # An explicitly configured id cannot be re-resolved by name, so a
+        # 404 there fails straight through.
+        if response.status_code == httpx.codes.NOT_FOUND and not self._settings.ogx_vector_store_id:
+            self._invalidate_resolved_store_id()
+            vector_store_id = await self._required_store_id()
+            response = await self._post_search(vector_store_id, query, top_k)
+        if response.status_code != httpx.codes.OK:
+            raise OgxUnavailableError(f"OGX responded HTTP {response.status_code}")
+        return normalize_chunks(response.json().get("data", []))
+
+    async def _required_store_id(self) -> str:
         vector_store_id = await self.resolve_vector_store_id()
         if not vector_store_id:
             raise OgxUnavailableError(
                 f"vector store '{self._settings.ogx_vector_store_name}' not found"
             )
+        return vector_store_id
+
+    async def _post_search(self, vector_store_id: str, query: str, top_k: int) -> httpx.Response:
         body = {"query": query, "max_num_results": top_k}
         url = f"{self._vector_stores_url()}/{vector_store_id}/search"
         try:
-            response = await self._client.post(url, json=body, headers=self._headers())
+            return await self._client.post(url, json=body, headers=self._headers())
         except httpx.HTTPError as error:
             raise OgxUnavailableError(f"OGX unreachable: {error}") from error
-        if response.status_code != httpx.codes.OK:
-            raise OgxUnavailableError(f"OGX responded HTTP {response.status_code}")
-        return normalize_chunks(response.json().get("data", []))
 
 
-def _filter_uuid_markers(text: str) -> tuple[str, str]:
-    """Return visible text and a suffix that may complete in the next delta."""
-    # Find the suffix before stripping complete markers so text on either side
-    # of a removed marker cannot turn into a new marker across deltas.
+def _convert_uuid_markers(text: str, anchors: dict[str, int]) -> tuple[str, str]:
+    """Replace complete ``<|uuid|>`` markers with ``[n]`` anchors.
+
+    The model cites passages by stamping the retrieved chunk's file_id as
+    a ``<|uuid|>`` marker; converting (not stripping) them lets the UI
+    render inline reference anchors. Returns the visible text plus a
+    trailing suffix that may complete into a marker in the next delta
+    (markers can split across stream deltas).
+    """
+    # Find the suffix before substituting complete markers so text on
+    # either side of a marker cannot turn into a new marker across deltas.
     marker_start = text.rfind(UUID_MARKER_START[0])
     if marker_start != -1:
         suffix = text[marker_start:]
         if len(suffix) < UUID_MARKER_LENGTH and (
             UUID_MARKER_START.startswith(suffix) or suffix.startswith(UUID_MARKER_START)
         ):
-            return UUID_MARKER_PATTERN.sub("", text[:marker_start]), suffix
-    return UUID_MARKER_PATTERN.sub("", text), ""
+            return _substitute_anchors(text[:marker_start], anchors), suffix
+    return _substitute_anchors(text, anchors), ""
 
 
-def extract_citations(response: dict) -> list[dict]:
-    """Pull file_citation annotations out of a completed Responses payload."""
+def _substitute_anchors(text: str, anchors: dict[str, int]) -> str:
+    """Anchor numbers are keyed by the marker's inner file_id, 1-based."""
+
+    def to_anchor(match: re.Match) -> str:
+        file_id = match.group("file_id")
+        if file_id not in anchors:
+            anchors[file_id] = len(anchors) + 1
+        return f"[{anchors[file_id]}]"
+
+    return UUID_MARKER_PATTERN.sub(to_anchor, text)
+
+
+def extract_citations(response: dict, marker_ids: list[str] | None = None) -> list[dict]:
+    """Pull file_citation annotations out of a completed Responses payload.
+
+    Annotations mark what the model cited but usually omit the passage
+    quote and always omit the relevance score; both live on the
+    ``file_search_call.results`` entries (requested via ``include``),
+    keyed by the same per-chunk file_id, and are merged in when present.
+    ``marker_ids`` — the ``<|uuid|>`` markers in ``[n]`` anchor order —
+    reorders the citations so card numbering matches the inline anchors
+    whenever the ids line up.
+    """
+    passages = _passages_by_file_id(response)
     citations: list[dict] = []
     seen: set[tuple[str, str]] = set()
     for item in response.get("output", []):
@@ -219,20 +297,52 @@ def extract_citations(response: dict) -> list[dict]:
                 if annotation.get("type") != "file_citation":
                     continue
                 citation = _citation_from_annotation(annotation)
+                _merge_passage(citation, passages.get(citation["file_id"]))
                 key = (citation["file_id"], citation.get("quote") or "")
                 if key in seen:
                     continue
                 seen.add(key)
                 citations.append(citation)
+    if marker_ids:
+        marker_order = {file_id: index for index, file_id in enumerate(marker_ids)}
+        citations.sort(
+            key=lambda citation: marker_order.get(citation["file_id"], len(marker_order))
+        )
     return citations
+
+
+def _passages_by_file_id(response: dict) -> dict[str, dict]:
+    """Index file_search_call results by file_id (first result per file)."""
+    passages: dict[str, dict] = {}
+    for item in response.get("output", []):
+        if item.get("type") != "file_search_call":
+            continue
+        for result in item.get("results") or []:
+            file_id = result.get("file_id")
+            if file_id and file_id not in passages:
+                passages[file_id] = result
+    return passages
+
+
+def _merge_passage(citation: dict, passage: dict | None) -> None:
+    """Fill citation gaps (quote, score, filename) from the search result."""
+    if not passage:
+        return
+    citation["filename"] = citation["filename"] or _display_filename(passage.get("filename"))
+    citation["quote"] = citation["quote"] or passage.get("text")
+    citation["score"] = passage.get("score")
 
 
 def _citation_from_annotation(annotation: dict) -> dict:
     file_citation = annotation.get("file_citation", {})
     return {
-        "file_id": file_citation.get("file_id", ""),
+        # OGX puts the id on the annotation itself when the nested
+        # file_citation object omits it; without the fallback distinct
+        # citations collapse to "" and dedupe onto each other.
+        "file_id": file_citation.get("file_id") or annotation.get("file_id", ""),
         "filename": _display_filename(file_citation.get("filename") or annotation.get("filename")),
         "quote": file_citation.get("quote") or annotation.get("text"),
+        "score": None,
     }
 
 

@@ -62,8 +62,10 @@ def test_chat_streams_deltas_citations_and_done(client):
     assert events[0]["type"] == "session"
     assert events[0]["session_id"]
     deltas = [e for e in events if e["type"] == "delta"]
+    # The <|uuid|> marker becomes a [1] anchor; plain "<" and the
+    # non-uuid "<|example|>" pass through untouched.
     assert "".join(d["text"] for d in deltas) == (
-        "Check the BGP flap runbook. Use metric < 10. Keep <|example|>."
+        "Check the BGP flap runbook.[1] Use metric < 10. Keep <|example|>."
     )
     citations = [e for e in events if e["type"] == "citations"]
     assert citations[0]["citations"][0]["file_id"] == "file-1"
@@ -71,6 +73,110 @@ def test_chat_streams_deltas_citations_and_done(client):
     assert done["type"] == "done"
     assert done["model"] == "test-model"
     assert done["deps"] == {"status": "ok"}
+
+
+@respx.mock
+def test_chat_numbers_repeated_and_distinct_markers(client):
+    # Distinct markers get incrementing anchors; a repeated marker reuses
+    # its number.
+    body = "\n".join(
+        [
+            'data: {"type": "response.output_text.delta", "delta": "See '
+            "<|5e93c309-5b1a-447d-ac96-13eceb33d5be|> and "
+            "<|6f04d419-6c2b-558e-bd97-24fdf44e6ecf|> again "
+            "<|5e93c309-5b1a-447d-ac96-13eceb33d5be|>." + '"}',
+            "data: [DONE]",
+            "",
+        ]
+    )
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+
+    events = parse_sse(client.post("/api/chat", json={"message": "q"}).text)
+
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == "See [1] and [2] again [1]."
+
+
+@respx.mock
+def test_chat_citations_carry_scores_and_quotes(client):
+    # The request asks OGX to include file_search_call.results; the
+    # completed response then enriches citations with the passage score
+    # and quote, and orders them to match the [n] anchors (marker file_ids
+    # are the cited chunks' ids).
+    completed = json.dumps(
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {
+                        "type": "file_search_call",
+                        "results": [
+                            {
+                                "file_id": "5e93c309-5b1a-447d-ac96-13eceb33d5be",
+                                "filename": "ip-transport/bgp-flap-recovery.md",
+                                "score": 0.91,
+                                "text": "Dampen the flapping peer for 30 minutes.",
+                            },
+                            {
+                                "file_id": "6f04d419-6c2b-558e-bd97-24fdf44e6ecf",
+                                "filename": "ran/gnb#chunk-0003-1a2b3c4d.md",
+                                "score": 0.42,
+                                "text": "cell outage recovery procedure",
+                            },
+                        ],
+                    },
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "annotations": [
+                                    {
+                                        "type": "file_citation",
+                                        "file_citation": {
+                                            "file_id": "6f04d419-6c2b-558e-bd97-24fdf44e6ecf"
+                                        },
+                                    },
+                                    {
+                                        "type": "file_citation",
+                                        "file_citation": {
+                                            "file_id": "5e93c309-5b1a-447d-ac96-13eceb33d5be"
+                                        },
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                ]
+            },
+        }
+    )
+    body = "\n".join(
+        [
+            'data: {"type": "response.output_text.delta", "delta": "See '
+            "<|5e93c309-5b1a-447d-ac96-13eceb33d5be|> "
+            "<|6f04d419-6c2b-558e-bd97-24fdf44e6ecf|>." + '"}',
+            "data: [DONE]",
+            f"data: {completed}",
+            "",
+        ]
+    )
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+
+    events = parse_sse(client.post("/api/chat", json={"message": "q"}).text)
+
+    citations = [e for e in events if e["type"] == "citations"][0]["citations"]
+    # 5e93... is cited by the first marker ([1]), so it sorts first and
+    # the card numbering matches the inline anchors.
+    assert [c["file_id"] for c in citations] == [
+        "5e93c309-5b1a-447d-ac96-13eceb33d5be",
+        "6f04d419-6c2b-558e-bd97-24fdf44e6ecf",
+    ]
+    assert citations[0]["quote"] == "Dampen the flapping peer for 30 minutes."
+    assert citations[0]["score"] == 0.91
+    assert citations[1]["quote"] == "cell outage recovery procedure"
+    assert citations[1]["score"] == 0.42
+    assert citations[1]["filename"] == "ran/gnb.md"
 
 
 @respx.mock
@@ -173,6 +279,16 @@ def test_chat_request_sends_explicit_max_output_tokens(client):
     client.post("/api/chat", json={"message": "budget check"})
     sent_body = json.loads(route.calls.last.request.content)
     assert sent_body["max_output_tokens"] == 32768
+
+
+@respx.mock
+def test_chat_request_includes_file_search_results(client):
+    # Without the include flag the completed response carries only bare
+    # annotations — no passage scores, usually no quotes.
+    route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    client.post("/api/chat", json={"message": "citation check"})
+    sent_body = json.loads(route.calls.last.request.content)
+    assert sent_body["include"] == ["file_search_call.results"]
 
 
 @respx.mock

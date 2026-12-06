@@ -28,12 +28,24 @@ SERVICE_GUARDRAILS = "guardrails"
 # everything lives under the /mlflow static prefix, including /health.
 MLFLOW_HEALTH_PATH = "/mlflow/health"
 
-# TLS verification is relaxed for probes only: cluster-internal services use
-# self-signed certificates, and the probe just checks reachability.
-PROBE_TLS_VERIFY = False
 # A health endpoint answering 4xx is not healthy (wrong path or lost access).
 HTTP_UNHEALTHY_THRESHOLD = 400
 DETAIL_MAX_LENGTH = 120
+
+
+def create_status_client(settings) -> httpx.AsyncClient:
+    """Shared probe client for every /api/status call.
+
+    One connection pool instead of a client per request; TLS verification
+    follows ``status_tls_verify`` (off by default — cluster-internal
+    endpoints serve self-signed certificates and the probe only checks
+    reachability).
+    """
+    return httpx.AsyncClient(
+        timeout=settings.status_timeout_seconds,
+        verify=settings.status_tls_verify,
+        follow_redirects=True,
+    )
 
 
 def _entry(name: str, status: str, latency_ms: int | None = None, detail: str = "") -> dict:
@@ -87,27 +99,26 @@ async def _probe_guardrails(settings, guardrails) -> dict:
     return _entry(SERVICE_GUARDRAILS, STATUS_DOWN, latency_ms, f"canary check failed: {reason}")
 
 
-async def collect_status(settings, ogx, guardrails=None) -> dict:
-    """Probe every configured dependency in parallel and summarize."""
-    async with httpx.AsyncClient(
-        timeout=settings.status_timeout_seconds,
-        verify=PROBE_TLS_VERIFY,
-        follow_redirects=True,
-    ) as client:
-        ogx_health_url = f"{settings.ogx_base_url.rstrip('/')}/v1/health"
-        mlflow_health_url = (
-            f"{settings.mlflow_base_url.rstrip('/')}{MLFLOW_HEALTH_PATH}"
-            if settings.mlflow_base_url
-            else None
-        )
-        probes = await asyncio.gather(
-            probe_http(client, SERVICE_OGX, ogx_health_url),
-            probe_http(client, SERVICE_MODEL, settings.model_health_url),
-            probe_http(client, SERVICE_S4, settings.s4_health_url),
-            probe_http(client, SERVICE_MLFLOW, mlflow_health_url),
-            _probe_guardrails(settings, guardrails),
-            _probe_vector_store(ogx, settings.ogx_vector_store_name),
-        )
+async def collect_status(settings, ogx, guardrails, client) -> dict:
+    """Probe every configured dependency in parallel and summarize.
+
+    ``client`` is the app-lifetime shared probe client (see
+    ``create_status_client``) — the caller owns its lifecycle.
+    """
+    ogx_health_url = f"{settings.ogx_base_url.rstrip('/')}/v1/health"
+    mlflow_health_url = (
+        f"{settings.mlflow_base_url.rstrip('/')}{MLFLOW_HEALTH_PATH}"
+        if settings.mlflow_base_url
+        else None
+    )
+    probes = await asyncio.gather(
+        probe_http(client, SERVICE_OGX, ogx_health_url),
+        probe_http(client, SERVICE_MODEL, settings.model_health_url),
+        probe_http(client, SERVICE_S4, settings.s4_health_url),
+        probe_http(client, SERVICE_MLFLOW, mlflow_health_url),
+        _probe_guardrails(settings, guardrails),
+        _probe_vector_store(ogx, settings.ogx_vector_store_name),
+    )
     services = [_entry(SERVICE_BFF, STATUS_UP, detail="responding"), *probes]
     degraded = [service["name"] for service in services if service["status"] == STATUS_DOWN]
     return {

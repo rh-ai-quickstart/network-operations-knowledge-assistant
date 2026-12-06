@@ -263,3 +263,75 @@ def test_status_vector_store_down_when_not_seeded(client):
     vector_store = service_entry(body, "vector-store")
     assert vector_store["status"] == "down"
     assert "seed" in vector_store["detail"]
+
+
+@respx.mock
+def test_status_does_not_create_a_client_per_request(client, monkeypatch):
+    # The probe client is created once at app startup and shared; a new
+    # httpx.AsyncClient per /api/status call would churn connections.
+    import noka_bff.services.status as status_module
+
+    def fail(*args, **kwargs):
+        raise AssertionError("collect_status must not create its own client")
+
+    monkeypatch.setattr(status_module.httpx, "AsyncClient", fail)
+    mock_up(OGX_HEALTH_URL)
+    mock_up(MODEL_HEALTH_URL)
+    mock_up(S4_HEALTH_URL)
+
+    response = client.get("/api/status")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+@respx.mock
+def test_status_client_is_shared_across_requests_and_closed_on_shutdown():
+    # One connection pool for every /api/status call, closed when the app
+    # shuts down.
+    from unittest.mock import patch
+
+    import noka_bff
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import TEST_ENVIRONMENT
+
+    with patch.dict("os.environ", TEST_ENVIRONMENT, clear=False):
+        app = noka_bff.create_app()
+    with TestClient(app) as test_client:
+        mock_up(OGX_HEALTH_URL)
+        mock_up(MODEL_HEALTH_URL)
+        mock_up(S4_HEALTH_URL)
+        assert test_client.get("/api/status").status_code == 200
+        assert test_client.get("/api/status").status_code == 200
+    assert app.state.status_client.is_closed
+
+
+def test_create_status_client_propagates_tls_verification(monkeypatch):
+    from types import SimpleNamespace
+
+    import noka_bff.services.status as status_module
+    from noka_bff.services.status import create_status_client
+
+    captured: dict = {}
+
+    class RecordingAsyncClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(status_module.httpx, "AsyncClient", RecordingAsyncClient)
+
+    create_status_client(SimpleNamespace(status_timeout_seconds=5.0, status_tls_verify=True))
+    assert captured["verify"] is True
+
+    create_status_client(SimpleNamespace(status_timeout_seconds=5.0, status_tls_verify=False))
+    assert captured["verify"] is False
+
+
+def test_status_tls_verify_is_configurable_via_env():
+    from unittest.mock import patch
+
+    from noka_bff.config import Settings
+
+    with patch.dict("os.environ", {"STATUS_TLS_VERIFY": "true"}):
+        assert Settings().status_tls_verify is True
