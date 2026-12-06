@@ -43,6 +43,11 @@ sdg = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.11",
+    # Cross-package SDG→OSFT contract test (tests/test_sdg_osft_contract.py)
+    # parses the JSONL run_sdg writes with the real trainer sample loader.
+    # Core noka-osft-trainer deps are boto3 only (the heavy train group is
+    # not pulled in), so this stays a light dev-only addition.
+    "noka-osft-trainer",
 ]
 
 [build-system]
@@ -54,6 +59,9 @@ testpaths = ["tests"]
 
 [tool.uv]
 package = true
+
+[tool.uv.sources]
+noka-osft-trainer = { path = "../osft-trainer" }
 
 [tool.uv.build-backend]
 module-name = "bootstrap"

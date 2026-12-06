@@ -1635,6 +1635,7 @@ sdg = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "noka-osft-trainer" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -1656,8 +1657,31 @@ provides-extras = ["sdg"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "noka-osft-trainer", directory = "../osft-trainer" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.11" },
+]
+
+[[package]]
+name = "noka-osft-trainer"
+version = "0.1.0"
+source = { directory = "../osft-trainer" }
+dependencies = [
+    { name = "boto3" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "boto3", specifier = ">=1.35.2" }]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.0" },
+    { name = "ruff", specifier = ">=0.11" },
+]
+train = [
+    { name = "accelerate", specifier = ">=1.0" },
+    { name = "torch", specifier = ">=2.5" },
+    { name = "transformers", specifier = ">=4.56" },
 ]
 
 [[package]]

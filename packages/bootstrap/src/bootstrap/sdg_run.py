@@ -3,11 +3,17 @@
 Ports ``notebooks/sdg/knowledge_tuning.ipynb`` into a Job-runnable command:
 reads the FT dataset the seed job wrote (``sdg/ft_dataset.jsonl``), runs the
 four SDG Hub ``knowledge_infusion`` flows against the teacher model's
-OpenAI-compatible endpoint, and uploads the concatenated output to S4 as
+OpenAI-compatible endpoint, converts every generated row to OpenAI
+messages format, and uploads the concatenated output to S4 as
 ``sdg/sdg_output.jsonl`` — the same object the notebook produced by hand, so
 the OSFT fine-tuning step needs no manual notebook run (nothing else
 in-cluster reads it; the artifacts fetch deliberately does not download it,
-see ``artifacts.py``).
+see ``artifacts.py``). The mixing step is load-bearing: the raw flow rows
+carry ``{document, question, response}``, and the trainer's sample loader
+must never see that shape with a ``question`` it could silently drop
+(audit S-01) — the generated question becomes the user turn and the
+response the assistant turn, pinned by the cross-package contract test
+``tests/test_sdg_osft_contract.py``.
 
 The teacher endpoint is probed for health first (a freshly deployed vLLM
 server downloads its weights before serving), so this is safe to run as a
@@ -56,7 +62,9 @@ FLOW_NAMES = (
 # artifacts.py DEFAULT_ARTIFACTS.
 SDG_OUTPUT_S3_KEY = "sdg/sdg_output.jsonl"
 SDG_SNAPSHOT_PREFIX = "sdg/snapshots"
-REQUIRED_REUSE_COLUMNS = ("document", "question", "response")
+# The reuse path validates the same schema run_sdg writes: OpenAI messages
+# rows with a non-empty user and assistant turn (see _to_messages_row).
+REQUIRED_MESSAGE_ROLES = ("user", "assistant")
 # The sdg-teacher Service the chart renders (chart value sdg.teacherUrl).
 DEFAULT_TEACHER_API_BASE = "http://sdg-teacher:80/v1"
 TEACHER_API_BASE_ENV = "VLLM_API_BASE"
@@ -178,7 +186,7 @@ def run_sdg(
             f"with degenerate SDG output (blank {'/'.join(REQUIRED_GENERATED_COLUMNS)} "
             f"in: {', '.join(degenerate_flows)})"
         )
-    rows = [row for flow_rows in generated.values() for row in flow_rows]
+    rows = [_to_messages_row(row) for flow_rows in generated.values() for row in flow_rows]
     body = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
     client.put_object(Bucket=settings.bucket, Key=SDG_OUTPUT_S3_KEY, Body=body)
     logger.info(
@@ -206,13 +214,12 @@ def reuse_dataset(key: str, settings: S4Settings, client) -> str:
             row = json.loads(line)
         except json.JSONDecodeError as error:
             raise SdgError(f"{uri} line {line_number}: {error.msg}") from error
-        if (
-            not isinstance(row, dict)
-            or not all(_has_content(row, column) for column in REQUIRED_REUSE_COLUMNS)
-            or isinstance(row.get("messages"), list)
-        ):
+        if not isinstance(row, dict) or not _has_message_pair(row):
             raise SdgError(
-                f"{uri} line {line_number}: expected SDG document, question and response"
+                f"{uri} line {line_number}: expected OpenAI messages rows "
+                "(one user and one assistant turn with non-empty content) — "
+                "the schema run-sdg writes; raw {document, question, response} "
+                "rows are not trainable as-is"
             )
         count += 1
     if not count:
@@ -325,6 +332,46 @@ def _degenerate_row_count(flow_rows: list[dict]) -> int:
         for row in flow_rows
         if any(not _has_content(row, column) for column in REQUIRED_GENERATED_COLUMNS)
     )
+
+
+def _to_messages_row(row: dict) -> dict:
+    """One generated flow row as an OpenAI messages JSONL row.
+
+    The mixing step the SDG notebook never had: the generated question
+    becomes the user turn and the generated response the assistant turn.
+    Without it the trainer's legacy (document, response) fallback would
+    silently drop the question and train the student on raw document
+    chunks as user prompts (audit S-01). The document and the seed/icl
+    columns stay out — the trainer consumes only the messages array, and
+    keeping the schema minimal keeps the writer/reader contract testable.
+    """
+    return {
+        "messages": [
+            {"role": "user", "content": row["question"]},
+            {"role": "assistant", "content": row["response"]},
+        ]
+    }
+
+
+def _has_message_pair(row: dict) -> bool:
+    """A row carries non-empty user and assistant message content.
+
+    The reuse-path mirror of _to_messages_row: structural only (the
+    full parse — multi-turn rejection, blank-turn invariants — lives in
+    the trainer's noka_osft.samples, exercised by the cross-package
+    contract test).
+    """
+    messages = row.get("messages")
+    if not isinstance(messages, list):
+        return False
+    seen_roles = set()
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in REQUIRED_MESSAGE_ROLES:
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            seen_roles.add(message["role"])
+    return seen_roles == set(REQUIRED_MESSAGE_ROLES)
 
 
 def _has_content(row: dict, column: str) -> bool:

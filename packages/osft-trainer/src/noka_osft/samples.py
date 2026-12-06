@@ -1,13 +1,14 @@
 """SDG training data (JSONL) as chat samples.
 
-The trainer accepts the row shapes the fine-tuning chain can realistically
-produce today: OpenAI ``messages`` arrays (what SDG Hub flows that emit
-instruction/response pairs are normalized to), the classic SFT pairs
+The trainer accepts the row shapes the fine-tuning chain produces: OpenAI
+``messages`` arrays (what ``bootstrap run-sdg`` writes — the generated
+question as the user turn) and the classic SFT pairs
 (``instruction``/``response``, ``question``/``answer``,
-``prompt``/``completion``), and the knowledge-infusion shape
-(``document`` + generated ``response``) the ``sdg_output.jsonl`` rows use
-before any normalization step exists (GAP-11, SDG in-cluster, is still
-deferred — the notebook writes this shape).
+``question``/``response``, ``prompt``/``completion``). Anything else is a
+hard ``SampleError``: this loader used to silently fall back to
+``document``/``response``, dropping the generated question and training
+the student on raw document chunks as user prompts (audit S-01), so an
+unrecognized schema now fails the run instead of corrupting it.
 """
 
 import json
@@ -19,8 +20,8 @@ from dataclasses import dataclass
 PAIR_FIELDS = (
     ("instruction", "response"),
     ("question", "answer"),
+    ("question", "response"),
     ("prompt", "completion"),
-    ("document", "response"),
 )
 
 

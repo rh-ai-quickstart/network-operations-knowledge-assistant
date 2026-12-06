@@ -21,11 +21,28 @@ def test_question_answer_pairs():
     assert sample.assistant == "A."
 
 
-def test_knowledge_infusion_document_rows():
-    # The sdg_output.jsonl shape the SDG notebook writes.
-    sample = sample_from_row({"document": "Runbook text", "response": "Summary of it"})
-    assert sample.user == "Runbook text"
-    assert sample.assistant == "Summary of it"
+def test_question_response_pairs():
+    # The SDG-generated column pair (sdg_run converts it to messages before
+    # upload; accepted directly so a hand-staged dataset also trains Q→A).
+    sample = sample_from_row({"question": "Q?", "response": "A."})
+    assert sample.user == "Q?"
+    assert sample.assistant == "A."
+
+
+def test_document_response_rows_are_rejected():
+    # The legacy silent fallback (audit S-01): a raw knowledge-infusion row
+    # used to train the model on the document chunk as the user prompt with
+    # the generated question dropped. It must hard-fail instead.
+    with pytest.raises(SampleError, match="no known schema"):
+        sample_from_row({"document": "Runbook text", "response": "Summary of it"})
+
+
+def test_document_rows_with_question_still_prefer_the_question():
+    # Even when a row carries all three SDG columns, the (question,
+    # response) pair wins over any document-based interpretation.
+    sample = sample_from_row({"document": "Runbook text", "question": "Q?", "response": "A."})
+    assert sample.user == "Q?"
+    assert sample.assistant == "A."
 
 
 def test_messages_rows_keep_system_prompt():

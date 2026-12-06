@@ -89,15 +89,21 @@ def make_client(seed_rows: list[dict] | None = None) -> FakeS3Client:
 def fake_run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
     """Double of _run_flows: one generated row per seed row per flow.
 
-    Rows carry the generated columns the real flows output (question /
-    response), which run_sdg's content guard validates."""
+    Rows carry the shape the real flows output — the seed document next
+    to the generated question/response — which run_sdg's content guards
+    validate and the mixing step converts to messages rows."""
     assert teacher.models.probes >= 1  # the runner probed the teacher first
     flow_a = [
-        {"question": f"summarize {i}", "response": "summary"} for i, _ in enumerate(seed_rows)
+        {
+            "document": row["document"],
+            "question": f"summarize {i}",
+            "response": "summary",
+        }
+        for i, row in enumerate(seed_rows)
     ]
     return {
         "flow-a.yaml": flow_a,
-        "flow-b.yaml": [{"question": "qa", "response": "answer"}],
+        "flow-b.yaml": [{"document": "runbook body", "question": "qa", "response": "answer"}],
     }
 
 
@@ -115,8 +121,20 @@ def test_run_sdg_writes_concatenated_output_to_s4():
     output = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode("utf-8")
     rows = [json.loads(line) for line in output.splitlines()]
     assert len(rows) == len(SEED_ROWS) + 1
-    assert rows[0] == {"question": "summarize 0", "response": "summary"}
-    assert rows[-1] == {"question": "qa", "response": "answer"}
+    # OpenAI messages format: the generated question is the user turn (the
+    # mixing step — audit S-01; see tests/test_sdg_osft_contract.py).
+    assert rows[0] == {
+        "messages": [
+            {"role": "user", "content": "summarize 0"},
+            {"role": "assistant", "content": "summary"},
+        ]
+    }
+    assert rows[-1] == {
+        "messages": [
+            {"role": "user", "content": "qa"},
+            {"role": "assistant", "content": "answer"},
+        ]
+    }
 
 
 def test_run_sdg_raises_when_the_seed_dataset_is_missing():
@@ -612,7 +630,21 @@ def test_sdg_resumes_completed_batches_after_timeout(monkeypatch):
     assert counts == dict.fromkeys(sdg_run.FLOW_NAMES, 2)
 
 
-@pytest.mark.parametrize("body", [b"", b"invalid", b"null", b'{"document":"doc","question":"q"}'])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"invalid",
+        b"null",
+        b'{"document":"doc","question":"q"}',
+        # The legacy raw SDG shape: not trainable as-is (audit S-01).
+        b'{"document":"doc","question":"q","response":"a"}',
+        # Messages rows missing the assistant turn.
+        b'{"messages":[{"role":"user","content":"q"}]}',
+        # Messages rows with blank user content.
+        b'{"messages":[{"role":"user","content":"  "},{"role":"assistant","content":"a"}]}',
+    ],
+)
 def test_reuse_rejects_invalid_dataset_before_publishing(body):
     client = FakeS3Client()
     client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)] = body
@@ -621,11 +653,18 @@ def test_reuse_rejects_invalid_dataset_before_publishing(body):
     assert not client.put_calls
 
 
+def test_reuse_names_the_expected_schema_for_a_raw_sdg_dataset():
+    client = FakeS3Client()
+    client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)] = b'{"document":"doc","response":"a"}'
+    with pytest.raises(SdgError, match="run-sdg writes"):
+        reuse_dataset(SDG_OUTPUT_S3_KEY, make_settings(), client)
+
+
 def test_reuse_validates_and_passes_the_exact_snapshot_to_training(tmp_path, monkeypatch):
     from bootstrap import sdg_run
 
     client = FakeS3Client()
-    body = b'{"document":"doc","question":"q","response":"a"}'
+    body = b'{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"}]}'
     client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)] = body
     monkeypatch.setenv("S4_BUCKET", BUCKET)
     monkeypatch.setattr(sdg_run, "s4_client", lambda _settings: client)
