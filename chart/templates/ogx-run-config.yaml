@@ -1,4 +1,19 @@
 {{- if index .Values "ogx-ai" "enabled" }}
+{{- /* Embedding provider guards: a typo'd provider would render the chart
+       with no embedding server (OGX registration still passes — the
+       routing table swallows provider listing errors), and a non-positive
+       dimension would reach the seed job as a pgvector column width. */}}
+{{- if not (has .Values.embedding.provider (list "inline" "vllm")) }}
+{{- fail (printf "embedding.provider must be \"inline\" or \"vllm\", got %q" .Values.embedding.provider) }}
+{{- end }}
+{{- /* toString normalizes the scalar's source (YAML ints arrive as
+       float64, --set ints as int64, --set-string as string): the regex
+       accepts exactly a positive decimal integer, no sign, exponent,
+       fraction, or unit suffix. */}}
+{{- if not (mustRegexMatch "^[1-9][0-9]*$" (toString .Values.embedding.dimension)) }}
+{{- fail (printf "embedding.dimension must be a positive integer, got %v" .Values.embedding.dimension) }}
+{{- end }}
+{{- $embeddingProviderId := include "noka.embeddingProviderId" . }}
 {{- /* Render-time model-swap guard: ogx-ai.models.noka-llm.url cannot be
        templated by this chart (the subchart probes the raw value in its
        wait-for-models init container, and a stale URL hangs the OGX pod
@@ -88,8 +103,25 @@ data:
           max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
           tls_verify: false
       {{- end }}
+      {{- if eq .Values.embedding.provider "vllm" }}
+      # Embedding provider (embedding.provider: vllm): the chart's vLLM
+      # `--runner pooling` Deployment (embedding-vllm.yaml), reached over
+      # its OpenAI-compatible /v1/embeddings API. Registered statically
+      # below, so OGX starts and validates while the server is still
+      # downloading weights (provider listing errors are swallowed by the
+      # routing table; the seed job retries until the server is up).
+      - provider_id: embedding-vllm
+        provider_type: remote::vllm
+        config:
+          base_url: {{ printf "http://%s:80/v1" (include "noka.serviceName" (dict "root" . "name" "embedding-vllm")) }}
+          api_token: fake
+          tls_verify: false
+      {{- else }}
+      # Embedding provider (default): the inline sentence-transformers
+      # provider — the model (embedding.modelId) loads in-process on CPU.
       - provider_id: sentence-transformers
         provider_type: inline::sentence-transformers
+      {{- end }}
       vector_io:
       - provider_id: pgvector
         provider_type: remote::pgvector
@@ -182,6 +214,17 @@ data:
         model_id: {{ .Values.serving.modelId }}
         provider_id: noka-llm
         model_type: llm
+      # Static embedding registration: the provider's own list_models()
+      # is not consulted for validation (the inline provider hardcodes
+      # nomic; the remote provider is unreachable while downloading), so
+      # the configured model must be registered explicitly — OGX's
+      # startup check on vector_stores.default_embedding_model resolves
+      # against this table.
+      - metadata:
+          embedding_dimension: {{ .Values.embedding.dimension }}
+        model_id: {{ .Values.embedding.modelId }}
+        provider_id: {{ $embeddingProviderId }}
+        model_type: embedding
       {{- if .Values.pipelines.enabled }}
       - metadata: {}
         model_id: {{ .Values.osft.baseModel | default .Values.serving.modelId | quote }}
@@ -202,6 +245,6 @@ data:
     vector_stores:
       default_provider_id: pgvector
       default_embedding_model:
-        provider_id: sentence-transformers
+        provider_id: {{ $embeddingProviderId }}
         model_id: {{ .Values.embedding.modelId }}
 {{- end }}

@@ -95,6 +95,15 @@ registered_resources:
       model_id: ${env.NOKA_MODEL_ID:=openai/gpt-oss-20b}
       provider_id: noka-llm
       model_type: llm
+    - metadata: {}
+      # Embedding model (packaged default: the GSMA OTel small model,
+      # matching chart/values.yaml embedding.modelId). Registered
+      # explicitly: the inline sentence-transformers provider's own
+      # list_models() hardcodes nomic, but startup validates
+      # vector_stores.default_embedding_model against the merged table.
+      model_id: farbodtavakkoli/OTel-Embedding-109M
+      provider_id: sentence-transformers
+      model_type: embedding
   vector_dbs: []
   datasets: []
   scoring_fns: []
@@ -108,4 +117,4 @@ vector_stores:
   default_provider_id: pgvector
   default_embedding_model:
     provider_id: sentence-transformers
-    model_id: nomic-ai/nomic-embed-text-v1.5
+    model_id: farbodtavakkoli/OTel-Embedding-109M

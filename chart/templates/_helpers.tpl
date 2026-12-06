@@ -115,6 +115,22 @@ initContainers:
 {{- .Values.serving.cpu.modelPath | default (printf "/artifacts/models/%s.gguf" (include "noka.modelName" .)) -}}
 {{- end -}}
 
+{{/* OGX provider_id hosting the embedding model: the inline
+      sentence-transformers provider by default, the chart's vLLM
+      pooling Deployment (embedding-vllm.yaml) when embedding.provider
+      is "vllm". The full OGX identifier is
+      "<noka.embeddingProviderId>/<embedding.modelId>" everywhere
+      (run-config registration, default_embedding_model, seed job env,
+      pipeline compile) so the provider swap renames all of them in one
+      render. */}}
+{{- define "noka.embeddingProviderId" -}}
+{{- if eq .Values.embedding.provider "vllm" -}}
+embedding-vllm
+{{- else -}}
+sentence-transformers
+{{- end -}}
+{{- end -}}
+
 {{/* S4 client env (endpoint, bucket, credentials) shared by the jobs
       and the OSFT TrainJob. */}}
 {{- define "noka.s4Env" -}}

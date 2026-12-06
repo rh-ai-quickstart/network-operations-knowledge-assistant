@@ -272,7 +272,7 @@ spec:
             - name: EVAL_EMBEDDING_API_URL
               value: http://ogx-ai:8321/v1
             - name: EVAL_EMBEDDING_MODEL
-              value: sentence-transformers/nomic-ai/nomic-embed-text-v1.5
+              value: sentence-transformers/farbodtavakkoli/OTel-Embedding-109M
             - name: LM_EVAL_CMD
               value: lm_eval
             - name: HF_HOME

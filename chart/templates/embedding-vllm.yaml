@@ -1,0 +1,152 @@
+{{- if and (index .Values "ogx-ai" "enabled") (eq .Values.embedding.provider "vllm") }}
+# vLLM pooling server for the embedding model (embedding.provider: vllm):
+# a plain Deployment + Service with a dedicated RWO PVC, deliberately NOT
+# an llm-service model — the subchart renders servingRuntime.volumes into
+# every per-device ServingRuntime, so a second predictor would mount the
+# same RWO model-cache PVC and deadlock on Multi-Attach. OGX reaches it
+# through its remote::vllm provider (OpenAI-compatible /v1/embeddings,
+# see ogx-run-config.yaml).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: embedding-vllm-cache
+  annotations:
+    # Kept on uninstall: re-downloading embedding weights would slow the
+    # next deploy's seed job.
+    helm.sh/resource-policy: keep
+  labels:
+    app: embedding-vllm
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.embedding.vllm.cacheSize }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: embedding-vllm
+  labels:
+    app: embedding-vllm
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+spec:
+  replicas: 1
+  # Recreate: single replica on an RWO PVC — a rolling update deadlocks
+  # on Multi-Attach whenever the new pod schedules on a different node.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: embedding-vllm
+  template:
+    metadata:
+      labels:
+        app: embedding-vllm
+      annotations:
+        # Forces a rollout on every helm upgrade (see bff.yaml).
+        noka.io/helm-revision: {{ .Release.Revision | quote }}
+    spec:
+      containers:
+        - name: vllm
+          image: {{ .Values.embedding.vllm.image | quote }}
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          # --model, --served-model-name, --runner pooling, and the OGX
+          # registration all render from embedding.modelId, so they cannot
+          # drift apart. The router passes the bare HF repo id
+          # (provider_resource_id), matched by --served-model-name.
+          args:
+            - --model
+            - {{ .Values.embedding.modelId | quote }}
+            - --served-model-name
+            - {{ .Values.embedding.modelId | quote }}
+            # Pooling (embedding) mode, not generation.
+            - --runner
+            - pooling
+            # Rendered here, not from embedding.vllm.args: vLLM defaults
+            # to port 8000 while the Service and probes below say 8080.
+            - --port
+            - "8080"
+            {{- range .Values.embedding.vllm.args }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            # Non-root HOME=/ is read-only: vLLM paths that write to
+            # ~/.cache crash-loop the pod before any weights download.
+            - name: HOME
+              value: /model-cache
+            - name: HF_HOME
+              value: /model-cache
+            {{- with .Values.serving.hfToken }}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: HF_TOKEN
+            {{- end }}
+          # vLLM binds its HTTP listener only after engine init, so
+          # /health fails for the whole weights download — the
+          # startupProbe gates liveness so the kubelet does not
+          # restart-loop the pod mid-download. Embedding weights are far
+          # smaller than the LLM paths (~1GB vs ~60GB): 15 min suffices.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 15
+            failureThreshold: 60 # 15 min: first start downloads the weights
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 15
+            failureThreshold: 4
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 30
+            failureThreshold: 20 # ~10 min of failures once serving
+          volumeMounts:
+            - name: model-cache
+              mountPath: /model-cache
+            - name: shm
+              mountPath: /dev/shm
+          resources:
+            {{- toYaml .Values.embedding.vllm.resources | nindent 12 }}
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: embedding-vllm-cache
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.embedding.vllm.shmSize }}
+      {{- with .Values.embedding.vllm.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.embedding.vllm.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "noka.serviceName" (dict "root" . "name" "embedding-vllm") }}
+  labels:
+    app: embedding-vllm
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 8080
+      protocol: TCP
+      name: http
+  selector:
+    app: embedding-vllm
+{{- end }}

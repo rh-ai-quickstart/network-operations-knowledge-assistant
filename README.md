@@ -48,7 +48,7 @@ flowchart TB
   User([User]) -->|HTTP| Route["OpenShift Route"]
   Route -->|HTTP| UI["Chat UI — React 19 + TypeScript + Vite, inline file_citation sources"]
   UI -->|"REST /api/chat"| BFF["Chatbot BFF — FastAPI, graceful degradation"]
-  BFF -->|"Responses API /v1/responses + file_search"| OGX{{"RAG Orchestration — OGX, OTel-Embedding-109M inline"}}
+  BFF -->|"Responses API /v1/responses + file_search"| OGX{{"RAG Orchestration — OGX, OTel-Embedding-109M inline (default)"}}
   OGX -->|"vector_io provider binding, content + embedding + metadata rows"| VEC{{"Vector Store — PostgreSQL + pgvector"}}
 
   BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| CPUSERV["Generation Serving CPU — vLLM CPU ServingRuntime + KServe, GPT OSS 20B"]
@@ -203,6 +203,18 @@ The chart deploys its own model — OpenAI's open-weights **GPT-OSS 20B** (MXFP4
 - **CPU dev flag** (`SERVING_DEVICE=cpu-dev`): the self-serve llama.cpp stack serving the pre-converted GGUF checkpoint, for quick iteration on clusters without the OpenShift AI serving operators (and for the local compose stack); never used for real serving.
 
 GPT-OSS 20B is ungated, so no HuggingFace token is required to download it. Model connectivity is verified after deployment by the included Helm test (part of `make verify-deploy`).
+
+#### Embedding model
+
+The RAG embedding model is configurable via the chart's `embedding.*` values. The default is the small GSMA **OTel-Embedding-109M** (768-dim), loaded inline by OGX's embedded sentence-transformers provider on CPU — no extra workload. To swap models, set `embedding.modelId` plus the matching `embedding.dimension`; because pgvector stores fixed-width vectors, an existing store cannot be re-embedded or re-dimensioned — point `bff.ogxVectorStoreName` at a fresh name and let the seed job rebuild it.
+
+For embedding models too large for inline CPU serving, set `embedding.provider: vllm` (optionally with a larger `embedding.modelId`, e.g. `farbodtavakkoli/OTel-Embedding-600M` at dimension 1024):
+
+```bash
+make deploy HELM_SET="--set embedding.provider=vllm --set-string embedding.modelId=farbodtavakkoli/OTel-Embedding-600M --set embedding.dimension=1024"
+```
+
+This renders a dedicated vLLM `--runner pooling` Deployment (GPU) that OGX calls over the OpenAI-compatible embeddings API; the CPU inline default needs no GPU.
 
 #### Guardrails (optional chat moderation)
 
@@ -363,7 +375,7 @@ Expect the promoted URI and the selector `isvc.gpt-oss-20b-tuned-predictor`. Kee
 |-----------|-------|------|
 | Chat UI | `noka-ui` (React 19 + Vite) | Chat surface, streams SSE replies, renders inline `file_citation` sources |
 | Chatbot BFF | `noka-bff` (FastAPI) | `/api/chat` proxy, session handling, graceful degradation if a dependency is down |
-| RAG orchestration | `odh-ogx-core` (OGX) | Responses API with `file_search`, inline embedding model, vector-store binding |
+| RAG orchestration | `odh-ogx-core` (OGX) | Responses API with `file_search`, configurable embedding model (inline sentence-transformers on CPU by default; optional vLLM pooling server for larger models), vector-store binding |
 | Vector store | PostgreSQL + pgvector | Content, embedding, and metadata rows for the corpus |
 | Generation (GPU) | vLLM + KServe | Full-fidelity serving of GPT-OSS 20B |
 | Generation (CPU) | vLLM CPU + KServe | Operator-managed serving of GPT-OSS 20B on GPU-less clusters |
@@ -398,6 +410,7 @@ User-facing configuration lives in `.env` (see `.env.example`) and is picked up 
 | `S4_ACCESS_KEY` / `S4_SECRET_KEY` | bootstrap/seed | Object-store credentials |
 | `S4_BUCKET` | bootstrap/seed | Bucket for corpus and artifacts (default `noka-artifacts`) |
 | `OGX_WAIT_SECONDS` | seed | Seconds to wait for OGX health before seeding (chart: `corpus.ogxWaitSeconds`, default 900) |
+| `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` | seed | Vector-store embedding model and output dimension (set in-cluster by Helm from the chart's `embedding.*` values; override only for local seed runs, and note an existing store cannot be re-embedded) |
 | `MLFLOW_TRACKING_URI` | jobs | Platform MLflow tracking URL (in-cluster, set by Helm) |
 | `HELM_SET` | Makefile | Extra `helm` flags for the deploy (e.g. `--set serving.cpu.modelUrl=...` to seed the registry on a fresh cluster) |
 | `MODEL_PATH` / `MODEL_URL` | llama-server | GGUF location on the shared volume, or download URL when absent |

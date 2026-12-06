@@ -49,7 +49,7 @@ GUARDRAILS_SVC_NAME := $(if $(filter true,$(PREFIXED_SERVICE_NAMES)),$(HELM_RELE
 # greps reject in a prefixed parent-chart render. Both separator forms of
 # noka.rewriteServiceUrls' contract: "http://<svc>:" (with port) and
 # "http://<svc>/" (port-less).
-BARE_SERVICE_URL_PATTERN := http://bff:\|http://bff/\|http://llama-server:\|http://llama-server/\|http://guardrails:\|http://guardrails/\|http://sdg-teacher:\|http://sdg-teacher/
+BARE_SERVICE_URL_PATTERN := http://bff:\|http://bff/\|http://llama-server:\|http://llama-server/\|http://guardrails:\|http://guardrails/\|http://sdg-teacher:\|http://sdg-teacher/\|http://embedding-vllm:\|http://embedding-vllm/
 # cpu = vLLM CPU + KServe (chart default); gpu = -f chart/values-gpu.yaml;
 # cpu-dev = self-serve llama.cpp (-f chart/values-dev.yaml, no operators).
 SERVING_DEVICE ?= cpu
@@ -322,6 +322,7 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set corpus.gsma.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set osft.enabled=true > /dev/null
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set embedding.provider=vllm > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set mlflow.rbac.create=false --set evals.job.enabled=true --set evals.job.runId=ci > /dev/null
@@ -430,6 +431,57 @@ helm-template: helm-dep
 	echo "$$CPU_DEV_SWAP" | grep -q "/artifacts/models/test-model.gguf" \
 		|| { echo "helm-template FAILED: cpu-dev GGUF path does not follow serving.modelId"; exit 1; }; \
 	echo "cpu-dev swapped-model render verified (derived GGUF path follows serving.modelId)"
+	# Embedding provider plumbing: the default (inline) render registers
+	# the OTel model under sentence-transformers with its dimension, wires
+	# the same identifier into the seed job, and renders NO embedding-vllm
+	# workload; the vllm render swaps the OGX provider registration, the
+	# seed identifier, and renders the pooling Deployment whose
+	# --runner/--served-model-name follow embedding.modelId.
+	@set -e; \
+	EMBED_INLINE="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE))"; \
+	echo "$$EMBED_INLINE" | grep -q 'model_id: farbodtavakkoli/OTel-Embedding-109M' \
+		|| { echo "helm-template FAILED: default embedding model not in the ogx run-config"; exit 1; }; \
+	echo "$$EMBED_INLINE" | grep -q 'provider_id: sentence-transformers' \
+		|| { echo "helm-template FAILED: inline default must register the embedding under sentence-transformers"; exit 1; }; \
+	echo "$$EMBED_INLINE" | grep -q 'model_type: embedding' \
+		|| { echo "helm-template FAILED: embedding model not registered with model_type embedding"; exit 1; }; \
+	echo "$$EMBED_INLINE" | grep -q 'embedding_dimension: 768' \
+		|| { echo "helm-template FAILED: embedding registration missing the dimension metadata"; exit 1; }; \
+	echo "$$EMBED_INLINE" | grep -q 'sentence-transformers/farbodtavakkoli/OTel-Embedding-109M' \
+		|| { echo "helm-template FAILED: seed job EMBEDDING_MODEL not derived from the embedding values"; exit 1; }; \
+	if echo "$$EMBED_INLINE" | grep -q 'app: embedding-vllm'; then \
+		echo "helm-template FAILED: embedding-vllm workload rendered while embedding.provider is inline"; exit 1; fi; \
+	EMBED_VLLM_CFG="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set embedding.provider=vllm \
+		--set-string embedding.modelId=farbodtavakkoli/OTel-Embedding-600M --set embedding.dimension=1024 \
+		-s templates/ogx-run-config.yaml -s templates/seed.yaml)"; \
+	echo "$$EMBED_VLLM_CFG" | grep -q 'provider_id: embedding-vllm' \
+		|| { echo "helm-template FAILED: vllm render must register the embedding under embedding-vllm"; exit 1; }; \
+	echo "$$EMBED_VLLM_CFG" | grep -q 'base_url: http://embedding-vllm:80/v1' \
+		|| { echo "helm-template FAILED: vllm render must point OGX at the embedding-vllm Service"; exit 1; }; \
+	echo "$$EMBED_VLLM_CFG" | grep -q 'embedding_dimension: 1024' \
+		|| { echo "helm-template FAILED: embedding dimension does not follow embedding.dimension"; exit 1; }; \
+	echo "$$EMBED_VLLM_CFG" | grep -q 'embedding-vllm/farbodtavakkoli/OTel-Embedding-600M' \
+		|| { echo "helm-template FAILED: seed job EMBEDDING_MODEL not provider-prefixed on the vllm path"; exit 1; }; \
+	if echo "$$EMBED_VLLM_CFG" | grep -q 'inline::sentence-transformers'; then \
+		echo "helm-template FAILED: inline embedding provider rendered while embedding.provider is vllm"; exit 1; fi; \
+	EMBED_VLLM_SVC="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set embedding.provider=vllm \
+		--set-string embedding.modelId=farbodtavakkoli/OTel-Embedding-600M --set embedding.dimension=1024 \
+		-s templates/embedding-vllm.yaml)"; \
+	echo "$$EMBED_VLLM_SVC" | grep -A1 -- '- --runner' | grep -q 'pooling' \
+		|| { echo "helm-template FAILED: embedding-vllm not started with --runner pooling"; exit 1; }; \
+	echo "$$EMBED_VLLM_SVC" | grep -A1 -- '- --served-model-name' | grep -q 'farbodtavakkoli/OTel-Embedding-600M' \
+		|| { echo "helm-template FAILED: embedding-vllm --served-model-name does not follow embedding.modelId"; exit 1; }; \
+	echo "embedding provider verified (inline default registers OTel-109M with no extra workload; vllm render swaps provider, seed identifier, and pooling Deployment)"
+	# Negative paths: a typo'd embedding.provider would render with no
+	# embedding server (OGX registration swallows provider listing
+	# errors), and a non-positive dimension would reach pgvector as a
+	# column width.
+	sh scripts/helm-reject.sh "embedding.provider must be" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set embedding.provider=tei
+	sh scripts/helm-reject.sh "embedding.dimension must be a positive integer" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set embedding.dimension=0
+	sh scripts/helm-reject.sh "embedding.dimension must be a positive integer" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set-string embedding.dimension=wide
 	# GPU+SDG render: the teacher needs a Memory-backed /dev/shm (NCCL
 	# TP=2 crashes on the 64 MiB default), the overlay's nodeSelector must
 	# reach the Deployment, and the sdg Job needs HOME/HF_HOME on /tmp for
@@ -469,10 +521,11 @@ helm-template: helm-dep
 		--set guardrails.enabled=true --set pipelines.enabled=true \
 		--set sdg.enabled=true --set sdg.teacher.enabled=true \
 		--set evals.job.enabled=true --set evals.job.runId=ci \
+		--set embedding.provider=vllm \
 		--set global.prefixedServiceNames=true \
 		--set "ogx-ai.models.noka-llm.url=http://$(HELM_RELEASE)-llama-server:8080/v1")"; \
 	PARENT="$$(printf '%s\n' "$$PREFIXED" | awk '/^# Source: .*\/charts\// { in_doc = 0; next } /^# Source: .*\/templates\// { in_doc = 1 } in_doc')"; \
-	for svc in bff ui llama-server guardrails sdg-teacher; do \
+	for svc in bff ui llama-server guardrails sdg-teacher embedding-vllm; do \
 		echo "$$PARENT" | grep -q "name: $(HELM_RELEASE)-$$svc" \
 			|| { echo "helm-template FAILED: Service $$svc not release-prefixed"; exit 1; }; \
 	done; \
@@ -488,6 +541,8 @@ helm-template: helm-dep
 		|| { echo "helm-template FAILED: OGX moderation endpoint not release-prefixed"; exit 1; }; \
 	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-sdg-teacher:80/v1"' \
 		|| { echo "helm-template FAILED: SDG job teacher URL not release-prefixed"; exit 1; }; \
+	echo "$$PARENT" | grep -q 'base_url: http://$(HELM_RELEASE)-embedding-vllm:80/v1' \
+		|| { echo "helm-template FAILED: OGX embedding provider URL not release-prefixed"; exit 1; }; \
 	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-llama-server:8080"' \
 		|| { echo "helm-template FAILED: eval-job MODEL_URL not release-prefixed"; exit 1; }; \
 	echo "$$PARENT" | grep -q '"http://$(HELM_RELEASE)-llama-server:8080/v1"' \
@@ -508,7 +563,7 @@ helm-template: helm-dep
 	if ! helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set global.prefixedServiceNames=true \
 		--set "ogx-ai.models.noka-llm.url=http://$(HELM_RELEASE)-llama-server:8080/v1" >/dev/null 2>&1; then \
 		echo "helm-template FAILED: prefixed cpu-dev with the ogx-ai.models.noka-llm.url override must render"; exit 1; fi; \
-	echo "prefixed service names verified (full assertion set on cpu-dev: services + ui nginx + bff envs + ogx config + sdg job + eval-job envs + pipeline manifest + cpu-dev ogx-ai url guard; bare-name negative grep on cpu-dev and gpu+sdg)"
+	echo "prefixed service names verified (full assertion set on cpu-dev: services + ui nginx + bff envs + ogx config (llm + embedding) + sdg job + eval-job envs + pipeline manifest + cpu-dev ogx-ai url guard; bare-name negative grep on cpu-dev and gpu+sdg)"
 	$(MAKE) --no-print-directory helm-env-wiring-guard
 
 # ── .env → Helm wiring guard ─────────────────────────────────────────

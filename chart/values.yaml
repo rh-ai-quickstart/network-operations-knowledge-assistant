@@ -417,15 +417,60 @@ pgvector:
     password: rag_password
     dbname: rag_blueprint
 
-# ─── Embedding model (inline sentence-transformers) ──────────────
+# ─── Embedding model ────────────────────────────────────────────
 # The OGX run-config's embedding model and the seed job's vector-store
 # embedding both resolve from here. dimension must match the model's output
 # (pgvector stores fixed-width vectors; an existing store cannot be
 # re-dimensioned). Changing these does NOT re-embed an existing store —
 # set bff.ogxVectorStoreName to a fresh name and re-seed.
 embedding:
-  modelId: nomic-ai/nomic-embed-text-v1.5
+  # -- "inline" (default): OGX loads the model via its embedded
+  # sentence-transformers provider on CPU, no extra Deployment. "vllm":
+  # the chart renders a dedicated vLLM `--runner pooling` Deployment
+  # (embedding.vllm.* below) and OGX calls it over the OpenAI-compatible
+  # /v1/embeddings API — the path for models too large for inline CPU.
+  provider: inline
+  # -- HF repo id of the embedding model. Default is the small GSMA OTel
+  # embedding model, loaded inline on CPU (~109M params). The OGX
+  # identifier is "<provider>/<modelId>" (see the noka.embeddingProviderId
+  # helper) — "sentence-transformers/<modelId>" when inline,
+  # "embedding-vllm/<modelId>" when vllm.
+  modelId: farbodtavakkoli/OTel-Embedding-109M
+  # -- Output dimension of the model (109M: 768; 600M: 1024).
   dimension: 768
+  # -- vLLM pooling server for the "vllm" provider (inert while provider
+  # is "inline"). Modeled on sdg.teacher: a standalone Deployment with a
+  # dedicated RWO PVC, not an llm-service model (Multi-Attach deadlock).
+  vllm:
+    # -- Same vLLM server version as the other chart vLLM Deployments.
+    image: vllm/vllm-openai:v0.11.1
+    # -- Weight-cache PVC size; sized for the 600M-class GPU default.
+    cacheSize: 10Gi
+    # -- vLLM args after --model/--runner pooling/--served-model-name
+    # (rendered from embedding.modelId).
+    args:
+      - --max-model-len
+      - "8192"
+      - --gpu-memory-utilization
+      - "0.9"
+      # HF snapshot lands on the persistent cache PVC.
+      - --download-dir
+      - /model-cache
+    # GPU envelope; single-card (pooling needs no tensor parallelism).
+    resources:
+      limits:
+        cpu: "8"
+        memory: 24Gi
+        nvidia.com/gpu: "1"
+      requests:
+        cpu: "4"
+        memory: 12Gi
+        nvidia.com/gpu: "1"
+    # Cluster-specific taint keys; set them via HELM_SET / an overlay.
+    tolerations: []
+    nodeSelector: {}
+    # -- Memory-backed /dev/shm size for the pooling engine.
+    shmSize: 1Gi
 
 # ─── Subchart: ogx-ai ───────────────────────────────────────────
 ogx-ai:

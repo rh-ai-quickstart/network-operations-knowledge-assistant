@@ -52,7 +52,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_OGX_BASE_URL = "http://ogx-ai:8321"
 DEFAULT_VECTOR_STORE_NAME = "noc-corpus"
 DEFAULT_PROVIDER_ID = "pgvector"
-DEFAULT_EMBEDDING_MODEL = "sentence-transformers/nomic-ai/nomic-embed-text-v1.5"
+# GSMA OTel embedding model (small, ungated), loaded inline on CPU by
+# OGX's sentence-transformers provider. Kept in sync with the chart's
+# embedding.modelId — the store-drift guard below ties the two together.
+DEFAULT_EMBEDDING_MODEL = "sentence-transformers/farbodtavakkoli/OTel-Embedding-109M"
 EMBEDDING_DIMENSION = 768
 FILE_COMPLETED = "completed"
 FILE_FAILED = "failed"

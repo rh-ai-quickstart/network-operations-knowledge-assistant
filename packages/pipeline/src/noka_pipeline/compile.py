@@ -117,6 +117,27 @@ def pipeline_name_from_values(values: dict) -> str:
     return (values.get("pipelines") or {}).get("pipelineName") or PIPELINE_NAME
 
 
+# OGX provider_id hosting the embedding model per embedding.provider —
+# mirrors the chart's noka.embeddingProviderId helper, so the baked
+# EVAL_EMBEDDING_MODEL env cannot drift from the run-config's registered
+# identifier. Absent provider means "inline" (synthetic/minimal values
+# files need not carry the key).
+EMBEDDING_PROVIDER_PREFIXES = {"inline": "sentence-transformers", "vllm": "embedding-vllm"}
+
+
+def _embedding_model(values: dict) -> str:
+    """The OGX embedding identifier ``<provider_id>/<model_id>``."""
+    embedding = values["embedding"]
+    provider = embedding.get("provider") or "inline"
+    prefix = EMBEDDING_PROVIDER_PREFIXES.get(provider)
+    if prefix is None:
+        raise SystemExit(
+            f"embedding.provider must be one of {sorted(EMBEDDING_PROVIDER_PREFIXES)},"
+            f" got {provider!r}"
+        )
+    return f"{prefix}/{embedding['modelId']}"
+
+
 # Unknown keys are typos that must fail loudly, not fall back to defaults.
 TIMEOUT_KEYS = {
     "sdgSeconds": "sdg",
@@ -279,7 +300,7 @@ def config_from_values(values: dict) -> PipelineConfig:
         mlflow_tracking_uri=values["mlflow"]["trackingUrl"],
         mlflow_workspace=NAMESPACE_PLACEHOLDER,
         mlflow_experiment=values["evals"]["job"]["experimentName"],
-        embedding_model=f"sentence-transformers/{values['embedding']['modelId']}",
+        embedding_model=_embedding_model(values),
         ragas_judge_url=judge_url,
         ragas_judge_model=judge_model,
         vector_store_name=values["bff"]["ogxVectorStoreName"],

@@ -99,7 +99,7 @@ def test_seed_uploads_docling_chunks_and_writes_ft_dataset(tmp_path):
     # No-env path: the store is created with the pinned defaults, asserted
     # as literals so changing them (and the chart embedding.* values they
     # must match) is a conscious act.
-    assert store["embedding_model"] == "sentence-transformers/nomic-ai/nomic-embed-text-v1.5"
+    assert store["embedding_model"] == "sentence-transformers/farbodtavakkoli/OTel-Embedding-109M"
     assert store["embedding_dimension"] == 768
 
     # The FT dataset (same single parse) lands in S4 with the SDG columns.

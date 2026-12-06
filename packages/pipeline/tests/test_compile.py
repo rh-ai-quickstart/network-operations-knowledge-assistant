@@ -119,6 +119,28 @@ def test_config_from_real_chart_values(values):
     assert config.judge_refusal_threshold == "0.9"
 
 
+def test_embedding_model_follows_the_provider():
+    """The baked EVAL_EMBEDDING_MODEL is the OGX identifier
+    "<provider_id>/<model_id>", mirroring the chart's
+    noka.embeddingProviderId helper — the vllm provider registers the
+    model under embedding-vllm, and an absent provider (synthetic
+    minimal values) means inline."""
+    assert config_from_values(minimal_values()).embedding_model == (
+        "sentence-transformers/org/test-embed"
+    )
+    vllm = config_from_values(
+        minimal_values(embedding={"provider": "vllm", "modelId": "org/gpu-embed"})
+    )
+    assert vllm.embedding_model == "embedding-vllm/org/gpu-embed"
+
+
+def test_unknown_embedding_provider_fails_loudly():
+    """A typo'd embedding.provider must fail at compile time, not bake
+    an identifier OGX cannot resolve."""
+    with pytest.raises(SystemExit, match="embedding.provider"):
+        config_from_values(minimal_values(embedding={"provider": "vvllm"}))
+
+
 def test_config_follows_pipelines_knob_overrides():
     """pipelines.pipelineName/timeouts/evalEndpointsWaitSeconds and the
     judge thresholds are per-deployment knobs — a values override flows

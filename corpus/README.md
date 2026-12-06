@@ -95,6 +95,7 @@ each dataset card before shipping derived artifacts).
 - the seed job (`python -m bootstrap seed-corpus`, chart `seed.yaml`)
   parses every markdown object under `corpus/` and `documents/` once
   with Docling, embeds the HybridChunker chunks into the OGX
-  vector store (`nomic-embed-text-v1.5`, 768-dim pgvector), and writes
+  vector store (`OTel-Embedding-109M` by default — see the chart's
+  `embedding.*` values —, 768-dim pgvector), and writes
   the HierarchicalChunker output to S4 as the SDG FT dataset
   (`sdg/ft_dataset.jsonl`).
