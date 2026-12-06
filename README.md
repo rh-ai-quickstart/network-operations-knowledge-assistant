@@ -388,7 +388,7 @@ Post-install jobs (bootstrap, seed, model-sync) are Helm hooks that short-circui
 
 ### Environment variables
 
-User-facing configuration lives in `.env` (see `.env.example`) and is picked up by the Makefile and the containers:
+User-facing configuration lives in `.env` (see `.env.example`). The Makefile loads it automatically: deploy-target variables are wired through to Helm, and the BFF variables below are exported into `make dev-api`'s process environment (the BFF reads the process environment, not the file — `make bff-env-wiring-guard` asserts this wiring). Containers do not read `.env`: in-cluster the chart sets their environment from its own values, and the local compose stack has its own env block (`compose.yml`):
 
 | Variable | Component | Purpose |
 |----------|-----------|---------|

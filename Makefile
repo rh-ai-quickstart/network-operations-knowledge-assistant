@@ -129,7 +129,7 @@ APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-evals
 # path-filtered build-osft-images / push-osft-images contract.
 OSFT_IMAGES := noka-osft-trainer
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft containers-push-osft clean helm-dep helm-lint helm-template helm-env-wiring-guard helm-guard-render deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images build-osft-images push-osft-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster pipelines-compile pipeline-run
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui bff-env-wiring-guard containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft containers-push-osft clean helm-dep helm-lint helm-template helm-env-wiring-guard helm-guard-render deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images build-osft-images push-osft-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster pipelines-compile pipeline-run
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -173,9 +173,47 @@ test:
 	done
 	pnpm test
 
+# ── .env → dev-api (BFF) wiring ──────────────────────────────────────
+# packages/api's pydantic Settings reads the process environment only,
+# so BFF variables set in .env must be exported for `make dev-api` to
+# see them (pre-#70 the README had users source .env manually). Same
+# target-specific-export pattern as evals-in-cluster. Each export is
+# guarded on a non-empty value: a variable left unset (or empty) in .env
+# must stay unset in the environment — pydantic treats an empty-string
+# env var as an explicit override, and MODEL_TIMEOUT_SECONDS= fails
+# Settings validation outright.
+ifneq ($(strip $(OGX_BASE_URL)),)
+dev-api: private export OGX_BASE_URL := $(OGX_BASE_URL)
+endif
+ifneq ($(strip $(OGX_MODEL)),)
+dev-api: private export OGX_MODEL := $(OGX_MODEL)
+endif
+ifneq ($(strip $(OGX_VECTOR_STORE_NAME)),)
+dev-api: private export OGX_VECTOR_STORE_NAME := $(OGX_VECTOR_STORE_NAME)
+endif
+ifneq ($(strip $(OGX_VECTOR_STORE_ID)),)
+dev-api: private export OGX_VECTOR_STORE_ID := $(OGX_VECTOR_STORE_ID)
+endif
+ifneq ($(strip $(OGX_VECTOR_STORE_TTL_SECONDS)),)
+dev-api: private export OGX_VECTOR_STORE_TTL_SECONDS := $(OGX_VECTOR_STORE_TTL_SECONDS)
+endif
+ifneq ($(strip $(OGX_API_KEY)),)
+dev-api: private export OGX_API_KEY := $(OGX_API_KEY)
+endif
+ifneq ($(strip $(MODEL_TIMEOUT_SECONDS)),)
+dev-api: private export MODEL_TIMEOUT_SECONDS := $(MODEL_TIMEOUT_SECONDS)
+endif
+ifneq ($(strip $(CORS_ORIGINS)),)
+dev-api: private export CORS_ORIGINS := $(CORS_ORIGINS)
+endif
+
+# The command dev-api runs inside packages/api; bff-env-wiring-guard
+# swaps it for an environment dump to assert the export path above.
+BFF_DEV_CMD ?= uv run uvicorn noka_bff:app --reload --host 0.0.0.0 --port 8000
+
 ## dev-api: run the BFF locally (http://localhost:8000)
 dev-api:
-	cd packages/api && uv run uvicorn noka_bff:app --reload --host 0.0.0.0 --port 8000
+	cd packages/api && $(BFF_DEV_CMD)
 
 ## dev-ui: run the chat UI dev server (http://localhost:5173)
 dev-ui:
@@ -641,6 +679,7 @@ helm-template: helm-dep
 		echo "helm-template FAILED: prefixed cpu-dev with the ogx-ai.models.noka-llm.url override must render"; exit 1; fi; \
 	echo "prefixed service names verified (full assertion set on cpu-dev: services + ui nginx + bff envs + ogx config (llm + embedding) + sdg job + eval-job envs + pipeline manifest + cpu-dev ogx-ai url guard; bare-name negative grep on cpu-dev and gpu+sdg)"
 	$(MAKE) --no-print-directory helm-env-wiring-guard
+	$(MAKE) --no-print-directory bff-env-wiring-guard
 
 # ── .env → Helm wiring guard ─────────────────────────────────────────
 # Renders through the real HELM_VALUE_FLAGS with a synthesized env file
@@ -703,6 +742,43 @@ helm-env-wiring-guard:
 	if echo "$$NEGATIVE" | grep -q 'name: GSMA_SOURCES'; then \
 		echo "helm-template FAILED: GSMA env rendered with no GSMA_ENABLED=true set"; exit 1; fi; \
 	echo "env wiring verified (HF_TOKEN stays out of helm and reaches the cluster as the out-of-band hf-token Secret; MODEL_URL/GSMA_*/OGX_WAIT_SECONDS/IMAGE_REGISTRY/NAMESPACE from .env reach their Helm values; unset stays unset)"
+
+# ── .env → dev-api (BFF) wiring guard ────────────────────────────────
+# Runs `make dev-api` with a synthesized env file (ENV_FILE override on
+# a sub-make) and the recipe command swapped for an environment dump,
+# then asserts the BFF variables set only in the env file reach the
+# process — the same -include/target-specific-export path dev-api takes,
+# so the wiring cannot silently regress. env -u: the developer's shell
+# (or a manually sourced .env) otherwise leaks the variables into the
+# sub-make and the unset-stays-unset assertions would false-fire.
+
+## bff-env-wiring-guard: assert .env BFF variables reach make dev-api's
+## process environment (and unset/empty ones stay unset).
+bff-env-wiring-guard:
+	@set -e; \
+	GUARD_ENV=$$(mktemp); \
+	trap 'rm -f "$$GUARD_ENV"' EXIT; \
+	printf 'OGX_BASE_URL=http://bff-env-guard:8321\nOGX_MODEL=env-guard-model\nOGX_VECTOR_STORE_NAME=env-guard-store\nOGX_VECTOR_STORE_ID=\nMODEL_TIMEOUT_SECONDS=91\nCORS_ORIGINS=http://env-guard.example\n' > "$$GUARD_ENV"; \
+	DUMP_CMD='env | grep -E "^(OGX_BASE_URL|OGX_MODEL|OGX_VECTOR_STORE_NAME|OGX_VECTOR_STORE_ID|OGX_VECTOR_STORE_TTL_SECONDS|OGX_API_KEY|MODEL_TIMEOUT_SECONDS|CORS_ORIGINS)=" || true'; \
+	DUMP="$$( env -u OGX_BASE_URL -u OGX_MODEL -u OGX_VECTOR_STORE_NAME -u OGX_VECTOR_STORE_ID -u OGX_VECTOR_STORE_TTL_SECONDS -u OGX_API_KEY -u MODEL_TIMEOUT_SECONDS -u CORS_ORIGINS \
+		$(MAKE) --no-print-directory dev-api ENV_FILE="$$GUARD_ENV" BFF_DEV_CMD="$$DUMP_CMD" )"; \
+	echo "$$DUMP" | grep -q '^OGX_BASE_URL=http://bff-env-guard:8321$$' \
+		|| { echo "dev-api FAILED: OGX_BASE_URL set only in .env does not reach the BFF process"; exit 1; }; \
+	echo "$$DUMP" | grep -q '^OGX_MODEL=env-guard-model$$' \
+		|| { echo "dev-api FAILED: OGX_MODEL set only in .env does not reach the BFF process"; exit 1; }; \
+	echo "$$DUMP" | grep -q '^OGX_VECTOR_STORE_NAME=env-guard-store$$' \
+		|| { echo "dev-api FAILED: OGX_VECTOR_STORE_NAME set only in .env does not reach the BFF process"; exit 1; }; \
+	echo "$$DUMP" | grep -q '^MODEL_TIMEOUT_SECONDS=91$$' \
+		|| { echo "dev-api FAILED: MODEL_TIMEOUT_SECONDS set only in .env does not reach the BFF process"; exit 1; }; \
+	echo "$$DUMP" | grep -q '^CORS_ORIGINS=http://env-guard.example$$' \
+		|| { echo "dev-api FAILED: CORS_ORIGINS set only in .env does not reach the BFF process"; exit 1; }; \
+	if echo "$$DUMP" | grep -q '^OGX_VECTOR_STORE_ID='; then \
+		echo "dev-api FAILED: an empty-valued .env variable must stay unset (pydantic reads an empty string as an explicit override)"; exit 1; fi; \
+	NEG="$$( env -u OGX_BASE_URL -u OGX_MODEL -u OGX_VECTOR_STORE_NAME -u OGX_VECTOR_STORE_ID -u OGX_VECTOR_STORE_TTL_SECONDS -u OGX_API_KEY -u MODEL_TIMEOUT_SECONDS -u CORS_ORIGINS \
+		$(MAKE) --no-print-directory dev-api ENV_FILE=/dev/null BFF_DEV_CMD="$$DUMP_CMD" )"; \
+	if echo "$$NEG" | grep -q -E '^(OGX_BASE_URL|OGX_MODEL|OGX_VECTOR_STORE_NAME|OGX_VECTOR_STORE_ID|OGX_VECTOR_STORE_TTL_SECONDS|OGX_API_KEY|MODEL_TIMEOUT_SECONDS|CORS_ORIGINS)='; then \
+		echo "dev-api FAILED: BFF variables export with nothing set in .env"; exit 1; fi; \
+	echo "dev-api env wiring verified (OGX_BASE_URL/OGX_MODEL/OGX_VECTOR_STORE_NAME/MODEL_TIMEOUT_SECONDS/CORS_ORIGINS from .env reach the BFF process; unset and empty stay unset)"
 
 # Create/update the hf-token Secret from $$HF_TOKEN without the value
 # ever reaching a process command line: the token is passed as a printf
