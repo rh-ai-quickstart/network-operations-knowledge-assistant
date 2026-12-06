@@ -18,6 +18,7 @@ against the content MD5 before each put.
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +49,15 @@ TCC_SPLIT = "train"
 ROWS_API_URL = "https://datasets-server.huggingface.co/rows"
 ROWS_PAGE_SIZE = 100
 REQUEST_TIMEOUT_SECONDS = 60
+# The rows API rate-limits bursts (harder when unauthenticated); retry
+# HTTP 429 with exponential backoff (1, 2, 4, ... seconds) before
+# giving up, so a seed job paging a dataset survives a throttle window.
+HTTP_TOO_MANY_REQUESTS = 429
+ROWS_MAX_ATTEMPTS = 6
+ROWS_BACKOFF_BASE_SECONDS = 1.0
+# Doc ids are a single S3-key segment under corpus/<source>/; the full
+# mirror directory path below the root is joined with this separator.
+DOC_ID_PATH_SEPARATOR = "__"
 
 
 class GsmaFetchError(Exception):
@@ -117,27 +127,99 @@ def parse_manifest(manifest: bytes) -> list[str]:
     return sorted(paths)
 
 
+def sanitize_doc_id(document_id: str) -> str:
+    """Doc ids are a single S3-key segment under ``corpus/<source>/``.
+
+    A ``/`` would nest the object and break the flat
+    ``<source>/<doc-id>.md`` corpus layout. Identifiers that still
+    collide after sanitization (``a/b`` vs ``a_b``) are rejected by the
+    duplicate guard in ``_store_documents``.
+    """
+    return document_id.replace("/", "_")
+
+
 def doc_id(marked_path: str) -> str:
-    """Document id from a marked path (``marked/EN/en_x/raw.md`` -> ``en_x``)."""
-    return Path(marked_path).parent.name
+    """Path-aware document id from a marked path.
+
+    ``marked/EN/en_x/raw.md`` -> ``EN__en_x``: the whole directory path
+    below the mirror root, not just the leaf, so documents sharing a
+    leaf folder name no longer collide — the leaf-only id made
+    ``marked/EN/en_x`` and ``marked/FR/en_x`` the same document, and
+    the second silently overwrote the first.
+    """
+    parts = Path(marked_path).parts
+    if len(parts) < 3 or parts[-1] != RAW_MD_FILENAME:
+        raise GsmaFetchError(
+            f"marked path {marked_path!r} is not <mirror-root>/<dir>/{RAW_MD_FILENAME}"
+        )
+    return DOC_ID_PATH_SEPARATOR.join(parts[1:-1])
 
 
-def tcc_rows(limit: int, session=None) -> list[dict]:
-    """Up to ``limit`` Telco-Common-Corpus rows from the datasets-server API."""
+def _auth_headers(token: str | None) -> dict[str, str] | None:
+    """Bearer headers for the datasets-server API; None when unauthenticated."""
+    if not token:
+        return None
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _rows_get(session, params: dict, headers: dict | None, sleep):
+    """One rows-API GET, retrying HTTP 429 with exponential backoff."""
+    for attempt in range(1, ROWS_MAX_ATTEMPTS + 1):
+        response = session.get(
+            ROWS_API_URL,
+            params=params,
+            headers=headers,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        if response.status_code != HTTP_TOO_MANY_REQUESTS:
+            return response
+        if attempt == ROWS_MAX_ATTEMPTS:
+            break
+        delay = ROWS_BACKOFF_BASE_SECONDS * 2 ** (attempt - 1)
+        logger.warning(
+            "datasets-server rows API rate-limited (429) for %s; retry %d of %d in %.1fs",
+            TCC_DATASET_ID,
+            attempt,
+            ROWS_MAX_ATTEMPTS - 1,
+            delay,
+        )
+        sleep(delay)
+    raise GsmaFetchError(
+        f"datasets-server rows API kept returning 429 for {TCC_DATASET_ID} "
+        f"after {ROWS_MAX_ATTEMPTS} attempts"
+    )
+
+
+def tcc_rows(
+    limit: int,
+    session=None,
+    token: str | None = None,
+    sleep=time.sleep,
+) -> list[dict]:
+    """Up to ``limit`` Telco-Common-Corpus rows from the datasets-server API.
+
+    Sends an authenticated request when ``token`` (or, by default, the
+    ``HF_TOKEN`` environment variable) is set — authenticated requests
+    get a higher rate-limit budget on the datasets server.
+    """
+    if token is None:
+        token = os.environ.get("HF_TOKEN") or None
     session = session or requests
+    headers = _auth_headers(token)
     rows: list[dict] = []
     offset = 0
     while len(rows) < limit:
-        response = session.get(
-            ROWS_API_URL,
-            params={
+        response = _rows_get(
+            session,
+            {
                 "dataset": TCC_DATASET_ID,
                 "config": TCC_CONFIG,
                 "split": TCC_SPLIT,
                 "offset": offset,
                 "length": ROWS_PAGE_SIZE,
             },
-            timeout=REQUEST_TIMEOUT_SECONDS,
+            headers,
+            sleep,
         )
         if response.status_code != 200:
             raise GsmaFetchError(
@@ -265,7 +347,7 @@ def fetch_tcc(limit: int, client, bucket: str, session=None) -> dict[str, str]:
             raise GsmaFetchError(
                 f"Telco-Common-Corpus row is missing {error} (dataset schema drift?)"
             ) from error
-        documents.append((identifier, text.encode("utf-8")))
+        documents.append((sanitize_doc_id(identifier), text.encode("utf-8")))
     return _store_documents(client, bucket, TCC_SOURCE, documents)
 
 
@@ -279,7 +361,8 @@ def _store_documents(
             logger.warning("document %s/%s is empty (parses to zero chunks)", source, document_id)
         if f"{source}/{document_id}" in stored:
             # Same-key documents would silently overwrite each other
-            # (duplicate TCC identifiers or marked-dir basenames).
+            # (duplicate TCC identifiers, or identifiers that collide
+            # after sanitization).
             raise GsmaFetchError(
                 f"duplicate document id {document_id!r} in source {source!r}: "
                 f"both would be stored as {CORPUS_S3_PREFIX}/{source}/{document_id}.md"

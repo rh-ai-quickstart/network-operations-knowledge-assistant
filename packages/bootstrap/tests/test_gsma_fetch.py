@@ -2,11 +2,14 @@
 
 import pytest
 from bootstrap.gsma_fetch import (
+    ROWS_BACKOFF_BASE_SECONDS,
+    ROWS_MAX_ATTEMPTS,
     GsmaFetchError,
     HfHubReader,
     doc_id,
     fetch_gsma,
     parse_manifest,
+    sanitize_doc_id,
     tcc_rows,
 )
 from bootstrap.s4 import S4Settings
@@ -64,9 +67,17 @@ class FakeRowsSession:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
         self.calls: list[dict] = []
+        self.headers: list[dict | None] = []
 
-    def get(self, url: str, params: dict | None = None, timeout: int | None = None):
+    def get(
+        self,
+        url: str,
+        params: dict | None = None,
+        headers: dict | None = None,
+        timeout: int | None = None,
+    ):
         self.calls.append(dict(params or {}))
+        self.headers.append(headers)
         offset = params["offset"]
         page = self.rows[offset : offset + params["length"]]
         payload = {"rows": [{"row": row} for row in page], "num_rows_per_page": params["length"]}
@@ -88,8 +99,29 @@ def test_parse_manifest_keeps_ok_raw_md_sorted():
     ]
 
 
-def test_doc_id_is_the_marked_directory_name():
-    assert doc_id("marked/EN/en_300001v010501p/raw.md") == "en_300001v010501p"
+def test_doc_id_is_the_full_directory_path_below_the_mirror_root():
+    assert doc_id("marked/EN/en_300001v010501p/raw.md") == "EN__en_300001v010501p"
+    assert doc_id("marked/Rel-18/21_series/21101/raw.md") == "Rel-18__21_series__21101"
+    # A flat mirror keeps the old leaf-only id.
+    assert doc_id("marked/en_300001v010501p/raw.md") == "en_300001v010501p"
+
+
+def test_doc_id_distinguishes_duplicate_leaf_folder_names():
+    """Same leaf under different directories must not collide."""
+    assert doc_id("marked/EN/en_300001v010501p/raw.md") != doc_id(
+        "marked/FR/en_300001v010501p/raw.md"
+    )
+
+
+def test_doc_id_rejects_a_path_without_a_directory_below_the_root():
+    with pytest.raises(GsmaFetchError, match="mirror-root"):
+        doc_id("en_300001v010501p/raw.md")
+
+
+def test_sanitize_doc_id_replaces_key_separators():
+    assert sanitize_doc_id("ETSI/TS 124 301") == "ETSI_TS 124 301"
+    assert sanitize_doc_id("a/b/c") == "a_b_c"
+    assert sanitize_doc_id("RFC8200") == "RFC8200"
 
 
 def test_fetch_gsma_stores_mirror_documents_under_corpus_prefix():
@@ -105,10 +137,10 @@ def test_fetch_gsma_stores_mirror_documents_under_corpus_prefix():
     )
 
     assert results == {
-        "etsi/en_300001v010501p": "corpus/etsi/en_300001v010501p.md",
-        "etsi/en_300002v010101p": "corpus/etsi/en_300002v010101p.md",
+        "etsi/EN__en_300001v010501p": "corpus/etsi/EN__en_300001v010501p.md",
+        "etsi/EN__en_300002v010101p": "corpus/etsi/EN__en_300002v010101p.md",
     }
-    assert client.objects[(BUCKET, "corpus/etsi/en_300001v010501p.md")] == b"# en_300001 spec"
+    assert client.objects[(BUCKET, "corpus/etsi/EN__en_300001v010501p.md")] == b"# en_300001 spec"
 
 
 def test_fetch_gsma_respects_the_per_source_limit():
@@ -123,7 +155,7 @@ def test_fetch_gsma_respects_the_per_source_limit():
         hf=FakeHfReader(etsi_files()),
     )
 
-    assert list(results) == ["etsi/en_300001v010501p"]  # manifest order, first only
+    assert list(results) == ["etsi/EN__en_300001v010501p"]  # manifest order, first only
 
 
 def test_fetch_gsma_is_idempotent():
@@ -155,8 +187,8 @@ def test_fetch_gsma_enumerates_the_tree_when_no_manifest(monkeypatch):
         hf=FakeHfReader(files),
     )
 
-    assert results == {"3gpp/21101": "corpus/3gpp/21101.md"}
-    assert client.objects[(BUCKET, "corpus/3gpp/21101.md")] == b"# spec 21101"
+    assert results == {"3gpp/Rel-18__21_series__21101": "corpus/3gpp/Rel-18__21_series__21101.md"}
+    assert client.objects[(BUCKET, "corpus/3gpp/Rel-18__21_series__21101.md")] == b"# spec 21101"
 
 
 def test_fetch_gsma_stores_tcc_rows():
@@ -196,7 +228,7 @@ def test_tcc_rows_paginates_and_caps_at_the_limit():
 
 def test_tcc_rows_raises_on_api_error():
     class ErrorSession:
-        def get(self, url, params=None, timeout=None):
+        def get(self, url, params=None, headers=None, timeout=None):
             return FakeResponse({}, status_code=503)
 
     with pytest.raises(GsmaFetchError, match="503"):
@@ -299,29 +331,39 @@ def test_fetch_gsma_rejects_a_negative_per_source_limit():
         )
 
 
-DUP_ID_MANIFEST = (
+SHARED_LEAF_MANIFEST = (
     b'{"marked_path": "marked/EN/en_300001v010501p/raw.md", "parse_status": "OK"}\n'
     b'{"marked_path": "marked/FR/en_300001v010501p/raw.md", "parse_status": "OK"}\n'
 )
 
 
-def test_fetch_gsma_rejects_duplicate_doc_ids_within_a_source():
-    """Two documents mapping to one S3 key must not silently overwrite."""
+def test_fetch_gsma_stores_duplicate_leaf_names_as_distinct_documents():
+    """Two documents sharing a leaf folder name must both be stored.
+
+    The old leaf-only doc id made them one S3 key, and the second
+    silently overwrote the first.
+    """
     files = {
-        ("GSMA/etsi", "manifest.jsonl"): DUP_ID_MANIFEST,
+        ("GSMA/etsi", "manifest.jsonl"): SHARED_LEAF_MANIFEST,
         ("GSMA/etsi", "marked/EN/en_300001v010501p/raw.md"): b"# EN spec",
         ("GSMA/etsi", "marked/FR/en_300001v010501p/raw.md"): b"# FR spec",
     }
     client = FakeS3Client()
     client.create_bucket(BUCKET)
 
-    with pytest.raises(GsmaFetchError, match="duplicate document id 'en_300001v010501p'"):
-        fetch_gsma(
-            settings=make_settings(),
-            sources=["etsi"],
-            client=client,
-            hf=FakeHfReader(files),
-        )
+    results = fetch_gsma(
+        settings=make_settings(),
+        sources=["etsi"],
+        client=client,
+        hf=FakeHfReader(files),
+    )
+
+    assert results == {
+        "etsi/EN__en_300001v010501p": "corpus/etsi/EN__en_300001v010501p.md",
+        "etsi/FR__en_300001v010501p": "corpus/etsi/FR__en_300001v010501p.md",
+    }
+    assert client.objects[(BUCKET, "corpus/etsi/EN__en_300001v010501p.md")] == b"# EN spec"
+    assert client.objects[(BUCKET, "corpus/etsi/FR__en_300001v010501p.md")] == b"# FR spec"
 
 
 def test_fetch_gsma_rejects_duplicate_tcc_identifiers():
@@ -344,7 +386,7 @@ def test_fetch_gsma_rejects_duplicate_tcc_identifiers():
 
 def test_tcc_rows_raises_on_a_malformed_payload():
     class MalformedSession:
-        def get(self, url, params=None, timeout=None):
+        def get(self, url, params=None, headers=None, timeout=None):
             return FakeResponse({"unexpected": []})  # 200 without "rows"
 
     with pytest.raises(GsmaFetchError, match="malformed payload"):
@@ -428,7 +470,7 @@ def test_store_documents_warns_on_empty_content(caplog):
 class ShortPageRowsSession(FakeRowsSession):
     """Serves capped-size pages while reporting the requested page size."""
 
-    def get(self, url, params=None, timeout=None):
+    def get(self, url, params=None, headers=None, timeout=None):
         self.calls.append(dict(params or {}))
         offset = params["offset"]
         page = self.rows[offset : offset + 2]  # short page regardless of length
@@ -453,7 +495,7 @@ def test_tcc_rows_raises_on_non_json_200():
     """A proxy error page served with HTTP 200 must not read as end-of-data."""
 
     class ProxyErrorPageSession:
-        def get(self, url, params=None, timeout=None):
+        def get(self, url, params=None, headers=None, timeout=None):
             class Response:
                 status_code = 200
 
@@ -470,7 +512,7 @@ def test_tcc_rows_raises_on_non_json_200():
 
 def test_tcc_rows_raises_when_items_miss_the_row_key():
     class SchemaDriftSession:
-        def get(self, url, params=None, timeout=None):
+        def get(self, url, params=None, headers=None, timeout=None):
             return FakeResponse({"rows": [{"record": {}}], "num_rows_per_page": 100})
 
     with pytest.raises(GsmaFetchError, match="missing 'row'"):
@@ -499,3 +541,121 @@ def test_fetch_tcc_raises_when_a_row_misses_identifier():
             client=client,
             session=session,
         )
+
+
+def test_fetch_tcc_sanitizes_slashes_in_identifiers():
+    """A '/' in an identifier would nest the object and break the flat
+    corpus/<source>/<doc-id>.md layout."""
+    rows = [{"identifier": "ETSI/TS 124 301", "text": "# spec text"}]
+    session = FakeRowsSession(rows)
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    results = fetch_gsma(
+        settings=make_settings(),
+        sources=["tcc"],
+        per_source_limit=1,
+        client=client,
+        session=session,
+    )
+
+    assert results == {"tcc/ETSI_TS 124 301": "corpus/tcc/ETSI_TS 124 301.md"}
+    assert client.objects[(BUCKET, "corpus/tcc/ETSI_TS 124 301.md")] == b"# spec text"
+
+
+def test_fetch_tcc_rejects_identifiers_colliding_after_sanitization():
+    """``a/b`` and ``a_b`` sanitize to one key — must fail loudly, not
+    silently overwrite."""
+    rows = [
+        {"identifier": "a/b", "text": "first"},
+        {"identifier": "a_b", "text": "second"},
+    ]
+    client = FakeS3Client()
+    client.create_bucket(BUCKET)
+
+    with pytest.raises(GsmaFetchError, match="duplicate document id 'a_b'"):
+        fetch_gsma(
+            settings=make_settings(),
+            sources=["tcc"],
+            per_source_limit=2,
+            client=client,
+            session=FakeRowsSession(rows),
+        )
+
+
+def test_tcc_rows_sends_a_bearer_header_when_hf_token_is_set(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_secret_token")
+    session = FakeRowsSession([{"identifier": "RFC8200", "text": "text"}])
+
+    tcc_rows(1, session=session)
+
+    assert session.headers == [{"Authorization": "Bearer hf_secret_token"}]
+
+
+def test_tcc_rows_accepts_an_explicit_token_over_the_environment(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "from-env")
+    session = FakeRowsSession([{"identifier": "RFC8200", "text": "text"}])
+
+    tcc_rows(1, session=session, token="explicit-token")
+
+    assert session.headers == [{"Authorization": "Bearer explicit-token"}]
+
+
+def test_tcc_rows_is_anonymous_without_hf_token(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    session = FakeRowsSession([{"identifier": "RFC8200", "text": "text"}])
+
+    tcc_rows(1, session=session)
+
+    assert session.headers == [None]
+
+
+def test_tcc_rows_treats_an_empty_hf_token_as_unset(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "")
+    session = FakeRowsSession([{"identifier": "RFC8200", "text": "text"}])
+
+    tcc_rows(1, session=session)
+
+    assert session.headers == [None]
+
+
+class RateLimitedThenOkSession(FakeRowsSession):
+    """Serves HTTP 429 for the first ``rate_limited`` calls, then real pages."""
+
+    def __init__(self, rows: list[dict], rate_limited: int) -> None:
+        super().__init__(rows)
+        self.remaining_429 = rate_limited
+        self.attempts = 0
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.attempts += 1
+        if self.remaining_429 > 0:
+            self.remaining_429 -= 1
+            return FakeResponse({}, status_code=429)
+        return super().get(url, params=params, headers=headers, timeout=timeout)
+
+
+def test_tcc_rows_retries_429_with_exponential_backoff(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    rows = [{"identifier": f"row-{index}", "text": "text"} for index in range(3)]
+    session = RateLimitedThenOkSession(rows, rate_limited=2)
+    delays: list[float] = []
+
+    fetched = tcc_rows(3, session=session, sleep=delays.append)
+
+    assert [row["identifier"] for row in fetched] == ["row-0", "row-1", "row-2"]
+    assert session.attempts == 3  # two rate-limited attempts, then success
+    assert delays == [ROWS_BACKOFF_BASE_SECONDS, ROWS_BACKOFF_BASE_SECONDS * 2]
+
+
+def test_tcc_rows_raises_when_429_persists(monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    delays: list[float] = []
+
+    with pytest.raises(GsmaFetchError, match="kept returning 429"):
+        tcc_rows(3, session=RateLimitedThenOkSession([], rate_limited=99), sleep=delays.append)
+
+    assert len(delays) == ROWS_MAX_ATTEMPTS - 1
+    assert delays == [
+        ROWS_BACKOFF_BASE_SECONDS * 2**index for index in range(ROWS_MAX_ATTEMPTS - 1)
+    ]
