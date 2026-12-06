@@ -129,6 +129,10 @@ bootstrap:
 # Disabled by default; enabling requires cluster egress to huggingface.co
 # and datasets-server.huggingface.co.
 corpus:
+  # -- Seconds the seed job waits for OGX /v1/health before giving up
+  # (OGX_WAIT_SECONDS in the seed container; must cover the OGX pod's
+  # first boot — model download and vector-store init).
+  ogxWaitSeconds: 900
   gsma:
     enabled: false
     # -- Comma-separated source list (3gpp,etsi,oran,itu,tcc)

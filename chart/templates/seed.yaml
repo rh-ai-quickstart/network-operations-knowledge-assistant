@@ -30,6 +30,10 @@ spec:
           env:
             - name: OGX_BASE_URL
               value: http://ogx-ai:8321
+            # How long the job polls OGX /v1/health before giving up
+            # (the job runs as a post-install hook, before OGX is ready).
+            - name: OGX_WAIT_SECONDS
+              value: {{ .Values.corpus.ogxWaitSeconds | quote }}
             # Same store the BFF resolves (bff.ogxVectorStoreName): the
             # seed job creates it, the BFF reads it.
             - name: OGX_VECTOR_STORE_NAME

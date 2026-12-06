@@ -285,6 +285,7 @@ HELM_VALUE_FLAGS = \
 	$(if $(GSMA_SOURCES),--set corpus.gsma.sources='$(GSMA_SOURCES_FOR_HELM)',) \
 	$(if $(GSMA_PER_SOURCE),--set corpus.gsma.perSource=$(GSMA_PER_SOURCE),) \
 	$(if $(GSMA_3GPP_RELEASE),--set corpus.gsma.threeGppRelease=$(GSMA_3GPP_RELEASE),) \
+	$(if $(OGX_WAIT_SECONDS),--set corpus.ogxWaitSeconds=$(OGX_WAIT_SECONDS),) \
 	$(HELM_SET)
 
 ## helm-dep: refresh chart subchart dependencies (ai-architecture-charts)
@@ -512,7 +513,7 @@ helm-env-wiring-guard:
 	@set -e; \
 	GUARD_ENV=$$(mktemp); \
 	trap 'rm -f "$$GUARD_ENV"' EXIT; \
-	printf 'IMAGE_REGISTRY=quay.io/env-wiring-guard\nNAMESPACE=env-wiring-ns\nHF_TOKEN=hf-env-wiring-guard\nMODEL_URL=https://example.com/env-wiring-guard.gguf\nGSMA_ENABLED=true\nGSMA_SOURCES=3gpp,etsi\nGSMA_PER_SOURCE=3\nGSMA_3GPP_RELEASE=Rel-18\n' > "$$GUARD_ENV"; \
+	printf 'IMAGE_REGISTRY=quay.io/env-wiring-guard\nNAMESPACE=env-wiring-ns\nHF_TOKEN=hf-env-wiring-guard\nMODEL_URL=https://example.com/env-wiring-guard.gguf\nGSMA_ENABLED=true\nGSMA_SOURCES=3gpp,etsi\nGSMA_PER_SOURCE=3\nGSMA_3GPP_RELEASE=Rel-18\nOGX_WAIT_SECONDS=7\n' > "$$GUARD_ENV"; \
 	RENDER="$$( $(MAKE) --no-print-directory helm-guard-render ENV_FILE="$$GUARD_ENV" HELM_SET= )"; \
 	echo "$$RENDER" | grep -q 'HF_TOKEN: "hf-env-wiring-guard"' \
 		|| { echo "helm-template FAILED: HF_TOKEN set only in .env does not reach serving.hfToken"; exit 1; }; \
@@ -524,16 +525,24 @@ helm-env-wiring-guard:
 		|| { echo "helm-template FAILED: GSMA_PER_SOURCE set in .env does not reach corpus.gsma.perSource"; exit 1; }; \
 	echo "$$RENDER" | grep -A1 'name: GSMA_3GPP_RELEASE' | grep -q 'value: "Rel-18"' \
 		|| { echo "helm-template FAILED: GSMA_3GPP_RELEASE set in .env does not reach corpus.gsma.threeGppRelease"; exit 1; }; \
+	echo "$$RENDER" | grep -A1 'name: OGX_WAIT_SECONDS' | grep -q 'value: "7"' \
+		|| { echo "helm-template FAILED: OGX_WAIT_SECONDS set in .env does not reach corpus.ogxWaitSeconds"; exit 1; }; \
 	echo "$$RENDER" | grep -q 'image: "quay.io/env-wiring-guard/noka-bff:' \
 		|| { echo "helm-template FAILED: IMAGE_REGISTRY set only in .env does not reach global.imageRegistry"; exit 1; }; \
 	echo "$$RENDER" | grep -q 'namespace: env-wiring-ns' \
 		|| { echo "helm-template FAILED: NAMESPACE set only in .env does not reach the release namespace"; exit 1; }; \
-	NEGATIVE="$$( $(MAKE) --no-print-directory helm-guard-render ENV_FILE=/dev/null HELM_SET= )"; \
+	# env -u HF_TOKEN: the parent's `export HF_TOKEN` (loaded from the
+	# developer's real .env) otherwise leaks into this sub-make — with
+	# no makefile assignment to override it, HELM_VALUE_FLAGS would
+	# pass the token and the "unset stays unset" grep below would
+	# false-fire. Any future `export` of another .env variable
+	# reintroduces this trap: strip it here too.
+	NEGATIVE="$$( env -u HF_TOKEN $(MAKE) --no-print-directory helm-guard-render ENV_FILE=/dev/null HELM_SET= )"; \
 	if echo "$$NEGATIVE" | grep -q 'name: hf-token'; then \
 		echo "helm-template FAILED: hf-token Secret rendered with no HF_TOKEN set"; exit 1; fi; \
 	if echo "$$NEGATIVE" | grep -q 'name: GSMA_SOURCES'; then \
 		echo "helm-template FAILED: GSMA env rendered with no GSMA_ENABLED=true set"; exit 1; fi; \
-	echo "env wiring verified (HF_TOKEN/MODEL_URL/GSMA_*/IMAGE_REGISTRY/NAMESPACE from .env reach their Helm values; unset stays unset)"
+	echo "env wiring verified (HF_TOKEN/MODEL_URL/GSMA_*/OGX_WAIT_SECONDS/IMAGE_REGISTRY/NAMESPACE from .env reach their Helm values; unset stays unset)"
 
 ## deploy: install/upgrade the release (helm-only cluster entry point).
 ## Injects the ogx-run-config checksum (see
