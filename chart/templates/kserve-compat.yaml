@@ -1,4 +1,12 @@
 {{- if index .Values "llm-service" "enabled" }}
+{{- if eq (include "noka.kserveDeploymentMode" .) "Standard" }}
+{{- $models := include "llm-service.mergeModels" (index .Subcharts "llm-service") | fromJson }}
+{{- range $name, $model := $models }}
+{{- if and $model.enabled (not $model.url) }}
+{{- fail (printf "serving.kserveDeploymentMode=Standard requires disabling the vendored base predictor %s in llm-service.models or global.models; use RawDeployment only on a qualified cluster" $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- /* Complement guard: the llm-service subchart renders
        vllm-chat-templates only when it does NOT already exist (lookup
        anti-pattern — on upgrades Helm then deletes the ConfigMap). This

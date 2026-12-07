@@ -32,6 +32,9 @@ serving:
   # llm-service.models entry and ogx-ai.models.noka-llm.url; stale values
   # fail the render loudly instead of deploying a broken chat path.
   modelId: openai/gpt-oss-20b
+  # -- Mode for promoted and pipeline evaluation predictors. The vendored
+  # base predictor supports RawDeployment only.
+  kserveDeploymentMode: RawDeployment
   # -- GPU serving override. Pin a promoted S4 checkpoint and disable the
   # corresponding llm-service.models entry to take over its stable Service.
   promotedCheckpointUri: ""
@@ -217,18 +220,11 @@ sdg:
     nodeSelector: {}
 
 # ─── NeMo Guardrails (chat safety filtering) ────────────────────
-# Optional input/output moderation for the live chat flow. Disabled by
-# default: enabling requires a TrustyAI operator build shipping the
-# NemoGuardrails CR (not yet in a tagged release) plus `trustyai: Managed`
-# on the DataScienceCluster. Kind CI keeps it off; `helm template --set
-# guardrails.enabled=true` validates the path.
+# Optional moderation for the live chat flow. Uses a private CPU workload.
 guardrails:
   enabled: false
-  # -- NemoGuardrails CR name; the chart's guardrails Service selects the
-  # CR's pods via this label.
-  name: noka-guardrails
-  # -- Guardrails config id (nemoConfigs name) the BFF requests on
-  # /v1/checks.
+  image: noka-guardrails
+  # -- Guardrails config ID the BFF requests on /v1/checks.
   configId: noka
 
 # ─── Data Science Pipelines (fine-tuning chain) ─────────────────
@@ -286,10 +282,8 @@ pipelines:
 # to serving is gate-controlled (bootstrap checkpoint_sync + evals gate).
 osft:
   enabled: false
-  # -- Render the static osft-train TrainJob (the manual path). The
-  # TrainingRuntime renders on osft.enabled alone because the pipeline's
-  # per-run TrainJobs reference it too — set false when enabling osft only
-  # for the pipeline.
+  # -- Render the static osft-train TrainJob when OSFT is enabled.
+  # The runtime also renders for pipelines, which submit their own TrainJobs.
   trainJob:
     enabled: true
   # -- Trainer image (runs python -m noka_osft.train)
@@ -332,6 +326,8 @@ osft:
   # matching toleration for the GPU node taints the trainer never
   # schedules; cluster-specific keys, set at deploy time.
   tolerations: []
+  # -- Optional GPU node labels for OSFT trainer pods.
+  nodeSelector: {}
   # -- Scratch (emptyDir) for the HF base-model snapshot (~13GB) plus the
   # trained checkpoint.
   scratchSize: 60Gi
@@ -493,7 +489,7 @@ ogx-ai:
   pgvector:
     enabled: true
   route:
-    enabled: true
+    enabled: false
   models:
     # Registered in OGX as a remote::vllm model; both real paths (cpu/gpu)
     # point at the llm-service predictor Service (values-dev.yaml repoints

@@ -72,9 +72,7 @@ services:
       pgvector:
         condition: service_healthy
 
-  # NeMo Guardrails server running the chart's rails config (local parity
-  # with the TrustyAI-operated NemoGuardrails deployment). See
-  # serving/guardrails/Containerfile.
+  # NeMo Guardrails server running the chart's rails config.
   guardrails:
     build:
       context: .

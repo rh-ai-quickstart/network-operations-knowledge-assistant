@@ -24,7 +24,7 @@ kind: InferenceService
 metadata:
   name: {{ $name }}-tuned
   annotations:
-    serving.kserve.io/deploymentMode: RawDeployment
+    serving.kserve.io/deploymentMode: {{ include "noka.kserveDeploymentMode" $root }}
 spec:
   predictor:
     initContainers:

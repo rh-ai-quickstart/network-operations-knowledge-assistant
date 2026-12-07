@@ -1,30 +1,17 @@
-"""Async client for the NeMo Guardrails check API (``/v1/checks``).
+"""Async client for the NeMo Guardrails check API (``/v1/checks``)."""
 
-The guardrails server runs the Colang rails from the guardrails-config
-ConfigMap; a user-role message runs the input rails, which cover both the
-user prompt and the model output (OGX forwards both through the same
-moderation call — see routes/moderations.py).
-
-IMPORTANT (fail-open OGX): the pinned OGX image (odh-ogx-core
-rhoai-v3.5-ea1-latest = ogx-ai v1.0.2, as of 2026-11) swallows
-moderation-endpoint
-errors in ``run_guardrails()`` and treats them as "no violation" —
-content passes through unmoderated. OGX only started failing closed in
-v1.1.0+. The BFF therefore cannot rely on OGX for fail-closed behavior:
-when guardrails is enabled, ChatService refuses to proxy chat unless
-``healthy()`` passes, and the moderation adapter still returns non-200
-on guardrails failures so fail-closed OGX builds block too.
-"""
+import asyncio
 
 import httpx
 
 CHECK_PATH = "/v1/checks"
 BLOCKED_STATUS = "blocked"
+MODIFIED_STATUS = "modified"
 
 # The documented /v1/checks verdicts. Anything outside this set must fail
 # closed: treating an unknown verdict as "passed" would stream content
 # unmoderated while guardrails reports healthy.
-RECOGNIZED_STATUSES = frozenset({"passed", "modified", BLOCKED_STATUS})
+RECOGNIZED_STATUSES = frozenset({"passed", MODIFIED_STATUS, BLOCKED_STATUS})
 
 # The /v1/checks request is validated as an OpenAI chat completion, so a
 # ``model`` field is REQUIRED (the server 422s when the key is missing; an
@@ -46,61 +33,65 @@ class GuardrailsClient:
         self._check_model = settings.guardrails_check_model
         base_url = settings.guardrails_base_url.rstrip("/")
         self._check_url = f"{base_url}{CHECK_PATH}"
-        self._client = httpx.AsyncClient(timeout=settings.status_timeout_seconds)
+        self._timeout = settings.status_timeout_seconds
+        self._client = httpx.AsyncClient(timeout=self._timeout)
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
     async def healthy(self) -> tuple[bool, str]:
-        """Canary check through the real moderation path (``/v1/checks``).
-
-        Bare liveness (``/healthz``) stays green while every check fails —
-        an unknown ``config_ids`` entry 422s, a rails/Colang mismatch makes
-        checks error — so the gate must exercise the same call the
-        moderation adapter makes. Healthy means a benign canary text runs
-        through the rails and is NOT blocked. Used by ChatService to close
-        the fail-open gap in the pinned OGX: when guardrails is enabled,
-        chat is refused while this probe fails instead of streaming
-        unmoderated content.
-
-        Returns ``(healthy, reason)``; reason is "" when healthy, else the
-        failure cause (unreachable / non-200 / invalid payload / canary
-        blocked by a rail) so callers can surface WHY the gate closed
-        instead of a bare "failed".
-        """
+        """Check that the moderation path approves a benign canary unchanged."""
         try:
-            verdict = await self.check_text(HEALTH_CANARY_TEXT)
+            approved = await self.moderate_text(HEALTH_CANARY_TEXT)
         except GuardrailsUnavailableError as error:
             return False, str(error)
-        if verdict["flagged"]:
-            rails = ", ".join(sorted(verdict["categories"]))
-            return False, f"canary blocked by rail: {rails}"
+        if approved != HEALTH_CANARY_TEXT:
+            return False, "canary was blocked or modified"
         return True, ""
 
     async def check_text(self, text: str) -> dict:
-        """Check text against the configured rails.
+        """Return an OpenAI-style moderation verdict for the OGX adapter."""
+        return parse_check_response(await self._check(text))
 
-        Returns ``{"flagged": bool, "categories": dict[str, bool]}``. Raises
-        GuardrailsUnavailableError on connection/HTTP/payload failures —
-        callers must fail closed (return non-200) so that fail-closed OGX
-        builds (v1.1.0+) block the content; on the pinned fail-open OGX,
-        the chat-time ``healthy()`` gate is what enforces moderation.
-        """
+    async def moderate_text(self, text: str) -> str | None:
+        """Return approved content, or None for a policy refusal."""
+        payload = await self._check(text)
+        if payload["status"] == BLOCKED_STATUS:
+            return None
+        if payload["status"] == MODIFIED_STATUS:
+            replacement = payload.get("content")
+            if not isinstance(replacement, str) or not replacement.strip() or replacement == text:
+                raise GuardrailsUnavailableError("guardrails returned no valid replacement")
+            _validate_utf8(replacement)
+            return replacement
+        if "content" in payload and payload["content"] != text:
+            raise GuardrailsUnavailableError("guardrails returned mismatched content")
+        return text
+
+    async def _check(self, text: str) -> dict:
+        _validate_utf8(text)
         body = {
             "model": self._check_model,
             "messages": [{"role": "user", "content": text}],
             "guardrails": self._config,
         }
         try:
-            response = await self._client.post(self._check_url, json=body)
+            async with asyncio.timeout(self._timeout):
+                response = await self._client.post(self._check_url, json=body)
+        except (httpx.TimeoutException, TimeoutError) as error:
+            raise GuardrailsUnavailableError("guardrails request timed out") from error
+        except httpx.ConnectError as error:
+            raise GuardrailsUnavailableError("guardrails connection failed") from error
         except httpx.HTTPError as error:
-            raise GuardrailsUnavailableError(f"guardrails unreachable: {error}") from error
+            raise GuardrailsUnavailableError("guardrails request failed") from error
         if response.status_code != httpx.codes.OK:
             raise GuardrailsUnavailableError(f"guardrails responded HTTP {response.status_code}")
         try:
-            return parse_check_response(response.json())
+            payload = response.json()
+            _validate_check_response(payload)
         except ValueError as error:
             raise GuardrailsUnavailableError(f"guardrails response invalid: {error}") from error
+        return payload
 
 
 def parse_check_response(payload: dict) -> dict:
@@ -113,16 +104,27 @@ def parse_check_response(payload: dict) -> dict:
     documented set raises, riding the same fail-closed envelope as the
     other payload errors instead of being treated as "passed".
     """
+    _validate_check_response(payload)
+    flagged = payload["status"] == BLOCKED_STATUS
+    categories = {payload.get("rail") or "unnamed rail": True} if flagged else {}
+    return {"flagged": flagged, "categories": categories}
+
+
+def _validate_check_response(payload: dict) -> None:
     if not isinstance(payload, dict):
         raise ValueError("response is not a JSON object")
     status = payload.get("status")
     if not isinstance(status, str) or not status:
         raise ValueError("response missing status")
     if status not in RECOGNIZED_STATUSES:
-        raise ValueError(f"unknown status {status!r}")
+        raise ValueError("unknown status")
     rail = payload.get("rail")
     if rail is not None and not isinstance(rail, str):
         raise ValueError("response rail is not a string")
-    flagged = status == BLOCKED_STATUS
-    categories = {rail or "unnamed rail": True} if flagged else {}
-    return {"flagged": flagged, "categories": categories}
+
+
+def _validate_utf8(text: str) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeError as error:
+        raise GuardrailsUnavailableError("guardrails content is not valid UTF-8") from error

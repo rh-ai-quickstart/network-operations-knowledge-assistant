@@ -5,11 +5,8 @@ model — so before the eval legs run, the pipeline stands up a per-run
 serving path for the checkpoint the TrainJob just produced, and tears it
 down after:
 
-- ``noka-eval-llm-<runId>`` — KServe InferenceService (RawDeployment, no
-  Knative) whose initContainer fetches the checkpoint from the raw S4
-  prefix (``bootstrap fetch-checkpoint``) into a shared emptyDir and
-  whose vLLM container serves it. Same serving technology as the chart's
-  llm-service path.
+- ``noka-eval-llm-<runId>`` — KServe InferenceService with an initContainer
+  that fetches the raw S4 checkpoint into a shared emptyDir for vLLM to serve.
 - ``noka-tuned-llm`` — FIXED-name bridge Service selecting the
   InferenceService predictor pods. The shared OGX run-config carries a
   second, inert ``remote::vllm`` provider (``noka-llm-tuned``) pointing
@@ -49,6 +46,8 @@ VLLM_PORT = 8080
 EVAL_LLM_RUN_ID_LENGTH = 16
 DEFAULT_POLL_INTERVAL_SECONDS = 15.0
 DEFAULT_WAIT_SECONDS = 1800.0
+DEFAULT_KSERVE_DEPLOYMENT_MODE = "RawDeployment"
+KSERVE_DEPLOYMENT_MODES = (DEFAULT_KSERVE_DEPLOYMENT_MODE, "Standard")
 # vLLM args after --model/--served-model-name when the caller passes none:
 # the chart's llm-service gpt-oss-20b defaults (minus the PVC download-dir).
 # Model-specific — --tool-call-parser openai is gpt-oss only, so another
@@ -85,13 +84,12 @@ def build_inference_service(
     vllm_args: list[str] | None = None,
     resources: dict | None = None,
     tolerations: list | None = None,
+    deployment_mode: str = DEFAULT_KSERVE_DEPLOYMENT_MODE,
 ) -> dict:
     """Per-run vLLM InferenceService serving the tuned checkpoint from S4.
 
-    RawDeployment mode (the same mode the chart's llm-service subchart
-    uses): no Knative, and the predictor containers/initContainers/volumes
-    are ours. The predictor pods KServe creates are labeled
-    ``app: isvc.<name>-predictor`` — the bridge Service selects that.
+    The bridge Service selects predictor pods labeled
+    ``app: isvc.<name>-predictor``.
     """
     name = eval_llm_name(run_id)
     checkpoint_mounts = [{"name": "model", "mountPath": CHECKPOINT_DIR}]
@@ -101,7 +99,7 @@ def build_inference_service(
         "metadata": {
             "name": name,
             "labels": {"app": name, "noka-pipeline-run": run_id},
-            "annotations": {"serving.kserve.io/deploymentMode": "RawDeployment"},
+            "annotations": {"serving.kserve.io/deploymentMode": deployment_mode},
         },
         "spec": {
             "predictor": {
@@ -118,8 +116,6 @@ def build_inference_service(
                 ],
                 "containers": [
                     {
-                        # RawDeployment requires the serving container to
-                        # carry this name.
                         "name": "kserve-container",
                         "image": vllm_image,
                         "command": ["vllm", "serve"],
@@ -341,6 +337,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--vllm-image", default="vllm/vllm-openai:v0.34.0", help="vLLM server image"
     )
+    parser.add_argument(
+        "--kserve-deployment-mode",
+        choices=KSERVE_DEPLOYMENT_MODES,
+        default=DEFAULT_KSERVE_DEPLOYMENT_MODE,
+    )
     parser.add_argument("--bff-image", help="noka-bff image (per-run BFF)")
     parser.add_argument("--vector-store-name", default="noc-corpus", help="OGX vector store name")
     parser.add_argument(
@@ -388,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                 vllm_args=json.loads(args.vllm_args_json) if args.vllm_args_json else None,
                 resources=json.loads(args.resources_json),
                 tolerations=json.loads(args.tolerations_json),
+                deployment_mode=args.kserve_deployment_mode,
             ),
             build_bridge_service(args.run_id),
             build_bff_deployment(

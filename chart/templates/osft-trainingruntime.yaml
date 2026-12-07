@@ -1,4 +1,4 @@
-{{- if .Values.osft.enabled }}
+{{- if or .Values.osft.enabled .Values.pipelines.enabled }}
 {{- /* The ancestor-step label marks this replicatedJob as the trainer
        step, so spec.trainer.* fields apply to the "node" container. */}}
 apiVersion: trainer.kubeflow.org/v1alpha1
@@ -29,6 +29,10 @@ spec:
                   # onto NoSchedule-tainted GPU nodes.
                   {{- with .Values.osft.tolerations }}
                   tolerations:
+                    {{- toYaml . | nindent 20 }}
+                  {{- end }}
+                  {{- with .Values.osft.nodeSelector }}
+                  nodeSelector:
                     {{- toYaml . | nindent 20 }}
                   {{- end }}
                   containers:

@@ -149,7 +149,7 @@ def test_status_reports_guardrails_down_as_degraded(client):
 
     guardrails = service_entry(body, "guardrails")
     assert guardrails["status"] == "down"
-    assert "refused" in guardrails["detail"]
+    assert "guardrails connection failed" in guardrails["detail"]
     assert "guardrails" in body["unavailable"]
 
 
@@ -174,8 +174,7 @@ def test_status_reports_guardrails_down_when_canary_rejected(client):
 
 
 @respx.mock
-def test_status_names_the_rail_when_canary_blocked(client):
-    # A blocked canary means misconfigured rails — name the rail that fired.
+def test_status_reports_a_blocked_canary_without_echoing_the_rail(client):
     client.app.state.settings.guardrails_enabled = True
     mock_up(OGX_HEALTH_URL)
     mock_up(MODEL_HEALTH_URL)
@@ -188,7 +187,8 @@ def test_status_names_the_rail_when_canary_blocked(client):
 
     guardrails = service_entry(body, "guardrails")
     assert guardrails["status"] == "down"
-    assert "detect_sensitive_data" in guardrails["detail"]
+    assert "canary was blocked or modified" in guardrails["detail"]
+    assert "detect_sensitive_data" not in guardrails["detail"]
     assert "guardrails" in body["unavailable"]
 
 
@@ -244,7 +244,8 @@ def test_status_reports_guardrails_down_on_unrecognized_status(client):
 
     guardrails = service_entry(body, "guardrails")
     assert guardrails["status"] == "down"
-    assert "unknown status 'error'" in guardrails["detail"]
+    assert "unknown status" in guardrails["detail"]
+    assert "'error'" not in guardrails["detail"]
     assert "guardrails" in body["unavailable"]
 
 

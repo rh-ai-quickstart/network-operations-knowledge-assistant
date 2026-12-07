@@ -1,0 +1,23 @@
+{{- /*
+Helm's offline capabilities include built-in group/versions, but no
+group/version/Kind entries. The core Namespace kind identifies a live
+discovery set or one supplied explicitly with helm template --api-versions.
+*/ -}}
+{{- $hasDiscovery := .Capabilities.APIVersions.Has "v1/Namespace" }}
+{{- $requiredAPIs := list }}
+{{- $runsTrainJob := or .Values.pipelines.enabled (and .Values.osft.enabled .Values.osft.trainJob.enabled) }}
+{{- if and $hasDiscovery $runsTrainJob }}
+  {{- $requiredAPIs = append $requiredAPIs "trainer.kubeflow.org/v1alpha1/TrainJob" }}
+{{- end }}
+{{- if and $hasDiscovery (or .Values.osft.enabled .Values.pipelines.enabled) }}
+  {{- $requiredAPIs = append $requiredAPIs "trainer.kubeflow.org/v1alpha1/TrainingRuntime" }}
+{{- end }}
+{{- if and $hasDiscovery .Values.pipelines.enabled }}
+  {{- $pipelineAPIs := list "datasciencepipelinesapplications.opendatahub.io/v1/DataSciencePipelinesApplication" "pipelines.kubeflow.org/v2beta1/Pipeline" "pipelines.kubeflow.org/v2beta1/PipelineVersion" }}
+  {{- $requiredAPIs = concat $requiredAPIs $pipelineAPIs }}
+{{- end }}
+{{- range $api := $requiredAPIs }}
+  {{- if not ($.Capabilities.APIVersions.Has $api) }}
+    {{- fail (printf "Cluster does not serve %s, required by the enabled OSFT or pipeline workloads. Disable osft.enabled and pipelines.enabled for serve-only deployments." $api) }}
+  {{- end }}
+{{- end }}

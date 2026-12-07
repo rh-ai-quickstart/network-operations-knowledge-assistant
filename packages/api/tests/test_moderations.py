@@ -4,6 +4,7 @@ NeMo Guardrails /v1/checks API, and the chat request's guardrails flag."""
 import json
 
 import httpx
+import pytest
 import respx
 from httpx import Response
 
@@ -180,6 +181,7 @@ def test_chat_sends_guardrails_flag_when_enabled():
     body = "\n".join(
         [
             'data: {"type": "response.output_text.delta", "delta": "ok"}',
+            'data: {"type": "response.completed", "response": {"status": "completed"}}',
             "data: [DONE]",
             "",
         ]
@@ -189,9 +191,170 @@ def test_chat_sends_guardrails_flag_when_enabled():
         response = client.post("/api/chat", json={"message": "hello"})
 
     assert response.status_code == 200
-    assert parse_sse(response.text)
+    assert [event["text"] for event in parse_sse(response.text) if event["type"] == "delta"] == [
+        "ok"
+    ]
     sent = json.loads(route.calls.last.request.content)
     assert sent["guardrails"] is True
+
+
+def _reply_stream(*fragments: str, citation: dict | None = None, completed=True) -> str:
+    events = [{"type": "response.output_text.delta", "delta": text} for text in fragments]
+    output = []
+    if citation:
+        part = {"annotations": [{"type": "file_citation", "file_citation": citation}]}
+        output.append({"type": "message", "content": [part]})
+    if completed:
+        events.append({"type": "response.completed", "response": {"output": output}})
+    return "\n".join([*(f"data: {json.dumps(event)}" for event in events), "data: [DONE]", ""])
+
+
+def _chat_and_history(client, message="BGP flap recovery?"):
+    response = client.post("/api/chat", json={"message": message})
+    events = parse_sse(response.text)
+    session_id = events[0]["session_id"]
+    history = client.get(f"/api/sessions/{session_id}").json()["messages"]
+    return events, history
+
+
+@respx.mock
+@pytest.mark.parametrize("sensitive_source", ["fragments", "citation"])
+def test_chat_blocks_the_entire_candidate_if_output_contains_pii(sensitive_source):
+    synthetic_id = "001010000000001"
+    fragments = ["Check BGP. "]
+    citation = {"file_id": "arbitrary-upstream-id", "quote": "standard runbook"}
+    if sensitive_source == "fragments":
+        fragments.extend([synthetic_id[:6], synthetic_id[6:]])
+    else:
+        citation["quote"] = synthetic_id
+
+    def respond(request):
+        text = json.loads(request.content)["messages"][0]["content"]
+        return Response(200, json={"status": "blocked" if synthetic_id in text else "passed"})
+
+    review = respx.post(GUARDRAILS_CHECK_URL).mock(side_effect=respond)
+    respx.post(RESPONSES_URL).mock(
+        return_value=Response(200, text=_reply_stream(*fragments, citation=citation))
+    )
+    with _client_with_guardrails() as client:
+        events, history = _chat_and_history(client)
+
+    reviewed_text = json.loads(review.calls.last.request.content)["messages"][0]["content"]
+    assert synthetic_id in reviewed_text
+    assert [event["type"] for event in events] == ["session", "delta", "done"]
+    assert "answer was blocked" in events[1]["text"]
+    assert events[-1]["model"] is None
+    assert [message["role"] for message in history] == ["user"]
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "failure", ["outage", "mismatched verdict", "truncation", "malformed completion"]
+)
+def test_chat_discards_unapproved_output_after_generation(failure):
+    review = respx.post(GUARDRAILS_CHECK_URL).mock(
+        side_effect=[
+            Response(200, json={"status": "passed"}),
+            Response(200, json={"status": "passed"}),
+            httpx.ConnectError("moderator restarted")
+            if failure == "outage"
+            else Response(200, json={"status": "passed", "content": "a different response"}),
+        ]
+    )
+    draft = "Unreviewed candidate"
+    complete = failure not in {"truncation", "malformed completion"}
+    body = _reply_stream(draft, completed=complete)
+    if failure == "malformed completion":
+        body += 'data: {"type": "response.completed"}\n'
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
+    with _client_with_guardrails() as client:
+        events, history = _chat_and_history(client)
+
+    assert draft not in json.dumps(events)
+    assert draft not in json.dumps(history)
+    assert events[-1]["model"] is None
+    if not complete:
+        assert review.call_count == 2
+        assert events[-1]["deps"]["unavailable"] == ["model", "ogx"]
+    else:
+        assert review.call_count == 3
+        assert events[-1]["deps"]["unavailable"] == ["guardrails"]
+
+
+@respx.mock
+def test_chat_uses_approved_replacements_in_ogx_sse_and_history():
+    respx.post(GUARDRAILS_CHECK_URL).mock(
+        side_effect=[
+            Response(200, json={"status": "passed"}),
+            Response(200, json={"status": "modified", "content": "Check [SUBSCRIBER_ID]"}),
+            Response(200, json={"status": "modified", "content": "Reset [SUBSCRIBER_ID]"}),
+        ]
+    )
+    draft = "Reset 001010000000001"
+    predictor = respx.post(RESPONSES_URL).mock(
+        return_value=Response(200, text=_reply_stream(draft))
+    )
+    with _client_with_guardrails() as client:
+        events, history = _chat_and_history(client, "Check 001010000000001")
+
+    sent = json.loads(predictor.calls.last.request.content)
+    assert sent["input"][-1]["content"] == "Check [SUBSCRIBER_ID]"
+    assert [event["text"] for event in events if event["type"] == "delta"] == [
+        "Reset [SUBSCRIBER_ID]"
+    ]
+    assert [message["content"] for message in history] == [
+        "Check [SUBSCRIBER_ID]",
+        "Reset [SUBSCRIBER_ID]",
+    ]
+
+
+@respx.mock
+@pytest.mark.parametrize("replacement", ["", "\ud800"])
+def test_chat_discards_invalid_replacement_before_persisting(replacement):
+    payload = json.dumps({"status": "modified", "content": replacement}, ensure_ascii=True)
+    respx.post(GUARDRAILS_CHECK_URL).mock(
+        side_effect=[
+            Response(200, json={"status": "passed"}),
+            Response(200, content=payload),
+        ]
+    )
+    predictor = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=_reply_stream("ok")))
+    with _client_with_guardrails() as client:
+        events, history = _chat_and_history(client)
+
+    assert events[-1]["deps"]["unavailable"] == ["guardrails"]
+    assert predictor.call_count == 0
+    assert not history
+
+
+@respx.mock
+def test_chat_replaces_upstream_citation_id_in_approved_reply():
+    review = respx.post(GUARDRAILS_CHECK_URL).mock(
+        return_value=Response(200, json={"status": "passed"})
+    )
+    citation = {
+        "file_id": "arbitrary-upstream-id",
+        "filename": "BGP",
+        "quote": "Use the flap runbook.",
+    }
+    respx.post(RESPONSES_URL).mock(
+        return_value=Response(200, text=_reply_stream("Check BGP.", citation=citation))
+    )
+    with _client_with_guardrails() as client:
+        events, history = _chat_and_history(client)
+
+    reviewed_text = json.loads(review.calls.last.request.content)["messages"][0]["content"]
+    assert reviewed_text == "Check BGP.\nBGP\nUse the flap runbook."
+    approved = next(event["citations"] for event in events if event["type"] == "citations")
+    assert approved == [
+        {
+            "file_id": "citation-1",
+            "filename": "BGP",
+            "quote": "Use the flap runbook.",
+            "score": None,
+        }
+    ]
+    assert history[-1]["citations"] == approved
 
 
 @respx.mock
@@ -433,10 +596,10 @@ def test_parse_check_response_rejects_unrecognized_status():
     import pytest
     from noka_bff.services.guardrails_client import parse_check_response
 
-    with pytest.raises(ValueError, match=r"unknown status 'error'"):
+    with pytest.raises(ValueError, match="^unknown status$"):
         parse_check_response({"status": "error"})
 
-    with pytest.raises(ValueError, match=r"unknown status 'Blocked'"):
+    with pytest.raises(ValueError, match="^unknown status$"):
         parse_check_response({"status": "Blocked"})
 
 

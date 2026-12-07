@@ -1,10 +1,13 @@
 """Retrieval endpoint tests."""
 
+import json
+
 import respx
 from httpx import Response
 
 # conftest pins OGX_VECTOR_STORE_ID=vs-test, so the id needs no lookup.
 SEARCH_URL = "http://ogx-test:8321/v1/vector_stores/vs-test/search"
+CHECKS_URL = "http://guardrails:8000/v1/checks"
 
 SEARCH_BODY = {
     "data": [
@@ -67,3 +70,52 @@ def test_retrieve_degrades_when_store_not_yet_seeded(client):
     body = response.json()
     assert body["chunks"] == []
     assert body["deps"] == {"status": "degraded", "unavailable": ["ogx"]}
+
+
+@respx.mock
+def test_guarded_retrieve_blocks_query_before_search(client):
+    client.app.state.settings.guardrails_enabled = True
+    respx.post(CHECKS_URL).mock(return_value=Response(200, json={"status": "blocked"}))
+
+    response = client.post("/api/retrieve", json={"query": "bgp flap"})
+
+    assert response.status_code == 200
+    assert response.json()["chunks"] == []
+    assert len(respx.calls) == 1
+
+
+@respx.mock
+def test_guarded_retrieve_withholds_chunks_when_moderation_fails_after_search(client):
+    client.app.state.settings.guardrails_enabled = True
+    respx.post(SEARCH_URL).mock(return_value=Response(200, json=SEARCH_BODY))
+    respx.post(CHECKS_URL).mock(
+        side_effect=[Response(200, json={"status": "passed"}), Response(503)]
+    )
+
+    response = client.post("/api/retrieve", json={"query": "bgp flap"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "chunks": [],
+        "deps": {"status": "degraded", "unavailable": ["guardrails"]},
+    }
+    assert "Dampen the flapping peer" not in response.text
+
+
+@respx.mock
+def test_guarded_retrieve_reviews_the_snippet_and_its_document_name(client):
+    client.app.state.settings.guardrails_enabled = True
+    respx.post(SEARCH_URL).mock(return_value=Response(200, json=SEARCH_BODY))
+
+    def approve(request):
+        text = json.loads(request.content)["messages"][0]["content"]
+        return Response(200, json={"status": "passed", "content": text})
+
+    checks = respx.post(CHECKS_URL).mock(side_effect=approve)
+
+    response = client.post("/api/retrieve", json={"query": "bgp flap"})
+
+    assert response.status_code == 200
+    assert response.json()["chunks"][0]["score"] == 0.87
+    output_review = json.loads(checks.calls.last.request.content)["messages"][0]["content"]
+    assert output_review == "Dampen the flapping peer for 30 minutes.\nrunbook-bgp-flap.md"

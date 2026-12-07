@@ -117,6 +117,8 @@ class StepTimeouts:
 # S4 client literals (the chart's noka.s4Env shape).
 S4_ENDPOINT = "http://s4:7480"
 S4_SECURE = "false"
+# Helm substitutes the mode into the eval endpoint CLI argument at render time.
+KSERVE_DEPLOYMENT_MODE_ARG = "--kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE"
 
 
 @dataclass(frozen=True)
@@ -331,6 +333,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                 images.bootstrap,
                 "--vllm-image",
                 images.vllm,
+                KSERVE_DEPLOYMENT_MODE_ARG,
                 "--bff-image",
                 images.bff,
                 "--vector-store-name",

@@ -52,6 +52,14 @@ true
 {{- base .Values.serving.modelId | lower -}}
 {{- end -}}
 
+{{- define "noka.kserveDeploymentMode" -}}
+{{- $mode := .Values.serving.kserveDeploymentMode -}}
+{{- if not (has $mode (list "RawDeployment" "Standard")) -}}
+{{- fail "serving.kserveDeploymentMode must be RawDeployment or Standard" -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+
 {{/* True when the model-sync hook has a model to stage: the llm-service
       paths, or cpu-dev with a registry-resolved GGUF plus modelUrl. A
       cpu-dev deploy without modelUrl has nothing to stage. */}}

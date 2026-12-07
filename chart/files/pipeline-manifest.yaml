@@ -204,6 +204,7 @@ spec:
             - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
             - --vllm-image
             - vllm/vllm-openai:v0.34.0
+            - --kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE
             - --bff-image
             - quay.io/rh-ai-quickstart/noka-bff:0.1.0
             - --vector-store-name

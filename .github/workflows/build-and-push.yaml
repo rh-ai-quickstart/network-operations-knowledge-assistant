@@ -1,4 +1,4 @@
-# Builds the five application images via the Makefile CI contract
+# Builds the application images via the Makefile CI contract
 # (REGISTRY + VERSION, `make version` / build-all-images / push-all-images)
 # and tags them with the chart appVersion, the commit SHA, and latest/dev.
 # The osft-trainer image is published by a separate path-filtered job below.
@@ -39,7 +39,7 @@ permissions:
 env:
   REGISTRY: quay.io/rh-ai-quickstart
   FORCE_BUILD_ALL: ${{ inputs.force_build_all || 'FALSE' }}
-  IMAGE_REPOSITORIES: "quay.io/rh-ai-quickstart/noka-bff quay.io/rh-ai-quickstart/noka-ui quay.io/rh-ai-quickstart/noka-bootstrap quay.io/rh-ai-quickstart/noka-llama-server quay.io/rh-ai-quickstart/noka-evals"
+  IMAGE_REPOSITORIES: "quay.io/rh-ai-quickstart/noka-bff quay.io/rh-ai-quickstart/noka-ui quay.io/rh-ai-quickstart/noka-bootstrap quay.io/rh-ai-quickstart/noka-llama-server quay.io/rh-ai-quickstart/noka-guardrails quay.io/rh-ai-quickstart/noka-evals"
   OSFT_IMAGE_REPOSITORIES: "quay.io/rh-ai-quickstart/noka-osft-trainer"
 
 jobs:

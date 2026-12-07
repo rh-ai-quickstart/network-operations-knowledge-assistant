@@ -85,6 +85,14 @@ def test_inference_service_shape():
     assert args[3:] == ["--port", "8080", "--enable-tokenizer-info-endpoint", *DEFAULT_VLLM_ARGS]
 
 
+def test_standard_deployment_keeps_predictor_and_bridge_contract():
+    isvc, bridge, *_ = build_manifests(deployment_mode="Standard")
+
+    assert isvc["metadata"]["annotations"] == {"serving.kserve.io/deploymentMode": "Standard"}
+    assert isvc["spec"]["predictor"]["containers"][0]["name"] == "kserve-container"
+    assert bridge["spec"]["selector"] == {"app": f"isvc.{isvc['metadata']['name']}-predictor"}
+
+
 def test_inference_service_default_args_are_overridable():
     """A non-gpt-oss base model passes its own args (--tool-call-parser openai
     is model-specific; hardcoding it would break every other model)."""
@@ -235,6 +243,33 @@ def test_cli_up_requires_source_flags(monkeypatch):
         eval_endpoints_main(["up", "--run-id", "r1"])
 
     assert excinfo.value.code == 2
+
+
+def test_cli_applies_standard_mode(monkeypatch):
+    server = FakeK8sServer("noka")
+    patch_k8s(monkeypatch, server)
+    monkeypatch.setattr("bootstrap.eval_endpoints._ready", lambda *args: True)
+
+    exit_code = eval_endpoints_main(
+        [
+            "up",
+            "--run-id",
+            RUN_ID,
+            "--base-model",
+            BASE_MODEL,
+            "--checkpoint-s3-uri",
+            "s3://noka-artifacts/checkpoints/model/run",
+            "--bootstrap-image",
+            "registry/bootstrap:test",
+            "--bff-image",
+            "registry/bff:test",
+            "--kserve-deployment-mode=Standard",
+        ]
+    )
+
+    assert exit_code == 0
+    isvc = server.objects[("InferenceService", eval_llm_name(RUN_ID))]
+    assert isvc["metadata"]["annotations"]["serving.kserve.io/deploymentMode"] == "Standard"
 
 
 def test_cli_down_exits_zero(monkeypatch):

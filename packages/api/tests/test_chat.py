@@ -2,7 +2,10 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 import respx
 from httpx import Response
 
@@ -50,6 +53,61 @@ OGX_SSE_BODY = "\n".join(
         "",
     ]
 )
+
+
+@pytest.mark.parametrize("asgi_version", ["2.3", "2.4"])
+async def test_chat_disconnect_closes_the_guarded_upstream(monkeypatch, asgi_version):
+    from noka_bff.config import Settings
+    from noka_bff.routes.chat import chat
+    from noka_bff.schemas.chat import ChatRequest
+    from noka_bff.services.sessions import SessionStore
+    from starlette.requests import ClientDisconnect, Request
+
+    monkeypatch.setattr("noka_bff.services.chat_service.KEEPALIVE_INTERVAL_SECONDS", 0.001)
+    ping_sent = asyncio.Event()
+    upstream_closed = asyncio.Event()
+
+    async def upstream(messages):
+        try:
+            yield {"type": "delta", "text": "draft"}
+            await asyncio.Future()
+        finally:
+            upstream_closed.set()
+
+    async def receive():
+        await ping_sent.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if b'"type": "ping"' in message.get("body", b""):
+            ping_sent.set()
+            if asgi_version == "2.4":
+                raise OSError("client disconnected")
+            await asyncio.Future()
+
+    moderator = SimpleNamespace(
+        healthy=AsyncMock(return_value=(True, "")),
+        moderate_text=AsyncMock(return_value="safe input"),
+    )
+    state = SimpleNamespace(
+        settings=Settings(guardrails_enabled=True, ogx_model="test-model"),
+        sessions=SessionStore(max_sessions=2, max_messages=2),
+        ogx=SimpleNamespace(vector_store_ready=AsyncMock(return_value=True), stream_chat=upstream),
+        guardrails=moderator,
+    )
+    scope = {
+        "type": "http",
+        "asgi": {"spec_version": asgi_version},
+        "app": SimpleNamespace(state=state),
+    }
+    response = await chat(ChatRequest(message="BGP"), Request(scope))
+    try:
+        await asyncio.wait_for(response(scope, receive, send), timeout=1)
+    except ClientDisconnect:
+        assert asgi_version == "2.4"
+
+    assert upstream_closed.is_set()
+    assert moderator.moderate_text.await_count == 1
 
 
 @respx.mock

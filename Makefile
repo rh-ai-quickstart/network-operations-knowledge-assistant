@@ -123,7 +123,7 @@ PIPELINES_NAME ?= noka-pipelines
 PY_PACKAGES := packages/api packages/bootstrap packages/common packages/evals packages/osft-trainer packages/pipeline
 UI_PACKAGE := noka-ui
 # Application images built/pushed together (the chart references them all).
-APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-evals
+APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-guardrails noka-evals
 # OSFT trainer image, separate from APP_IMAGES: the torch image is huge and
 # only the fine-tuning TrainJob needs it. CI publishes it via the
 # path-filtered build-osft-images / push-osft-images contract.
@@ -225,7 +225,7 @@ dev:
 	wait
 
 ## containers-build: build all application images
-containers-build: containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals
+containers-build: containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-guardrails containers-build-evals
 
 ## version: print the release version (chart appVersion; CI image-tag source)
 version:
@@ -271,6 +271,10 @@ containers-build-bootstrap:
 # correct.
 containers-build-llama-server:
 	$(CONTAINER_TOOL) build --platform linux/amd64 -t $(IMAGE_REGISTRY)/noka-llama-server:$(IMAGE_TAG) -f serving/llama-server/Containerfile serving/llama-server
+
+.PHONY: containers-build-guardrails
+containers-build-guardrails:
+	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-guardrails:$(IMAGE_TAG) -f serving/guardrails/Containerfile .
 
 # OSFT trainer: built on demand for GPU clusters running the TrainJob;
 # not part of containers-build (the torch image is huge).
@@ -365,6 +369,14 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-dev.yaml --set serving.cpu.modelUrl=https://example.com/model.gguf > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -f chart/values-gpu.yaml -f chart/values-sdg.yaml > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true > /dev/null
+	@set -e; \
+	GUARDRAILS="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) \
+		--set guardrails.enabled=true --show-only templates/guardrails.yaml)"; \
+	printf '%s\n' "$$GUARDRAILS" | grep -qx 'kind: Deployment'; \
+	printf '%s\n' "$$GUARDRAILS" | grep -qx 'kind: Service'; \
+	if printf '%s\n' "$$GUARDRAILS" | grep -qx 'kind: NemoGuardrails'; then exit 1; fi
+	sh scripts/helm-reject.sh "guarded chat requires ogx-ai.route.enabled=false" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set guardrails.enabled=true --set ogx-ai.route.enabled=true
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set corpus.gsma.enabled=true > /dev/null
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set osft.enabled=true > /dev/null
@@ -408,6 +420,26 @@ helm-template: helm-dep
 	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ui.route.tls.termination=passthrough --set ui.route.tls.insecureEdgeTerminationPolicy=null > /dev/null
 	sh scripts/helm-reject.sh "osft: --base-model would render empty" \
 		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.enabled=false --set osft.enabled=true --set serving.modelId=""
+	# Kind-level discovery is explicit in offline renders. Test serve-only,
+	# the complete operator path, and every missing API independently.
+	@set -e; \
+	APIS='trainer.kubeflow.org/v1alpha1/TrainJob trainer.kubeflow.org/v1alpha1/TrainingRuntime datasciencepipelinesapplications.opendatahub.io/v1/DataSciencePipelinesApplication pipelines.kubeflow.org/v2beta1/Pipeline pipelines.kubeflow.org/v2beta1/PipelineVersion'; \
+	ALL_APIS="$$(printf '%s\n' $$APIS | paste -sd, -)"; \
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --api-versions v1/Namespace >/dev/null; \
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set osft.enabled=true \
+		--api-versions trainer.kubeflow.org/v1alpha1/TrainJob >/dev/null; \
+	helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set osft.enabled=true --set osft.trainJob.enabled=false \
+		--api-versions "v1/Namespace,trainer.kubeflow.org/v1alpha1/TrainingRuntime" >/dev/null; \
+	RUNTIME="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true \
+		--api-versions "v1/Namespace,$$ALL_APIS" -s templates/osft-trainingruntime.yaml)"; \
+	printf '%s\n' "$$RUNTIME" | grep -q '^kind: TrainingRuntime$$'; \
+	for missing_api in $$APIS; do \
+		AVAILABLE="$$(printf '%s\n' $$APIS | grep -Fvx "$$missing_api" | paste -sd, -)"; \
+		sh scripts/helm-reject.sh "Cluster does not serve $$missing_api" \
+			template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set pipelines.enabled=true \
+			--api-versions "v1/Namespace,kubeflow.org/v1/PyTorchJob,$$AVAILABLE"; \
+	done; \
+	echo "Trainer and DSPA API discovery verified"
 	# Model-swap consistency guards: changing serving.modelId without
 	# repointing ogx-ai.models.noka-llm.url or recompiling the pipeline
 	# manifest must fail the render (otherwise the OGX pod hangs on the
@@ -904,9 +936,6 @@ verify-deploy:
 	echo "== BFF (via UI proxy) =="; \
 	curl -sf "https://$$UI_HOST/health"; echo; \
 	curl -sf "https://$$UI_HOST/ready"; echo; \
-	echo "== OGX =="; \
-	OGX_HOST=$$(oc get route ogx-ai -n $(NAMESPACE) -o jsonpath='{.spec.host}'); \
-	curl -sf "https://$$OGX_HOST/v1/health"; echo; \
 	echo "== chat smoke test =="; \
 	CHAT=$$(curl -sf --max-time $(CHAT_SMOKE_TIMEOUT) -N -X POST "https://$$UI_HOST/api/chat" \
 		-H 'Content-Type: application/json' \
@@ -914,9 +943,9 @@ verify-deploy:
 	echo "$$CHAT" | head -c 400; echo; \
 	echo "$$CHAT" | grep -q '"type": "delta"' \
 		|| { echo "chat smoke FAILED: empty answer (no delta events)"; exit 1; }; \
-	echo "$$CHAT" | grep -q '"status": "ok"' \
-		|| { echo "chat smoke FAILED: degraded dependencies"; exit 1; }; \
-	echo "== helm test =="; \
+	printf '%s\n' "$$CHAT" | python3 -c 'import json, sys; events = (json.loads(line[6:]) for line in sys.stdin if line.startswith("data: ")); sys.exit(not any(event.get("type") == "done" and event.get("model") and event.get("deps", {}).get("status") == "ok" for event in events))' \
+		|| { echo "chat smoke FAILED: no completed model answer with healthy dependencies"; exit 1; }; \
+	echo "== helm test (internal OGX health and model registration) =="; \
 	helm test $(HELM_RELEASE) -n $(NAMESPACE); \
 	if oc get svc $(GUARDRAILS_SVC_NAME) -n $(NAMESPACE) >/dev/null 2>&1; then \
 		echo "== Guardrails (optional) =="; \

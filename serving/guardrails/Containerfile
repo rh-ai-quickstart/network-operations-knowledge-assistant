@@ -1,7 +1,5 @@
-# NeMo Guardrails server for the local compose stack (CPU path parity
-# with the TrustyAI-operated NemoGuardrails deployment in the chart).
-# Serves the same rails config the chart ships in the guardrails-config
-# ConfigMap (chart/files/guardrails), mounted as the "noka" config id.
+# NeMo Guardrails server for Kubernetes and Compose.
+# Kubernetes mounts the rails ConfigMap into the same config directory.
 FROM python:3.12-slim
 
 # Pinned: the relied-on surface is version-gated (/healthz from v0.24.0,
@@ -13,5 +11,7 @@ RUN pip install --no-cache-dir "nemoguardrails[server]==0.25.0"
 
 COPY chart/files/guardrails/ /config/noka/
 
+ENV HOME=/tmp
+USER 1001
 EXPOSE 8000
 CMD ["nemoguardrails", "server", "--config", "/config", "--port", "8000"]

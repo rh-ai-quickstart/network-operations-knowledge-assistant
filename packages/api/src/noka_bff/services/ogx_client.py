@@ -7,13 +7,15 @@ pgvector or the embedding model directly.
 import json
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 
 import httpx
 
 EVENT_OUTPUT_TEXT_DELTA = "response.output_text.delta"
 EVENT_COMPLETED = "response.completed"
 EVENT_RESPONSE_FAILED = "response.failed"
+EVENT_RESPONSE_INCOMPLETE = "response.incomplete"
 EVENT_ERROR = "error"
 SSE_DATA_PREFIX = "data: "
 SSE_DONE_SENTINEL = "data: [DONE]"
@@ -141,7 +143,7 @@ class OgxClient:
             body["guardrails"] = True
         return body
 
-    async def stream_chat(self, messages: list[dict]) -> AsyncIterator[dict]:
+    async def stream_chat(self, messages: list[dict]) -> AsyncGenerator[dict, None]:
         """Yield parsed events from OGX ``/v1/responses``.
 
         Yields ``{"type": "delta", "text": ...}`` for token deltas and
@@ -161,12 +163,15 @@ class OgxClient:
             ) as response:
                 if response.status_code != httpx.codes.OK:
                     raise OgxUnavailableError(f"OGX responded HTTP {response.status_code}")
-                async for event in self._parse_sse(response):
-                    yield event
+                async with aclosing(self._parse_sse(response)) as events:
+                    async for event in events:
+                        yield event
         except httpx.HTTPError as error:
             raise OgxUnavailableError(f"OGX unreachable: {error}") from error
+        except (ValueError, AttributeError, TypeError) as error:
+            raise OgxUnavailableError("OGX returned an invalid response stream") from error
 
-    async def _parse_sse(self, response: httpx.Response) -> AsyncIterator[dict]:
+    async def _parse_sse(self, response: httpx.Response) -> AsyncGenerator[dict, None]:
         pending_text = ""
         # Cited file_id -> [n] anchor number, in order of first appearance.
         # Per-stream state, so concurrent chats number anchors independently.
@@ -183,12 +188,19 @@ class OgxClient:
                 if text:
                     yield {"type": "delta", "text": text}
             elif event_type == EVENT_COMPLETED:
+                completed = payload.get("response", {})
+                if self._settings.guardrails_enabled:
+                    _validate_completed_response(completed)
                 if pending_text:
                     yield {"type": "delta", "text": pending_text}
                     pending_text = ""
-                citations = extract_citations(payload.get("response", {}), list(anchors))
+                citations = extract_citations(completed, list(anchors))
                 if citations:
                     yield {"type": "citations", "citations": citations}
+                if self._settings.guardrails_enabled:
+                    return
+            elif event_type == EVENT_RESPONSE_INCOMPLETE and self._settings.guardrails_enabled:
+                raise OgxUnavailableError("OGX response did not complete")
             elif event_type == EVENT_RESPONSE_FAILED:
                 # Server-side generation failure after the stream opened —
                 # surface it so chat degrades instead of an empty answer.
@@ -200,6 +212,8 @@ class OgxClient:
                 # Request-level failures (e.g. unknown model) arrive as error
                 # events inside an HTTP-200 stream.
                 raise OgxUnavailableError(f"OGX stream error: {payload.get('message', 'unknown')}")
+        if self._settings.guardrails_enabled:
+            raise OgxUnavailableError("OGX closed the stream before response completion")
         if pending_text:
             yield {"type": "delta", "text": pending_text}
 
@@ -273,6 +287,17 @@ def _substitute_anchors(text: str, anchors: dict[str, int]) -> str:
         return f"[{anchors[file_id]}]"
 
     return UUID_MARKER_PATTERN.sub(to_anchor, text)
+
+
+def _validate_completed_response(response: object) -> None:
+    if not isinstance(response, dict) or not response:
+        raise OgxUnavailableError("OGX returned an invalid completion")
+    if response.get("status", "completed") != "completed":
+        raise OgxUnavailableError("OGX response did not complete")
+    if "output" in response and not isinstance(response["output"], list):
+        raise OgxUnavailableError("OGX returned invalid completed output")
+    if "status" not in response and "output" not in response:
+        raise OgxUnavailableError("OGX returned an invalid completion")
 
 
 def extract_citations(response: dict, marker_ids: list[str] | None = None) -> list[dict]:

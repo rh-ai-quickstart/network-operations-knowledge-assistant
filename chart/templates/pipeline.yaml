@@ -59,7 +59,20 @@
 {{- /* Namespace substitution, then rewriteServiceUrls rewrites the
        manifest's baked in-cluster URLs (the sdg-teacher teacher URL) to
        release-prefixed names when global.prefixedServiceNames is set. */}}
+{{- $modeArg := "--kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE" }}
+{{- $modeLine := printf "(?m)^ *- %s\\n" $modeArg }}
+{{- if not (regexMatch $modeLine $manifest) }}
+{{- fail "chart/files/pipeline-manifest.yaml lacks the KServe deployment mode argument — re-run make pipelines-compile" }}
+{{- end }}
+{{- $mode := include "noka.kserveDeploymentMode" . }}
 {{- $rendered := $manifest | replace "NAMESPACE" .Release.Namespace }}
+{{- /* RawDeployment is the bootstrap default. Omitting the argument keeps
+       existing bootstrap images working until they can be rebuilt. */}}
+{{- if eq $mode "RawDeployment" }}
+{{- $rendered = regexReplaceAll $modeLine $rendered "" }}
+{{- else }}
+{{- $rendered = replace $modeArg (printf "--kserve-deployment-mode=%s" $mode) $rendered }}
+{{- end }}
 {{- $rendered = include "noka.rewriteServiceUrls" (dict "root" . "url" $rendered) }}
 {{ $rendered }}
 {{- end }}

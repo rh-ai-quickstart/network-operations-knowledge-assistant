@@ -1,16 +1,13 @@
 {{- if .Values.guardrails.enabled }}
-# NeMo Guardrails chat moderation: the TrustyAI operator deploys the
-# server from the NemoGuardrails CR using the rails in the
-# guardrails-config ConfigMap (chart/files/guardrails/*); the BFF
-# translates OGX's moderation calls to the guardrails /v1/checks API.
-#
-# PREREQUISITE (requires cluster approval): a TrustyAI operator build
-# shipping the NemoGuardrails CR type and `trustyai: Managed` on the
-# DataScienceCluster. Kind CI has no TrustyAI (chart/values-ci.yaml).
+{{- if and (index .Values "ogx-ai" "enabled") (index .Values "ogx-ai" "route" "enabled") }}
+{{- fail "guarded chat requires ogx-ai.route.enabled=false so browser clients use the BFF" }}
+{{- end }}
+{{- $serviceName := include "noka.serviceName" (dict "root" . "name" "guardrails") }}
+{{- $configName := include "noka.serviceName" (dict "root" . "name" "guardrails-config") }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: guardrails-config
+  name: {{ $configName }}
   labels:
     app.kubernetes.io/name: guardrails-config
     app.kubernetes.io/part-of: {{ .Chart.Name }}
@@ -27,34 +24,52 @@ data:
   actions.py: |
 {{ .Files.Get "files/guardrails/actions.py" | indent 4 }}
 ---
-apiVersion: trustyai.opendatahub.io/v1alpha1
-kind: NemoGuardrails
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: {{ .Values.guardrails.name }}
-  annotations:
-    # Cluster-internal only (OGX -> BFF -> guardrails): disable the
-    # operator's auth sidecars so the BFF reaches port 8000 directly.
-    security.opendatahub.io/enable-auth: "false"
+  name: {{ $serviceName }}
 spec:
-  nemoConfigs:
-    # The nemoConfigs name is the guardrails config id the BFF requests.
-    - name: {{ .Values.guardrails.configId }}
-      configMaps:
-        - guardrails-config
-  env:
-    # Placeholder for the config's main model entry; the pattern-only
-    # rails never call it.
-    - name: OPENAI_API_KEY
-      value: not-used
+  selector:
+    matchLabels:
+      app: {{ $serviceName }}
+  template:
+    metadata:
+      labels:
+        app: {{ $serviceName }}
+      annotations:
+        noka.io/helm-revision: {{ .Release.Revision | quote }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: guardrails
+          image: {{ include "noka.image" (dict "root" . "component" .Values.guardrails) | quote }}
+          imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
+          env:
+            # NeMo validates the unused main-model configuration at startup.
+            - name: OPENAI_API_KEY
+              value: not-used
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          volumeMounts:
+            - name: rails
+              mountPath: {{ printf "/config/%s" .Values.guardrails.configId | quote }}
+              readOnly: true
+      volumes:
+        - name: rails
+          configMap:
+            name: {{ $configName }}
 ---
-# Helm-controlled Service in front of the operator-managed deployment.
-# The BFF targets this name (not the operator's CR-named Service) so
-# renaming the CR never touches the BFF config. Release-prefixed when
-# global.prefixedServiceNames (GUARDRAILS_BASE_URL follows the helper).
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "noka.serviceName" (dict "root" . "name" "guardrails") }}
+  name: {{ $serviceName }}
   labels:
     app.kubernetes.io/name: guardrails
     app.kubernetes.io/part-of: {{ .Chart.Name }}
@@ -62,9 +77,9 @@ spec:
   type: ClusterIP
   ports:
     - port: 8000
-      targetPort: 8000
+      targetPort: http
       protocol: TCP
       name: http
   selector:
-    app: {{ .Values.guardrails.name }}
+    app: {{ $serviceName }}
 {{- end }}

@@ -17,8 +17,7 @@ ui:
 mlflow:
   enabled: false
 
-# No TrustyAI on the Kind cluster; validated via
-# `helm template --set guardrails.enabled=true`.
+# The wiring-only Kind job leaves moderation disabled.
 guardrails:
   enabled: false
 

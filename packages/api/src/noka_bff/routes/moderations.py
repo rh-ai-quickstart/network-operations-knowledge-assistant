@@ -6,15 +6,9 @@ OGX's responses provider posts ``{"input": <text>}`` to the configured
 forwards the text to the NeMo Guardrails check API and translates the
 verdict.
 
-CAUTION — the pinned OGX image FAILS OPEN here: its ``run_guardrails()``
-(quay.io/opendatahub/odh-ogx-core:rhoai-v3.5-ea1-latest = ogx-ai v1.0.2,
-as of 2026-11) swallows moderation-endpoint errors and treats them as
-"no violation", so
-the 502 below does NOT block content on that build (fail-closed
-moderation landed in ogx-ai v1.1.0+). The BFF closes the loop itself:
-when guardrails is enabled, ChatService refuses to proxy chat unless the
-guardrails canary check passes (see services/guardrails_client.py and
-services/chat_service.py).
+The pinned OGX image can treat errors from this endpoint as "no
+violation". ChatService also checks the prompt and complete candidate
+directly before forwarding or disclosing content.
 
 OGX submits both user prompts and model output text through this endpoint
 with the same payload shape, so the guardrails input rails run on both.
@@ -46,8 +40,7 @@ async def moderations(request: ModerationRequest, app_request: Request) -> dict:
     try:
         verdict = await app_request.app.state.guardrails.check_text(text)
     except GuardrailsUnavailableError as error:
-        # Non-200 so fail-closed OGX builds block the content; the pinned
-        # fail-open build ignores it (the chat-time gate enforces there).
+        # Report failure to OGX. The BFF checks content independently.
         logger.warning("moderation check failed: %s", error)
         raise HTTPException(status_code=502, detail=str(error)) from error
     return {"results": [verdict]}
