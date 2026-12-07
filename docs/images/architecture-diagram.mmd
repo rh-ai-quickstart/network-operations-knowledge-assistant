@@ -1,45 +1,26 @@
 flowchart TB
-  User([User]) -->|HTTP| Route["OpenShift Route"]
-  Route -->|HTTP| UI["Chat UI — React 19 + TypeScript + Vite, inline file_citation sources"]
-  UI -->|"REST /api/chat"| BFF["Chatbot BFF — FastAPI, graceful degradation"]
-  BFF -->|"Responses API /v1/responses + file_search"| OGX{{"RAG Orchestration — OGX, OTel-Embedding-109M inline (default)"}}
-  OGX -->|"vector_io provider binding, content + embedding + metadata rows"| VEC{{"Vector Store — PostgreSQL + pgvector"}}
+  User([User]) --> Route["OpenShift Route"] --> UI["Chat UI"] --> BFF["Chat API"]
+  BFF -->|"Input and buffered output checks when enabled"| MOD["NeMo Guardrails — fail closed"]
+  BFF -->|"Responses API + file search"| OGX["OGX RAG orchestration"]
+  OGX --> VEC["PostgreSQL + pgvector"]
+  OGX --> SERVE["GPU serving — GPT-OSS 20B, vLLM + KServe"]
+  OGX --> CPU["CPU serving — GPT-OSS 20B, vLLM CPU + KServe"]
+  OGX -.-> DEV["CPU development — llama.cpp"]
+  S4["S4 object storage"] --> ING["Docling parse, chunk and embed"] --> OGX
 
-  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| CPUSERV["Generation Serving CPU — vLLM CPU ServingRuntime + KServe, GPT OSS 20B"]
-  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, fine-tuned GPT OSS 20B"}}
-  OGX -->|"OpenAI chat/completions 🔒"| CPUSERV
-  OGX -->|"OpenAI chat/completions 🔒"| GPUSERV
-  DEV["Generation Serving CPU dev — llama.cpp llama-server, GPT OSS 20B GGUF (cpu-dev flag)"]
-  BFF -.->|"OpenAI chat/completions (cpu-dev flag only)"| DEV
-
-  S4{{"Object Storage — S4-backed S3 (aws-compatible-storage)"}}
-  S4 -->|"S3 demo corpus 🔒"| ING{{"Document Ingestion — Docling parse, chunking, embedding"}}
-  ING -->|"idempotent vector store registration"| OGX
-
-  BOOT["Bootstrap / Artifact Fetch — Python script"]
-  BOOT -->|"S3 🔒"| S4
-  BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| DEV
-  BOOT -->|"eval fixtures"| EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
-
-  S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub Workbench notebook, gpt-oss-120b teacher via vLLM TP2"]
-  SDG -->|"SDG outputs 🔒"| S4
-  S4 -->|"synthetic dataset 🔒"| FT["Fine-tuning — OSFT on GPT OSS 20B, Training Hub / Kubeflow TrainJob"]
-  FT -->|"checkpoint + GGUF 🔒"| S4
-  FT -->|"lineage metadata"| REG["Model Registry — MLflow (Postgres backend + S4 artifacts)"]
-  REG -.->|"registered model"| GPUSERV
-
-  EVAL -.->|"composite >= 0.70 quality gate"| GPUSERV
-  PLAY{{"Playground — RHOAI Gen AI Studio (optional, default off)"}} -.->|optional| GPUSERV
-
-  SECRETS["Secrets & Connections — RHOAI Connections: HF token, S4 credentials, model endpoint URLs"]
-  SECRETS -.->|"endpoint URLs 🔒"| BFF
-  SECRETS -.->|"HF token 🔒"| SDG
-  SECRETS -.->|"HF token 🔒"| FT
-  SECRETS -.->|"S4 credentials 🔒"| ING
-
-  subgraph legend ["Legend"]
-    direction LR
-    L_rect["Not a subchart"]
-    L_hex{{"Ready subchart"}}
-    L_sec["🔒 = Auth/secrets"]
-  end
+  UP["make up — preflight, Helm deployment and corpus seeding"] --> DSPA["Data Science Pipelines — optional GPU fine-tuning"]
+  DSPA --> DATA["Generate synthetic data with SDG Hub or reuse a validated dataset"]
+  S4 --> DATA
+  DATA --> FT["GPT-OSS 20B OSFT — Kubeflow Trainer v2 + Red Hat Training Hub"]
+  FT -->|"Candidate checkpoint"| S4
+  DSPA --> BASE["Pinned base model without retrieval"]
+  FT --> OSFT["OSFT candidate without retrieval"]
+  FT --> RAG["Same OSFT candidate with isolated RAG"]
+  BASE --> GATE["Three-way comparison gate"]
+  OSFT --> GATE
+  RAG --> GATE
+  GATE -->|"Pass"| PROMOTE["Stage in S4 and register in MLflow"]
+  PROMOTE -->|"Run-scoped gate and promotion receipts"| VERIFY["make up — validate receipts and checkpoint"]
+  VERIFY -->|"Activate and smoke-test"| SERVE
+  S4 -->|"Validate an existing vetted GPU checkpoint"| SERVE
+  GATE -->|"Fail"| STOP["Stop before promotion"]

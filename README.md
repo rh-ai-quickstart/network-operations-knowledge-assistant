@@ -41,58 +41,38 @@ Beyond the deployed assistant, the build-time pipeline generates synthetic data 
 
 ### Architecture diagrams
 
-![Architecture diagram: user traffic through the UI and BFF into OGX RAG orchestration, the pgvector vector store, and the device-keyed CPU/GPU generation backends, with S4 object storage feeding ingestion, and the SDG → fine-tuning → registry → evaluation build-time pipeline](docs/images/architecture-diagram.mmd)
+[Mermaid source](docs/images/architecture-diagram.mmd)
 
 ```mermaid
 flowchart TB
-  User([User]) -->|HTTP| Route["OpenShift Route"]
-  Route -->|HTTP| UI["Chat UI — React 19 + TypeScript + Vite, inline file_citation sources"]
-  UI -->|"REST /api/chat"| BFF["Chatbot BFF — FastAPI, graceful degradation"]
-  BFF -->|"Responses API /v1/responses + file_search"| OGX{{"RAG Orchestration — OGX, OTel-Embedding-109M inline (default)"}}
-  OGX -->|"vector_io provider binding, content + embedding + metadata rows"| VEC{{"Vector Store — PostgreSQL + pgvector"}}
+  User([User]) --> Route["OpenShift Route"] --> UI["Chat UI"] --> BFF["Chat API"]
+  BFF -->|"Input and buffered output checks when enabled"| MOD["NeMo Guardrails — fail closed"]
+  BFF -->|"Responses API + file search"| OGX["OGX RAG orchestration"]
+  OGX --> VEC["PostgreSQL + pgvector"]
+  OGX --> SERVE["GPU serving — GPT-OSS 20B, vLLM + KServe"]
+  OGX --> CPU["CPU serving — GPT-OSS 20B, vLLM CPU + KServe"]
+  OGX -.-> DEV["CPU development — llama.cpp"]
+  S4["S4 object storage"] --> ING["Docling parse, chunk and embed"] --> OGX
 
-  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| CPUSERV["Generation Serving CPU — vLLM CPU ServingRuntime + KServe, GPT OSS 20B"]
-  BFF -->|"OpenAI chat/completions 🔒 switchable CPU/GPU"| GPUSERV{{"Generation Serving GPU — vLLM + KServe, GPT-OSS 20B"}}
-  OGX -->|"OpenAI chat/completions 🔒"| CPUSERV
-  OGX -->|"OpenAI chat/completions 🔒"| GPUSERV
-  DEV["Generation Serving CPU dev — llama.cpp llama-server, GPT OSS 20B GGUF (cpu-dev flag)"]
-  BFF -.->|"OpenAI chat/completions (cpu-dev flag only)"| DEV
-
-  S4{{"Object Storage — S4-backed S3 (aws-compatible-storage)"}}
-  S4 -->|"S3 demo corpus 🔒"| ING{{"Document Ingestion — Docling parse, chunking, embedding"}}
-  ING -->|"idempotent vector store registration"| OGX
-
-  BOOT["Bootstrap / Artifact Fetch — Python script"]
-  BOOT -->|"S3 🔒"| S4
-  BOOT -->|"pre-converted fine-tuned GGUF checkpoint"| DEV
-  EVAL["Evaluation — Eval Hub, lm-eval telecom-QA MCQ + RAGAS"]
-
-  S4 -->|"datasets 🔒"| SDG["Synthetic Data Generation — SDG Hub (in-cluster Job, gpt-oss-120b teacher via vLLM; Workbench notebook for interactive iteration)"]
-  SDG -->|"SDG outputs 🔒"| S4
-  S4 -->|"synthetic dataset 🔒"| FT["Fine-tuning — OSFT on GPT OSS 20B, Training Hub / Kubeflow TrainJob"]
-  FT -->|"checkpoint + GGUF 🔒"| S4
-  FT -->|"lineage metadata"| REG["Model Registry — MLflow (Postgres backend + S4 artifacts)"]
-  REG -.->|"registered model"| GPUSERV
-
-  EVAL -.->|"composite >= 0.70 quality gate"| GPUSERV
-  PLAY{{"Playground — RHOAI Gen AI Studio (optional, default off)"}} -.->|optional| GPUSERV
-
-  SECRETS["Secrets & Connections — RHOAI Connections: HF token, S4 credentials, model endpoint URLs"]
-  SECRETS -.->|"endpoint URLs 🔒"| BFF
-  SECRETS -.->|"HF token 🔒"| SDG
-  SECRETS -.->|"HF token 🔒"| FT
-  SECRETS -.->|"S4 credentials 🔒"| ING
-
-  subgraph legend ["Legend"]
-    direction LR
-    L_rect["Not a subchart"]
-    L_hex{{"Ready subchart"}}
-    L_sec["🔒 = Auth/secrets"]
-  end
+  UP["make up — preflight, Helm deployment and corpus seeding"] --> DSPA["Data Science Pipelines — optional GPU fine-tuning"]
+  DSPA --> DATA["Generate synthetic data with SDG Hub or reuse a validated dataset"]
+  S4 --> DATA
+  DATA --> FT["GPT-OSS 20B OSFT — Kubeflow Trainer v2 + Red Hat Training Hub"]
+  FT -->|"Candidate checkpoint"| S4
+  DSPA --> BASE["Pinned base model without retrieval"]
+  FT --> OSFT["OSFT candidate without retrieval"]
+  FT --> RAG["Same OSFT candidate with isolated RAG"]
+  BASE --> GATE["Three-way comparison gate"]
+  OSFT --> GATE
+  RAG --> GATE
+  GATE -->|"Pass"| PROMOTE["Stage in S4 and register in MLflow"]
+  PROMOTE -->|"Run-scoped gate and promotion receipts"| VERIFY["make up — validate receipts and checkpoint"]
+  VERIFY -->|"Activate and smoke-test"| SERVE
+  S4 -->|"Validate an existing vetted GPU checkpoint"| SERVE
+  GATE -->|"Fail"| STOP["Stop before promotion"]
 ```
 
-The runtime answer path is the left column: the user reaches the React chat UI through an OpenShift Route, the UI calls the FastAPI BFF, and the BFF forwards the query to the OGX RAG orchestrator, which retrieves passages from the PostgreSQL + pgvector vector store and augments the prompt sent to the generation backend. The generation backend is device-keyed, and every path used for real serving is vLLM behind a KServe InferenceService: the GPU path uses the standard vLLM ServingRuntime, the CPU path (the chart default) a vLLM CPU ServingRuntime. A development flag (`SERVING_DEVICE=cpu-dev`) keeps the self-serve llama.cpp stack for quick local iteration without the serving operators. The S4 object store holds the demo corpus, which a seed job parses (Docling), chunks, embeds, and registers into the vector store at install time. The right side shows the build-time pipeline (synthetic data generation, OSFT fine-tuning, MLflow model registry, and the evaluation quality gate) that produces a candidate model. A GPU deployment can load a promoted checkpoint from S4 after the candidate passes evaluation.
-
+The chat API sends questions to OGX, which retrieves indexed runbook passages and uses the configured model to generate answers with citations. When moderation is enabled, the API checks input and buffers model output until Guardrails approves it. The GPU fine-tuning path prepares a candidate, compares all three evaluation legs, and verifies the promoted checkpoint before activation.
 
 ## Requirements
 
@@ -179,7 +159,7 @@ make containers-build IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_TAG="$IMAGE_TAG"
 make push-all-images REGISTRY="$IMAGE_REGISTRY" VERSION="$IMAGE_TAG"
 ```
 
-This builds the five application images (`noka-bff`, `noka-ui`, `noka-bootstrap`, `noka-llama-server`, `noka-evals`) and pushes them to your registry. If you enable the fine-tuning path (`osft.enabled`), also build and push its trainer image: `make containers-build-osft containers-push-osft` (same `IMAGE_TAG`).
+This builds the six application images (`noka-bff`, `noka-ui`, `noka-bootstrap`, `noka-llama-server`, `noka-guardrails`, `noka-evals`) and pushes them to your registry. If you enable the fine-tuning path (`osft.enabled`), also build and push its trainer image: `make containers-build-osft containers-push-osft` (same `IMAGE_TAG`).
 
 3. Deploy to your OpenShift cluster:
 
@@ -218,15 +198,13 @@ This renders a dedicated vLLM `--runner pooling` Deployment (GPU) that OGX calls
 
 #### Guardrails (optional chat moderation)
 
-Chat input/output moderation (NeMo Guardrails, deployed by the TrustyAI operator) is disabled by default: enabling it requires a TrustyAI operator build that ships the `NemoGuardrails` CR and `trustyai: Managed` on the DataScienceCluster (see the `guardrails` section of `chart/values.yaml`). Enable it with:
+The chart deploys NeMo Guardrails as a private CPU workload for chat input and output moderation. The Helm chart defaults to disabled, and the GPU profile for `make up` enables moderation by default. Set `ENABLE_GUARDRAILS` in `.env` to override the profile. Guarded deployments keep the OGX route disabled so browser clients use the BFF. To enable it with `make deploy`, run:
 
 ```bash
 make deploy HELM_SET="--set guardrails.enabled=true"
 ```
 
-This enablement is one-shot: nothing persists the flag, so the next plain `make deploy` re-disables guardrails. To keep it on across deploys, set `HELM_SET` in your gitignored `.env` (same format as `.env.example`).
-
-On the OGX side, flipping `guardrails.enabled` only rewrites the `ogx-run-config` ConfigMap (the moderation endpoint OGX calls); the guardrails stack itself is created/removed outright by Helm when the flag flips, and the BFF rolls on its `noka.io/helm-revision` annotation. The ogx-ai subchart carries no rollout annotation of its own, so `make deploy` additionally passes a sha256 checksum of that ConfigMap — plus the `ogx-ai-env` Secret, whose `envFrom`-consumed data does not otherwise change the pod template — as the `noka.io/ogx-run-config-checksum` pod annotation (`scripts/ogx-run-config-checksum.sh`): the OGX pods roll when the config content changes and stay put otherwise. If you upgrade with bare `helm upgrade` instead of `make deploy`, the checksum is not injected: restart OGX manually after any run-config change (`oc rollout restart deployment/ogx-ai -n <namespace>`), otherwise chat streams unmoderated while the health endpoints stay green.
+Keep the Helm setting in your gitignored `.env` to apply it on subsequent deploys. When enabled, the BFF checks input before forwarding it and buffers the complete model reply and citations until output approval. A rejection blocks the content. An unavailable moderator or invalid verdict returns an error without releasing the content. The Services status check uses a moderation canary.
 
 ### Validating the deployment
 
@@ -236,7 +214,7 @@ On the OGX side, flipping `guardrails.enabled` only rewrites the `ogx-run-config
    make verify-deploy NAMESPACE=<your-namespace>
    ```
 
-   This checks the Helm release status, the UI and OGX routes, the BFF `/health` and `/ready` endpoints, the OGX `/v1/health` endpoint, sends a chat request end-to-end, and runs the included Helm test (`noka-test-model-access`, which verifies the served model is reachable and registered).
+   This checks the Helm release and UI route, probes the BFF through the UI proxy, and sends an end-to-end chat request. The Helm test checks internal OGX health and model registration. When Guardrails is enabled, the smoke test also checks its health and verifies that the moderation policy approves benign content and blocks disallowed content.
 
    During startup, the BFF `/ready` endpoint reports whether dependencies are configured. Open the **Services** tab for live dependency status while the predictor loads and the corpus seed job runs.
 
@@ -253,7 +231,6 @@ On the OGX side, flipping `guardrails.enabled` only rewrites the `ogx-run-config
    ```
    UI: OK (<ui-route-host>)
    {"status":"ok","service":"noka-bff", ...}
-   {"status":"OK"}
    == chat smoke test ==
    ... session ... done ... model noka-llm/openai/gpt-oss-20b ...
    == helm test ==
@@ -328,19 +305,19 @@ GPT-OSS 20B (MXFP4, ~13 GB weights). On the GPU path it is served by vLLM 0.11.x
 
 ### Deploy with `make up`
 
-Copy `.env.example` to `.env`. For CPU development set `SERVING_DEVICE=cpu-dev`.
-For GPU serving set `SERVING_DEVICE=gpu` and `SERVING_CHECKPOINT_URI` to a
-vetted promoted checkpoint. Run the capability checks, then deploy:
+Copy `.env.example` to `.env` and set the deployment profile.
+
+- For local Compose, set `SERVING_DEVICE=compose`. For cluster CPU development, set `SERVING_DEVICE=cpu-dev`.
+- For vLLM CPU serving on OpenShift, set `SERVING_DEVICE=cpu`.
+- To serve an existing vetted GPU checkpoint, set `SERVING_DEVICE=gpu` and `SERVING_CHECKPOINT_URI`.
+- To train and activate a GPU candidate, set `SERVING_DEVICE=gpu` and `RUN_FINETUNE_PIPELINE=true`. Configure the teacher or reusable dataset, independent judge, and pinned evaluation inputs in `.env`. Automatic promotion requires an authorized MLflow registry.
 
 ```bash
 make preflight
 make up
 ```
 
-The command prints the chatbot URL after seeding and chat verification.
-Cluster credentials go through Kubernetes Secrets. GPU training and automatic
-activation require a W-03-compatible pipeline with run-scoped promotion
-receipts.
+On OpenShift, `make up` reconciles the Helm release and seeds and verifies the corpus. In training mode it compiles the pipeline from resolved deployment values, submits the matching version to Data Science Pipelines, and monitors the run. It verifies the run-scoped `gate.json` and `promotion.json` receipts and the staged checkpoint before activating the GPU predictor. Failed comparisons stop promotion. After correcting a failed attempt, run `make up RETRY_FAILED=1` to retry it. The command prints the chatbot URL after readiness and chat verification.
 
 ### Fine-tuning pipeline (Data Science Pipelines)
 
@@ -374,7 +351,9 @@ make pipeline-run PIPELINE_PARAMS="--param epochs=1 --param dataset-s3-key=sdg/s
 
 The CPU dataset step validates the rows and logs the source URI and SHA-256 snapshot URI before the trainer is created. Development runs produce a run-scoped raw checkpoint and skip evaluation and promotion. Leave `dataset_s3_key` empty to run the full pipeline.
 
-The per-run hyperparameters (epochs, effective batch size, learning rate, unfreeze ratio) are pipeline parameters; everything about the model and stack is baked at compile time. Each run stands up its own serving path for the **tuned** checkpoint — a KServe InferenceService, a bridge Service (`noka-tuned-llm`, exposed to OGX as the inert `noka-llm-tuned` provider), and a per-run eval BFF — so the composite gate scores the candidate, not the deployed base model. The gate decides in-pipeline: a passing run stages the checkpoint to the gated `models/` prefix and registers it in MLflow; a failing run (or one killed mid-flight — the endpoints are an exit handler) leaves the serving layer untouched. The static chart TrainJob remains as the manual path when pipelines are disabled.
+The per-run hyperparameters include epochs, effective batch size, learning rate, and unfreeze ratio. A full run compares the pinned base model without retrieval, the OSFT candidate without retrieval, and the same candidate with an isolated RAG stack built from the frozen corpus. Judge checks cover correctness, off-topic refusal, and contrast questions across all three legs. Telecom-QA and ORANBench multiple-choice checks compare the base and OSFT-only legs. RAGAS measures the OSFT + RAG leg.
+
+The gate requires a four-percentage-point correctness improvement at each step, no regression on refusal or contrast, and no regression on either multiple-choice benchmark. It also enforces correctness of at least 0.75 for both candidate legs, off-topic refusal of at least 0.90 for OSFT + RAG, RAGAS faithfulness of at least 0.70, and a composite score of at least 0.70. Missing or inconsistent evidence fails the gate. A passing run stages the checkpoint under `models/` and publishes run-scoped receipts. It registers the checkpoint when MLflow is enabled, which automatic activation requires. The pipeline cleans up the temporary evaluation endpoints through its exit handler. The static chart TrainJob remains available for manual training when pipelines are disabled.
 
 #### Serve the promoted checkpoint
 

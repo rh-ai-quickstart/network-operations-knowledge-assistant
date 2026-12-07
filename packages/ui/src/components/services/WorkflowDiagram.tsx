@@ -36,6 +36,7 @@ const NODES: DiagramNode[] = [
   { id: "model", label: "Model serving", sublabel: "llama.cpp / vLLM", x: 700, y: 40 },
   { id: "s4", label: "S4 storage", sublabel: "corpus + models", x: 180, y: 190 },
   { id: "seed", label: "Seed job", sublabel: "chunk + embed", x: 340, y: 190 },
+  { id: "guardrails", label: "Guardrails", sublabel: "fail-closed checks", x: 340, y: 126 },
   { id: "vector-store", label: "pgvector", sublabel: "vector store", x: 520, y: 190 },
 ]
 
@@ -55,6 +56,13 @@ const EDGES: DiagramEdge[] = [
   },
   { from: "s4", to: "seed", label: "corpus", path: "M 310 216 L 340 216" },
   { from: "seed", to: "ogx", label: "ingest", path: "M 470 200 L 545 92" },
+  {
+    from: "bff",
+    to: "guardrails",
+    label: "moderate when enabled",
+    path: "M 405 92 L 405 126",
+    labelAt: { x: 413, y: 112, anchor: "start" },
+  },
 ]
 
 const STATUS_LABELS: Record<ServiceHealth, string> = {
@@ -99,7 +107,7 @@ export function WorkflowDiagram({ statuses }: { statuses: Record<string, Service
         viewBox="0 0 860 280"
         className="workflow-diagram"
         role="img"
-        aria-label="Architecture workflow: NOC engineer chats through the UI and BFF to OGX, which retrieves from pgvector and generates with the model server; the S4 seed job ingests the corpus into OGX."
+        aria-label="Architecture workflow: NOC engineer chats through the UI and BFF to OGX, which retrieves from pgvector and generates with the model server; the S4 seed job ingests the corpus into OGX. When Guardrails is enabled, the BFF releases only approved content."
       >
         <defs>
           <marker
@@ -199,6 +207,13 @@ export function WorkflowDiagram({ statuses }: { statuses: Record<string, Service
           </li>
         ))}
       </ul>
+      <p>
+        With GPU fine-tuning enabled, <code>make up</code> submits a Data Science Pipelines run.
+        Training Hub applies OSFT to GPT-OSS 20B using generated or reused data. The gate compares
+        the base model, OSFT alone, and OSFT with RAG. After a pass, the pipeline stages the
+        checkpoint in S4 and registers it in MLflow. <code>make up</code> verifies the run receipts
+        before activating the checkpoint.
+      </p>
     </>
   )
 }
