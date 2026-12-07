@@ -36,6 +36,10 @@ PET_NPROC_PER_NODE=gpu \
     --max-tokens-per-gpu=1024
 ```
 
-With `S4_*` settings configured, the trainer accepts an `s3://` dataset path and uploads the result. For a development run, select a smaller supported model with `--base-model` and set `--epochs=1`.
+With `S4_*` settings configured, the trainer accepts an `s3://` dataset path and uploads the result.
+
+### Run a quantized development smoke test
+
+Use `--base-model=tiny-random/gpt-oss-mxfp4 --epochs=1 --effective-batch-size=4` with a small SDG JSONL file and one CUDA GPU. Set `PET_NPROC_PER_NODE=1` for the command above. The fixture has random weights and exercises MXFP4 loading and export for development checks. [Tiny GPT-OSS MXFP4 fixture](https://huggingface.co/tiny-random/gpt-oss-mxfp4)
 
 Run the trainer's unit tests from the root with `uv run --python 3.12 --package noka-osft-trainer pytest packages/osft-trainer/tests`. Add `--group train` before `pytest` to include the training dependencies.
