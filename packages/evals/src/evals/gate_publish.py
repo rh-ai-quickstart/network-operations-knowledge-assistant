@@ -6,11 +6,14 @@ import os
 import sys
 from pathlib import Path
 
+from botocore.exceptions import BotoCoreError, ClientError
 from common.mlflow import MlflowEvalsClient, MlflowResultsError
+from common.s4 import PIPELINE_RECEIPT_PREFIX_ENV, mirror_pipeline_receipt
 
 from evals import gate
 
 EXIT_BY_VERDICT = {"pass": 0, "reject": 1, "error": 1}
+RUN_ID_ENV = "NOKA_PIPELINE_RUN_ID"
 
 
 def _log_report(report: dict) -> None:
@@ -42,6 +45,17 @@ def _log_report(report: dict) -> None:
         print("The comparison report was saved. MLflow tracking failed.", file=sys.stderr)
 
 
+def _mirror_report(report: dict, payload: bytes) -> None:
+    if not os.environ.get(PIPELINE_RECEIPT_PREFIX_ENV):
+        return
+    run_id = report.get("run_id")
+    if run_id is None and report["status"] == "error":
+        return
+    if not run_id or run_id != os.environ.get(RUN_ID_ENV):
+        raise ValueError("comparison report does not belong to this run")
+    mirror_pipeline_receipt(run_id, "gate.json", payload)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comparison-dir", required=True)
@@ -52,13 +66,15 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.unlink(missing_ok=True)
         status = gate.main(["--comparison-dir", args.comparison_dir, "--output", str(args.output)])
-        report = json.loads(args.output.read_bytes())
+        payload = args.output.read_bytes()
+        report = json.loads(payload)
         verdict = report["status"]
         if EXIT_BY_VERDICT.get(verdict) != status or report["passed"] is not (verdict == "pass"):
             raise ValueError("comparison exit code and report verdict disagree")
+        _mirror_report(report, payload)
         args.verdict_output.parent.mkdir(parents=True, exist_ok=True)
         args.verdict_output.write_text(verdict, encoding="utf-8")
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, BotoCoreError, ClientError) as error:
         print(f"Could not publish comparison verdict: {error}", file=sys.stderr)
         return 1
     _log_report(report)

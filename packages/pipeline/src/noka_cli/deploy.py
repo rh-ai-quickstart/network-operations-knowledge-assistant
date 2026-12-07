@@ -1,0 +1,702 @@
+"""Reconcile infrastructure, a promotion attempt, and verified chat serving."""
+
+import hashlib
+import json
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.error import URLError
+from uuid import UUID, uuid4
+
+from botocore.exceptions import BotoCoreError, ClientError
+from noka_pipeline.up_pipeline import (
+    CompiledPipeline,
+    Pipeline,
+    PipelineError,
+    PipelineVersion,
+    compile_for_up,
+    parse_record,
+)
+
+from .checks import (
+    INFRA_TIMEOUT,
+    capacity_with_serving,
+    predictor_name,
+    preflight,
+    ready_condition,
+    verify_chat,
+    wait_moderation,
+    wait_predictor,
+)
+from .cluster import Cluster, UpError, healthy, request, wait_for
+from .config import Config, new_secret, validate_comparison_profile
+from .release import Release, digest, job_name
+from .state import ReleaseState, release_lock
+from .storage import SEED_DATASET_KEY, Storage, corpus_digest, open_storage, secret_value
+
+RUN_TERMINAL = {"succeeded", "failed", "canceled", "cancelled", "skipped"}
+GPU_RELEASE_TIMEOUT = 10 * 60
+OGX_PORT = 8321
+BACKING_SECRETS = {
+    "pgvector": ("user", "password", "host", "port", "dbname"),
+    "s4-credentials": ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
+}
+STAGED_MANIFEST = "_manifest.json"
+RECEIPT_POLICY = "noka-three-way-v1"
+
+
+class RunFailed(UpError):
+    """KFP reported a terminal run that cannot be activated."""
+
+
+def phase_values(values: dict, checkpoint: str, *, hold: bool, teacher: bool = False) -> dict:
+    phase = deepcopy(values)
+    serving = phase["serving"]
+    serving["holdChatbot"] = hold
+    serving["promotedCheckpointUri"] = checkpoint
+    phase["sdg"]["teacher"]["enabled"] = teacher
+    if serving["device"] == "gpu" and checkpoint:
+        model = predictor_name(phase)
+        phase["ogx-ai"]["models"]["noka-llm"]["url"] = f"http://{model}-vllm:80/v1"
+    return phase
+
+
+def compile_deployment(
+    config: Config, output: Path, *, require_promotion: bool
+) -> CompiledPipeline:
+    return compile_for_up(
+        config.values,
+        output,
+        namespace=config.namespace,
+        release=config.release,
+        require_promotion=require_promotion,
+    )
+
+
+def _secret_copy(secret: dict, namespace: str) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": secret["metadata"]["name"], "namespace": namespace},
+        "type": secret.get("type", "Opaque"),
+        "data": secret["data"],
+    }
+
+
+def _backup_name(release: str, name: str) -> str:
+    return f"{release}-up-migration-{name}"
+
+
+def prepare_secrets(cluster: Cluster, config: Config, installed: bool) -> dict[str, dict]:
+    entered = {secret["metadata"]["name"]: secret for secret in config.secrets}
+    names = set(config.required_secrets) | set(entered) | {"hf-token", "eval-judge-key"}
+    return {
+        name: saved
+        for name in sorted(names)
+        if (saved := _prepare_secret(cluster, config, name, entered.get(name), installed))
+    }
+
+
+def _prepare_secret(
+    cluster: Cluster, config: Config, name: str, desired: dict | None, installed: bool
+) -> dict | None:
+    existing = cluster.get("secret", name)
+    backup_name = _backup_name(config.release, name)
+    backup = cluster.get("secret", backup_name)
+    if not existing and backup:
+        restored = _secret_copy(backup, cluster.namespace)
+        restored["metadata"]["name"] = name
+        cluster.apply(restored)
+        existing = restored
+    if not (desired or existing) and name in config.required_secrets:
+        desired = None if installed else new_secret(config, name)
+        if not desired:
+            raise UpError(f"Provision the required Secret {name} before deploying.")
+    if desired:
+        _sync_secret(cluster, name, existing, desired)
+        existing = cluster.get("secret", name)
+    _check_secret(name, existing)
+    annotations = existing.get("metadata", {}).get("annotations", {})
+    if annotations.get("meta.helm.sh/release-name") == config.release:
+        saved = _secret_copy(existing, cluster.namespace)
+        saved["metadata"]["name"] = backup_name
+        cluster.apply(saved)
+        return _secret_copy(existing, cluster.namespace)
+    return _secret_copy(existing, cluster.namespace) if backup else None
+
+
+def _check_secret(name: str, secret: dict) -> None:
+    fields = secret.get("data", {})
+    missing = [key for key in BACKING_SECRETS.get(name, ()) if not secret_value(fields, key)]
+    if missing:
+        raise UpError(f"Secret {name} is missing required keys: {', '.join(missing)}.")
+
+
+def _sync_secret(cluster: Cluster, name: str, existing: dict, desired: dict) -> None:
+    if not existing:
+        cluster.apply(desired)
+        return
+    fields = existing.get("data", {})
+    changes = {
+        key: value
+        for key, value in desired["stringData"].items()
+        if secret_value(fields, key) != value
+    }
+    if not changes:
+        return
+    if name in BACKING_SECRETS:
+        raise UpError(
+            f"Configured credentials differ from the active {name} Secret. Rotate the backing service first."
+        )
+    cluster.apply(desired)
+
+
+@dataclass(frozen=True)
+class Activation:
+    checkpoint: str
+    training_digest: str = ""
+    manifest_sha256: str = ""
+
+
+class Orchestrator:
+    def __init__(self, config: Config, cluster: Cluster, release: Release, *, retry_failed: bool):
+        self.config = config
+        self.cluster = cluster
+        self.release = release
+        self.retry_failed = retry_failed
+        self.compiled: CompiledPipeline | None = None
+        self.legacy_secrets: dict[str, dict] = {}
+        self.chart_digest = ""
+
+    def prepare(self) -> None:
+        preflight(self.cluster, self.config)
+        if self.config.run_finetune:
+            output = self.release.chart / "files" / "pipeline-manifest.yaml"
+            self.compiled = compile_deployment(self.config, output, require_promotion=True)
+            validate_comparison_profile(self.config.values)
+            self.config.values["orchestration"]["pipelineDigest"] = self.compiled.digest
+        self.chart_digest = digest(
+            {
+                path.relative_to(self.release.chart).as_posix(): hashlib.sha256(
+                    path.read_bytes()
+                ).hexdigest()
+                for path in self.release.chart.rglob("*")
+                if path.is_file()
+            }
+        )
+        self.release.render(phase_values(self.config.values, self.config.checkpoint_uri, hold=True))
+
+    def check(self) -> None:
+        self.prepare()
+        state = ReleaseState(self.cluster, self.config.release)
+        if self.config.mode == "gpu" and not (
+            self.compiled or self.config.checkpoint_uri or state.values.get("verified_checkpoint")
+        ):
+            raise UpError("GPU chat needs PROMOTED_CHECKPOINT_URI or RUN_FINETUNE_PIPELINE=true.")
+
+    def run(self) -> str:
+        self.check()
+        if not self.cluster.get("namespace", self.config.namespace):
+            self.cluster.oc("create", "namespace", self.config.namespace)
+        with release_lock(self.cluster, self.config.release):
+            return self.reconcile(ReleaseState(self.cluster, self.config.release))
+
+    def reconcile(self, state: ReleaseState) -> str:
+        status = self.release.status()
+        previous = int(state.values.get("verified_revision", 0))
+        self._recover_helm(status, previous)
+        chosen = ""
+        if self.config.mode == "gpu":
+            chosen = self.config.checkpoint_uri or state.values.get("verified_checkpoint", "")
+        if not chosen and self.config.mode == "gpu" and not self.compiled:
+            raise UpError("GPU chat needs PROMOTED_CHECKPOINT_URI or RUN_FINETUNE_PIPELINE=true.")
+        active_attempt = attempt_in_progress(state)
+        if active_attempt and not self.compiled:
+            raise UpError(
+                "A fine-tuning attempt is in progress. Restore its original configuration to resume it."
+            )
+        identity = self._seed_identity()
+        training = self._training_identity(identity)
+        if active_attempt and state.values["training_digest"] != training:
+            raise UpError(
+                "The in-flight run uses different inputs. Resume it with its original configuration."
+            )
+        self.legacy_secrets = prepare_secrets(self.cluster, self.config, installed=bool(status))
+        selected = Activation(chosen, training)
+        if self.compiled and state.values.get("verified_training_digest") != training:
+            selected = self._train(state, chosen, identity, training)
+        else:
+            previous_checkpoint = (
+                state.values.get("verified_checkpoint", "") if self.config.mode == "gpu" else ""
+            )
+            baseline = phase_values(self.config.values, previous_checkpoint, hold=not previous)
+            self._apply_phase(baseline)
+            self._seed(baseline, identity)
+        return self._activate(state, selected, previous)
+
+    def _recover_helm(self, status: dict, previous: int) -> None:
+        condition = status.get("info", {}).get("status", "")
+        if not condition.startswith("pending-"):
+            return
+        if not previous:
+            raise UpError(
+                "Helm is pending with no verified revision. Resolve the pending Helm operation and rerun make up."
+            )
+        self.release.rollback(previous)
+
+    def _seed_identity(self) -> str:
+        values = self.config.values
+        return digest(
+            [
+                values["bootstrap"],
+                values["global"]["imageRegistry"],
+                values["global"]["imageTag"],
+                values["corpus"],
+                values["embedding"],
+                values["bff"]["ogxVectorStoreName"],
+                corpus_digest(self.config.corpus_custom_dir),
+            ]
+        )
+
+    def _training_identity(self, seed: str) -> str:
+        if self.compiled is None:
+            return ""
+        return digest(
+            [
+                self.compiled.digest,
+                seed,
+                self.config.dataset_s3_key,
+                self.config.corpus_manifest_sha256,
+                self.config.judge_revision,
+            ]
+        )
+
+    def _apply_phase(self, values: dict) -> int:
+        desired = deepcopy(values)
+        phase = digest([self.chart_digest, desired])
+        desired["orchestration"]["phaseDigest"] = phase
+        status = self.release.status()
+        if status.get("info", {}).get("status") == "deployed":
+            if self.release.values().get("orchestration", {}).get("phaseDigest") == phase:
+                return int(status["version"])
+        try:
+            return self.release.apply(desired)
+        finally:
+            for name, secret in self.legacy_secrets.items():
+                if not self.cluster.get("secret", name):
+                    self.cluster.apply(secret)
+
+    def _seed(self, values: dict, identity: str) -> None:
+        self._job(values, identity, "bootstrap")
+        if self.config.mode == "cpu-dev" and values["mlflow"]["enabled"]:
+            cpu = values["serving"]["cpu"]
+            if cpu["modelRegistry"]["enabled"] and cpu["modelUrl"]:
+                self._job(values, digest([identity, cpu]), "modelSync")
+        if self.config.corpus_custom_dir:
+            self.cluster.check_write()
+            with self._storage() as storage:
+                storage.upload_corpus(self.config.corpus_custom_dir)
+        wait_for(
+            "OGX data service",
+            lambda: healthy(self.cluster, "ogx-ai", OGX_PORT, "/v1/health"),
+            INFRA_TIMEOUT,
+        )
+        self._job(values, identity, "seed")
+        with self._storage() as storage:
+            if not storage.has(SEED_DATASET_KEY):
+                raise UpError(
+                    "Seed Job is complete but its S4 output is missing. Reconcile the seed Job and retry."
+                )
+        _verify_vector_store(self.cluster, values["bff"]["ogxVectorStoreName"])
+
+    def _storage(self):
+        return open_storage(self.cluster, self.config.values["bootstrap"]["bucket"])
+
+    def _job(self, values: dict, identity: str, job: str) -> None:
+        self.release.run_job(
+            values, job_name(self.config.release, job, identity), job, retry=self.retry_failed
+        )
+
+    def _train(self, state: ReleaseState, chosen: str, identity: str, training: str) -> Activation:
+        pending = state.values.get("pending_checkpoint")
+        if pending and state.values.get("training_digest") == training:
+            return Activation(pending, training, state.values["pending_manifest_sha256"])
+        previous = int(state.values.get("verified_revision", 0))
+        retry = self.retry_failed or state.values.get("training_digest") != training
+        if state.values.get("failure") and not retry:
+            raise UpError(f"{state.values['failure']} Use make up RETRY_FAILED=1 after cleanup.")
+        if not attempt_in_progress(state):
+            state.save(teacher_released=False)
+        values = self._training_phase(state, chosen)
+        try:
+            self._seed(values, identity)
+            wait_moderation(self.cluster, values, self.config.release)
+            with self._storage() as storage:
+                activation = self._run_pipeline(state, storage, training)
+        except RunFailed as error:
+            state.save(failure=str(error), pending_checkpoint="")
+            retained = state.values.get("training_serving_checkpoint", "")
+            self._apply_phase(phase_values(self.config.values, retained, hold=not retained))
+            if previous and not retained:
+                self._restore(previous, chosen)
+            raise
+        state.save(
+            training_digest=training,
+            pending_checkpoint=activation.checkpoint,
+            pending_manifest_sha256=activation.manifest_sha256,
+            failure="",
+        )
+        return activation
+
+    def _training_phase(self, state: ReleaseState, chosen: str) -> dict:
+        teacher = self.config.values["sdg"]["teacher"]["enabled"] and not state.values.get(
+            "teacher_released"
+        )
+        if attempt_in_progress(state):
+            retained = state.values.get("training_serving_checkpoint", "")
+        else:
+            retained = self._retain_serving(chosen, training=True, teacher=teacher)
+            state.save(training_serving_checkpoint=retained)
+        if not retained:
+            print("Chatbot waiting for a promoted checkpoint.", flush=True)
+        values = phase_values(self.config.values, retained, hold=not retained, teacher=teacher)
+        self._apply_phase(values)
+        if chosen and not retained:
+            _wait_for_predictor_release(self.cluster, self.config.values)
+        return values
+
+    def _retain_serving(self, checkpoint: str, *, training: bool, teacher: bool = False) -> str:
+        if not checkpoint:
+            return ""
+        if capacity_with_serving(
+            self.cluster, self.config.values, training=training, teacher=teacher
+        ):
+            return checkpoint
+        if self.config.allow_serving_downtime:
+            return ""
+        raise UpError(
+            "Serving shares the required GPU capacity. Set ALLOW_SERVING_DOWNTIME=true to drain chat."
+        )
+
+    def _run_pipeline(self, state: ReleaseState, storage: Storage, training: str) -> Activation:
+        pipeline = self._pipeline(storage)
+        version = wait_for(
+            "exact registered pipeline version",
+            lambda: pipeline.find_version(self.compiled),
+            INFRA_TIMEOUT,
+        )
+        run_id = self._get_or_submit(pipeline, version, state, storage, training)
+        stop = self._observe_run(pipeline, storage, state, run_id, version)
+        _wait_for_run_release(self.cluster, run_id)
+        if stop != "succeeded":
+            raise RunFailed(_failure_message(pipeline, run_id, stop))
+        try:
+            uri, sha = _promotion(
+                pipeline, storage, run_id, self.config.values["serving"]["modelId"]
+            )
+        except (UpError, PipelineError, BotoCoreError, ClientError) as error:
+            raise RunFailed(
+                f"KFP run {run_id} completed without usable promotion evidence."
+            ) from error
+        return Activation(uri, training, sha)
+
+    def _pipeline(self, storage: Storage) -> Pipeline:
+        dspa = self.config.values["pipelines"]["name"]
+        route_name = f"ds-pipeline-{dspa}"
+
+        def ready_route():
+            application = self.cluster.get("datasciencepipelinesapplication", dspa)
+            route = self.cluster.get("route", route_name)
+            return route.get("spec", {}).get("host") if ready_condition(application) else None
+
+        host = wait_for("DSPA Ready and its API route", ready_route, INFRA_TIMEOUT)
+        token = self.cluster.oc("whoami", "-t").strip()
+        return Pipeline(
+            f"https://{host}",
+            token,
+            self.config.namespace,
+            ca_file=self.config.kfp_ca_file,
+            read_object=storage.read,
+        )
+
+    def _get_or_submit(
+        self,
+        pipeline: Pipeline,
+        version: PipelineVersion,
+        state: ReleaseState,
+        storage: Storage,
+        training: str,
+    ) -> str:
+        if attempt_in_progress(state):
+            if state.values.get("version_id") != version.version_id:
+                raise UpError("The active run references a different pipeline version.")
+            run_id = state.values.get("run_id") or pipeline.find_attempt(
+                state.values["attempt"], version
+            )
+            if not run_id:
+                raise UpError(
+                    "Pipeline submission is unresolved. Verify the attempt in DSPA before creating a new run."
+                )
+            state.save(run_id=run_id)
+            return run_id
+        self.cluster.check_write()
+        params = _run_params(self.config, storage)
+        attempt = f"{self.config.release[:30]}-{uuid4().hex[:20]}"
+        state.save(
+            attempt=attempt,
+            run_id="",
+            training_digest=training,
+            version_id=version.version_id,
+            failure="",
+            pending_checkpoint="",
+            teacher_released=False,
+        )
+        self.cluster.check_write()
+        run_id = pipeline.submit(attempt, version, params)
+        state.save(run_id=run_id)
+        return run_id
+
+    def _observe_run(
+        self,
+        pipeline: Pipeline,
+        storage: Storage,
+        state: ReleaseState,
+        run_id: str,
+        version: PipelineVersion,
+    ) -> str:
+        previous = None
+        teacher = self.config.values["sdg"]["teacher"]["enabled"]
+        timeouts = self.config.values["pipelines"]["timeouts"]
+
+        def probe():
+            nonlocal previous, teacher
+            try:
+                status = pipeline.get_run(run_id)
+            except PipelineError as error:
+                if error.retryable:
+                    return None
+                raise
+            reference = status.raw.pipeline_version_reference
+            if not reference or (reference.pipeline_id, reference.pipeline_version_id) != (
+                version.pipeline_id,
+                version.version_id,
+            ):
+                raise UpError(
+                    "The observed run is bound to a different or unknown pipeline version."
+                )
+            progress = (status.state, status.tasks)
+            if progress != previous:
+                print(
+                    f"KFP run {run_id}: {status.state} "
+                    + ", ".join(f"{task.name}={task.state}" for task in status.tasks),
+                    flush=True,
+                )
+                previous = progress
+            if status.state in RUN_TERMINAL:
+                return status.state
+            if teacher and any(
+                task.name == "sdg" and task.state == "succeeded" for task in status.tasks
+            ):
+                teacher = not self._release_teacher(storage, state, run_id)
+            return None
+
+        return str(wait_for(f"KFP run {run_id}", probe, sum(timeouts.values()) + INFRA_TIMEOUT))
+
+    def _release_teacher(self, storage: Storage, state: ReleaseState, run_id: str) -> bool:
+        configured_key = self.config.values["osft"]["trainDataS3Key"]
+        training_key = f"{configured_key.removesuffix('.jsonl')}-{run_id}.jsonl"
+        if not storage.has(training_key):
+            raise UpError(f"KFP run {run_id} did not publish its expected SDG output.")
+        state.save(teacher_released=True)
+        retained = state.values.get("training_serving_checkpoint", "")
+        self._apply_phase(phase_values(self.config.values, retained, hold=not retained))
+        _wait_for_pods(self.cluster, "app=sdg-teacher", "teacher GPUs")
+        self.cluster.apply(
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": _teacher_ack_name(run_id), "namespace": self.config.namespace},
+                "data": {"run_id": run_id, "training_key": training_key},
+            }
+        )
+        return True
+
+    def _activate(self, state: ReleaseState, activation: Activation, previous: int) -> str:
+        checkpoint = activation.checkpoint
+        if checkpoint:
+            with self._storage() as storage:
+                storage.check_checkpoint(checkpoint, self.config.values["serving"]["modelId"])
+                if activation.manifest_sha256:
+                    _check_staged_manifest(storage, checkpoint, activation.manifest_sha256)
+        desired = phase_values(self.config.values, checkpoint, hold=False)
+        held = phase_values(self.config.values, checkpoint, hold=True)
+        current = state.values.get("verified_checkpoint")
+        replacing = current and current != checkpoint and self.config.mode == "gpu"
+        must_drain = (
+            replacing
+            and self._predictor_needs_replacement(checkpoint)
+            and not self._retain_serving(current, training=False)
+        )
+        try:
+            configuration = digest([self.chart_digest, desired])
+            if state.values.get("verified_phase") != configuration:
+                if must_drain:
+                    self._apply_phase(phase_values(self.config.values, "", hold=True))
+                    _wait_for_predictor_release(self.cluster, self.config.values)
+                self._apply_phase(held)
+            wait_predictor(self.cluster, desired, checkpoint, self.config.release)
+            wait_moderation(self.cluster, desired, self.config.release)
+            revision = self._apply_phase(desired)
+            url = verify_chat(self.cluster, desired, self.config.release)
+        except (UpError, URLError, TimeoutError, ValueError):
+            if previous and self.config.mode == "gpu":
+                self._apply_phase(phase_values(self.config.values, "", hold=True))
+            else:
+                self._apply_phase(held)
+            if previous:
+                self._restore(previous, state.values.get("verified_checkpoint", ""))
+            raise
+        state.save(
+            verified_checkpoint=checkpoint,
+            verified_training_digest=activation.training_digest,
+            verified_revision=revision,
+            verified_phase=configuration,
+            pending_checkpoint="",
+            attempt="",
+            run_id="",
+            failure="",
+            teacher_released=False,
+        )
+        for name in self.legacy_secrets:
+            self.cluster.delete("secret", _backup_name(self.config.release, name))
+        return url
+
+    def _predictor_needs_replacement(self, checkpoint: str) -> bool:
+        model = predictor_name(self.config.values)
+        predictor = self.cluster.get("inferenceservice", f"{model}-tuned")
+        if not predictor:
+            return False
+        init = predictor.get("spec", {}).get("predictor", {}).get("initContainers", ())
+        return not any(
+            container["name"] == "fetch-checkpoint"
+            and (container.get("args") or [""])[0] == checkpoint
+            for container in init
+        )
+
+    def _restore(self, previous: int, checkpoint: str) -> None:
+        if self.config.mode == "gpu":
+            _wait_for_predictor_release(self.cluster, self.config.values)
+        self.release.rollback(previous)
+        values = self.release.values()
+        wait_predictor(self.cluster, values, checkpoint, self.config.release)
+        wait_moderation(self.cluster, values, self.config.release)
+        verify_chat(self.cluster, values, self.config.release)
+
+
+def attempt_in_progress(state: ReleaseState) -> bool:
+    values = state.values
+    return bool(
+        values.get("attempt") and not (values.get("failure") or values.get("pending_checkpoint"))
+    )
+
+
+def _verify_vector_store(cluster: Cluster, name: str) -> None:
+    with cluster.forward("service/ogx-ai", OGX_PORT) as endpoint:
+        stores = json.loads(request(endpoint + "/v1/vector_stores?limit=100"))
+    if not any(store.get("name") == name for store in stores.get("data", [])):
+        raise UpError(f"Seed did not publish the expected OGX vector store {name}.")
+
+
+def _run_params(config: Config, storage: Storage) -> dict:
+    if config.dataset_s3_key and not storage.has(config.dataset_s3_key):
+        raise UpError("The configured prebuilt S4 dataset does not exist.")
+    uri = config.corpus_manifest_uri
+    sha = config.corpus_manifest_sha256
+    if not uri:
+        uri, sha = storage.corpus_manifest()
+    params = {
+        "dataset_s3_key": config.dataset_s3_key,
+        "evaluate_reused_dataset": bool(config.dataset_s3_key),
+        "corpus_manifest_uri": uri,
+        "corpus_manifest_sha256": sha,
+    }
+    if config.values["sdg"]["teacher"]["enabled"]:
+        params["wait_for_teacher_release"] = True
+    return params
+
+
+def _failure_message(pipeline: Pipeline, run_id: str, state: str) -> str:
+    try:
+        gate = pipeline.read_record(run_id, "gate.json") or {}
+    except (PipelineError, UpError, BotoCoreError, ClientError):
+        gate = {}
+    verdict = gate.get("status")
+    return f"KFP run {run_id} ended in {state}. Gate status: {verdict if verdict in ('reject', 'error') else 'unavailable'}."
+
+
+def _promotion(pipeline: Pipeline, storage: Storage, run_id: str, model: str) -> tuple[str, str]:
+    receipt = pipeline.read_record(run_id, "promotion.json")
+    gate_bytes = pipeline.read_record_bytes(run_id, "gate.json")
+    if not receipt or not gate_bytes:
+        raise UpError(f"KFP run {run_id} did not publish its promotion evidence.")
+    gate = parse_record(run_id, gate_bytes)
+    return _validate_promotion(storage, run_id, model, receipt, gate, gate_bytes)
+
+
+def _validate_promotion(
+    storage: Storage, run_id: str, model: str, receipt: dict, gate: dict, gate_bytes: bytes
+) -> tuple[str, str]:
+    registry = receipt.get("registry") or {}
+    uri = receipt.get("promoted_checkpoint_uri")
+    candidate = receipt.get("candidate_manifest_sha256")
+    if not (
+        gate.get("policy") == RECEIPT_POLICY
+        and gate.get("status") == "pass"
+        and gate.get("passed") is True
+        and candidate
+        and candidate == gate.get("candidate_manifest_sha256")
+        and hashlib.sha256(gate_bytes).hexdigest() == receipt.get("gate_sha256")
+        and receipt.get("base_model") == gate.get("base_model") == model
+        and receipt.get("base_revision") == gate.get("base_revision")
+        and receipt.get("base_revision")
+        and registry.get("required") is True
+        and registry.get("version")
+        and uri
+    ):
+        raise UpError(f"KFP run {run_id} published ineligible or inconsistent promotion evidence.")
+    if storage.check_checkpoint(uri, model) != f"pipeline-{run_id}":
+        raise UpError("Promotion URI is not bound to the submitted run.")
+    _check_staged_manifest(storage, uri, candidate)
+    return uri, candidate
+
+
+def _check_staged_manifest(storage: Storage, uri: str, expected: str) -> None:
+    _, _, prefix = uri.removeprefix("s3://").partition("/")
+    manifest = storage.read(f"{prefix.rstrip('/')}/{STAGED_MANIFEST}")
+    if not manifest or hashlib.sha256(manifest).hexdigest() != expected:
+        raise UpError("Staged manifest does not match the evaluated checkpoint digest.")
+
+
+def _teacher_ack_name(run_id: str) -> str:
+    return f"noka-teacher-released-{UUID(run_id).hex}"
+
+
+def _wait_for_run_release(cluster: Cluster, run_id: str) -> None:
+    _wait_for_pods(cluster, f"noka-pipeline-run={run_id}", f"GPU release for run {run_id}")
+    cluster.delete("configmap", _teacher_ack_name(run_id))
+
+
+def _wait_for_predictor_release(cluster: Cluster, values: dict) -> None:
+    model = predictor_name(values)
+    for workload in (model, f"{model}-tuned"):
+        _wait_for_pods(
+            cluster, f"serving.kserve.io/inferenceservice={workload}", f"GPU release for {workload}"
+        )
+
+
+def _wait_for_pods(cluster: Cluster, labels: str, description: str) -> None:
+    wait_for(
+        description,
+        lambda: not cluster.get("pods", "", "-l", labels).get("items"),
+        GPU_RELEASE_TIMEOUT,
+    )

@@ -179,7 +179,7 @@ spec:
             - name: EVAL_JUDGE_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: eval-judge-key
+                  name: {{ .Values.evals.job.judge.secretName | default "eval-judge-key" | quote }}
                   key: EVAL_JUDGE_API_KEY
                   optional: true
             {{- with .Values.evals.job.judge.correctnessThreshold }}

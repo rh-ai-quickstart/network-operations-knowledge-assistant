@@ -1,5 +1,12 @@
 {{- if .Values.pipelines.enabled }}
 {{- $manifest := .Files.Get "files/pipeline-manifest.yaml" }}
+{{- if .Values.orchestration.enabled }}
+  {{- $compiledDigest := required "orchestrated pipelines require the resolved pipeline digest" .Values.orchestration.pipelineDigest }}
+  {{- if not (contains (printf "noka.io/compiled-digest: %s" $compiledDigest) $manifest) }}
+    {{- fail "the staged pipeline manifest does not match the resolved compilation" }}
+  {{- end }}
+{{- end }}
+
 {{- if not $manifest }}
 {{- fail "pipelines.enabled requires chart/files/pipeline-manifest.yaml — run `make pipelines-compile` and commit the result" }}
 {{- end }}

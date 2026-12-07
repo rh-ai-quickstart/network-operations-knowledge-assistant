@@ -80,7 +80,8 @@ true
 {{- end -}}
 
 {{- define "noka.chatbotReplicas" -}}
-{{- if and .root.Values.serving.requirePromotedCheckpoint (not .root.Values.serving.promotedCheckpointUri) -}}
+{{- $serving := .root.Values.serving -}}
+{{- if or $serving.holdChatbot (and $serving.requirePromotedCheckpoint (not $serving.promotedCheckpointUri)) -}}
 0
 {{- else -}}
 {{- .replicas -}}
@@ -172,9 +173,27 @@ seccompProfile:
 - name: HF_TOKEN
   valueFrom:
     secretKeyRef:
-      name: hf-token
+      name: {{ .Values.serving.hfTokenSecret | default "hf-token" | quote }}
       key: HF_TOKEN
       optional: true
+{{- end -}}
+
+{{/* Standalone phase jobs are rendered and applied separately by noka_cli. */}}
+{{- define "noka.phaseJobMetadata" -}}
+{{- if .root.Values.orchestration.enabled -}}
+{{- if or (gt (len .phaseName) 63) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" .phaseName)) -}}
+{{- fail (printf "invalid orchestrated %s Job name %q" .name .phaseName) -}}
+{{- end -}}
+name: {{ .phaseName | quote }}
+labels:
+  app.kubernetes.io/instance: {{ .root.Release.Name | quote }}
+{{- else -}}
+name: {{ .name }}
+annotations:
+  "helm.sh/hook": post-install,post-upgrade
+  "helm.sh/hook-weight": {{ .weight | quote }}
+  "helm.sh/hook-delete-policy": before-hook-creation
+{{- end -}}
 {{- end -}}
 
 {{/* S4 client env (endpoint, bucket, credentials) shared by the jobs

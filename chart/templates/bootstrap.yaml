@@ -1,3 +1,5 @@
+{{- $phaseName := .Values.orchestration.jobs.bootstrapName }}
+{{- if (or (not .Values.orchestration.enabled) $phaseName) }}
 {{- $bootstrapImage := include "noka.image" (dict "root" . "component" .Values.bootstrap) -}}
 # One-shot hook: uploads the demo corpus to S4, optionally fetches GSMA
 # subsets, and on cpu-dev fetches pre-built artifacts (model GGUF) onto the
@@ -5,11 +7,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: bootstrap
-  annotations:
-    "helm.sh/hook": post-install,post-upgrade
-    "helm.sh/hook-weight": "0"
-    "helm.sh/hook-delete-policy": before-hook-creation
+  {{- include "noka.phaseJobMetadata" (dict "root" . "name" "bootstrap" "phaseName" $phaseName "weight" "0") | nindent 2 }}
 spec:
   backoffLimit: 6
   template:
@@ -131,3 +129,4 @@ spec:
             name: openshift-service-ca.crt
         {{- end }}
       {{- end }}
+{{- end }}

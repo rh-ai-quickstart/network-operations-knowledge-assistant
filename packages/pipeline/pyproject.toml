@@ -7,7 +7,12 @@ dependencies = [
     "kfp>=2.14.3",
     "kfp-kubernetes>=1.6",
     "PyYAML>=6.0",
+    "noka-common",
+    "python-dotenv>=1.0",
 ]
+
+[tool.uv.sources]
+noka-common = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -26,4 +31,4 @@ testpaths = ["tests"]
 package = true
 
 [tool.uv.build-backend]
-module-name = "noka_pipeline"
+module-name = ["noka_pipeline", "noka_cli"]

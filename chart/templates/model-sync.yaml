@@ -1,4 +1,5 @@
-{{- if include "noka.modelSync" . }}
+{{- $phaseName := .Values.orchestration.jobs.modelSyncName }}
+{{- if and (include "noka.modelSync" .) (or (not .Values.orchestration.enabled) $phaseName) }}
 {{- $llmService := index .Values "llm-service" "enabled" }}
 {{- /* Model staging hook: mirror the served model into S4 and register
        it in the platform MLflow registry. Two branches: llm-service
@@ -10,11 +11,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: model-sync
-  annotations:
-    "helm.sh/hook": post-install,post-upgrade
-    "helm.sh/hook-weight": "5"
-    "helm.sh/hook-delete-policy": before-hook-creation
+  {{- include "noka.phaseJobMetadata" (dict "root" . "name" "model-sync" "phaseName" $phaseName "weight" "5") | nindent 2 }}
 spec:
   backoffLimit: 3
   activeDeadlineSeconds: 3600

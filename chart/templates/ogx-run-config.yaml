@@ -45,11 +45,11 @@ providers:
   - provider_id: pgvector
     provider_type: remote::pgvector
     config:
-      host: {{ if $eval }}${env.POSTGRES_HOST}{{ else }}${env.POSTGRES_HOST:=pgvector}{{ end }}
+      host: {{ if or $eval .Values.orchestration.enabled }}${env.POSTGRES_HOST}{{ else }}${env.POSTGRES_HOST:=pgvector}{{ end }}
       port: ${env.POSTGRES_PORT:=5432}
-      db: {{ if $eval }}${env.POSTGRES_DBNAME}{{ else }}${env.POSTGRES_DBNAME:=rag_blueprint}{{ end }}
-      user: {{ if $eval }}${env.POSTGRES_USER}{{ else }}${env.POSTGRES_USER:=postgres}{{ end }}
-      password: {{ if $eval }}${env.POSTGRES_PASSWORD}{{ else }}${env.POSTGRES_PASSWORD:=rag_password}{{ end }}
+      db: {{ if or $eval .Values.orchestration.enabled }}${env.POSTGRES_DBNAME}{{ else }}${env.POSTGRES_DBNAME:=rag_blueprint}{{ end }}
+      user: {{ if or $eval .Values.orchestration.enabled }}${env.POSTGRES_USER}{{ else }}${env.POSTGRES_USER:=postgres}{{ end }}
+      password: {{ if or $eval .Values.orchestration.enabled }}${env.POSTGRES_PASSWORD}{{ else }}${env.POSTGRES_PASSWORD:=rag_password}{{ end }}
       persistence:
         namespace: vector_io::pgvector
         backend: kv_default

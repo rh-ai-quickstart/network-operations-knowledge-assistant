@@ -3236,6 +3236,8 @@ source = { editable = "packages/pipeline" }
 dependencies = [
     { name = "kfp" },
     { name = "kfp-kubernetes" },
+    { name = "noka-common" },
+    { name = "python-dotenv" },
     { name = "pyyaml" },
 ]
 
@@ -3249,6 +3251,8 @@ dev = [
 requires-dist = [
     { name = "kfp", specifier = ">=2.14.3" },
     { name = "kfp-kubernetes", specifier = ">=1.6" },
+    { name = "noka-common", editable = "packages/common" },
+    { name = "python-dotenv", specifier = ">=1.0" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
 

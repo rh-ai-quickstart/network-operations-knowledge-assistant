@@ -4,6 +4,7 @@ import dataclasses
 import json
 from types import SimpleNamespace
 
+from common.s4 import PIPELINE_RECEIPT_PREFIX, PIPELINE_RECEIPT_PREFIX_ENV
 from kfp import dsl
 from kfp.kubernetes import (
     set_image_pull_policy,
@@ -414,6 +415,8 @@ def run_evaluation(components, config, inputs, train) -> None:
     gate = components.gate(comparison=comparison)
     configure_task(gate, config.step_timeouts.evals)
     configure_eval(gate, config)
+    _s4_env(gate, config.bucket)
+    gate.set_env_variable(PIPELINE_RECEIPT_PREFIX_ENV, PIPELINE_RECEIPT_PREFIX)
     if config.mlflow_tracking_uri:
         _mlflow_env(gate, config)
     verdict = gate.outputs["verdict"]
@@ -421,6 +424,7 @@ def run_evaluation(components, config, inputs, train) -> None:
         promotion = components.promote(gate_report=gate.outputs["gate_report"], candidate=candidate)
         configure_task(promotion, config.step_timeouts.promote)
         _s4_env(promotion, config.bucket)
+        promotion.set_env_variable(PIPELINE_RECEIPT_PREFIX_ENV, PIPELINE_RECEIPT_PREFIX)
         if config.registry_required:
             _mlflow_env(promotion, config)
     with dsl.Else(name="gate-did-not-pass"):

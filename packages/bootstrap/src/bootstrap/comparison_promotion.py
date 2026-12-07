@@ -9,7 +9,7 @@ from uuid import UUID
 
 from common.checkpoint_manifest import COMMIT_PATTERN, SHA256_PATTERN
 from common.mlflow import MlflowRegistryError, find_model_version
-from common.s4 import S4Settings, s4_client
+from common.s4 import S4Settings, mirror_pipeline_receipt, s4_client
 
 from bootstrap.checkpoint_sync import (
     CheckpointGateError,
@@ -131,8 +131,11 @@ def promote_comparison(args) -> str:
     destination = next(iter(staged))
     verified_manifest(client, destination, digest)
     version = _registry_version(args.base_model, destination) if args.registry_required else None
-    _write_receipt(
+    payload = _write_receipt(
         args, candidate, digest, destination, hashlib.sha256(gate_bytes).hexdigest(), version
+    )
+    mirror_pipeline_receipt(
+        args.run_id, "promotion.json", payload, client=client, settings=settings
     )
     return destination
 
@@ -147,7 +150,7 @@ def _registry_version(base_model: str, destination: str) -> str:
 
 def _write_receipt(
     args, candidate: dict, digest: str, destination: str, gate_digest: str, version: str | None
-) -> None:
+) -> bytes:
     output = Path(args.promotion_output)
     output.parent.mkdir(parents=True, exist_ok=True)
     receipt = {
@@ -161,5 +164,7 @@ def _write_receipt(
         "registry": {"required": args.registry_required, "version": version},
     }
     pending = output.with_suffix(output.suffix + ".tmp")
-    pending.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
+    payload = (json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8")
+    pending.write_bytes(payload)
     pending.replace(output)
+    return payload

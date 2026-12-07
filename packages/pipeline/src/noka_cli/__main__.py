@@ -1,0 +1,106 @@
+"""Run preflight, compile a deployment manifest, or bring the chatbot up."""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.error import URLError
+
+from botocore.exceptions import BotoCoreError, ClientError
+from noka_pipeline.up_pipeline import PipelineError
+
+from .checks import INFRA_TIMEOUT
+from .cluster import HELM_TIMEOUT, Cluster, UpError, command, request, wait_for
+from .config import resolve
+from .deploy import Orchestrator, compile_deployment
+from .release import Release
+
+COMPOSE_URL = "http://127.0.0.1:8080"
+
+
+def _compose(root: Path, env_file: Path, deployment: bool) -> None:
+    tool = os.environ.get("NOKA_CONTAINER_TOOL", "podman")
+    if tool not in {"podman", "docker"}:
+        raise UpError("Set CONTAINER_TOOL to podman or docker.")
+    args = (tool, "compose", "-f", str(root / "compose.yml"))
+    if env_file.is_file():
+        args += ("--env-file", str(env_file))
+    if not deployment:
+        command(*args, "version")
+        return
+    command(*args, "up", "--build", "-d", timeout=HELM_TIMEOUT)
+    for job in ("bootstrap", "seed"):
+        command(*args, "run", "--rm", job, timeout=HELM_TIMEOUT)
+    wait_for("local chatbot", _compose_ready, INFRA_TIMEOUT)
+    print(f"Chatbot ready: {COMPOSE_URL}", flush=True)
+
+
+def _compose_ready() -> bool:
+    try:
+        request(COMPOSE_URL + "/ready")
+    except (URLError, TimeoutError):
+        return False
+    return True
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--env-file", type=Path, default=Path(os.environ.get("NOKA_ENV_FILE", ".env"))
+    )
+    subcommands = parser.add_subparsers(dest="action", required=True)
+    up = subcommands.add_parser("up")
+    up.add_argument("--retry-failed", action="store_true")
+    subcommands.add_parser("preflight")
+    compile_command = subcommands.add_parser("compile")
+    compile_command.add_argument(
+        "--output", type=Path, default=Path("artifacts/pipeline-manifest.yaml")
+    )
+    return parser
+
+
+def main() -> int:
+    args = _parser().parse_args()
+    root = Path.cwd()
+    try:
+        return _run(args, root)
+    except (BotoCoreError, ClientError):
+        print(
+            f"{args.action} failed: the S4 request failed. Check storage access and connectivity.",
+            file=sys.stderr,
+        )
+        return 1
+    except (OSError, UpError, PipelineError, ValueError) as error:
+        print(f"{args.action} failed: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted. Run make up to reconcile and resume.", file=sys.stderr)
+        return 130
+
+
+def _run(args: argparse.Namespace, root: Path) -> int:
+    config = resolve(root, args.env_file)
+    if args.action == "compile":
+        compiled = compile_deployment(config, args.output, require_promotion=False)
+        print(f"Compiled {compiled.version_name} to {args.output}")
+        return 0
+    if config.mode == "compose":
+        _compose(root, args.env_file, args.action == "up")
+        return 0
+    cluster = Cluster(config.namespace, config.context)
+    with TemporaryDirectory(prefix="noka-up-") as workdir:
+        release = Release(cluster, config.release, root, Path(workdir))
+        orchestrator = Orchestrator(
+            config, cluster, release, retry_failed=getattr(args, "retry_failed", False)
+        )
+        if args.action == "preflight":
+            orchestrator.check()
+            print("Preflight passed.")
+        else:
+            print(f"Chatbot ready: {orchestrator.run()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

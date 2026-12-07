@@ -21,6 +21,15 @@ global:
   # needs the ogx-ai url --set — see the caveat in values-dev.yaml.
   prefixedServiceNames: false
 
+# W-04 runs bootstrap jobs outside the release so serving upgrades do not reseed.
+orchestration:
+  enabled: false
+  # The CLI supplies one content-keyed name only while rendering that Job.
+  jobs:
+    bootstrapName: ""
+    seedName: ""
+    modelSyncName: ""
+
 # ─── Serving (device-keyed) ────────────────────────────────────
 serving:
   # -- "cpu" (default), "gpu" (values-gpu.yaml), or "cpu-dev"
@@ -44,6 +53,8 @@ serving:
   promotedMaxModelLen: 32768
   # -- Keep chatbot workloads stopped until a promoted checkpoint is configured.
   requirePromotedCheckpoint: true
+  # W-04 keeps the UI and BFF stopped while the selected predictor starts.
+  holdChatbot: false
   # -- HuggingFace token for gated model/dataset pulls. NEVER commit a real
   # value. Two supply paths: `make deploy` / `make evals-in-cluster` create
   # the hf-token Secret in the namespace directly from $HF_TOKEN (the
@@ -54,6 +65,8 @@ serving:
   # reference the Secret with optional: true: absent Secret = anonymous
   # HuggingFace access.
   hfToken: ""
+  # An optional existing Secret supplying HF_TOKEN to orchestrated workloads.
+  hfTokenSecret: ""
 
   # Rendered only when serving.device: cpu-dev (chart/values-dev.yaml).
   cpu:
@@ -165,6 +178,8 @@ sdg:
   # external OpenAI-compatible URL (passes through the service-prefix
   # toggle untouched).
   teacherUrl: http://sdg-teacher:80/v1
+  # Optional existing Secret supplying TEACHER_API_KEY for pipeline SDG.
+  teacherSecret: ""
   # -- Teacher model: the HF repo id, the --served-model-name, and the
   # TEACHER_MODEL the SDG job generates against — one value so they cannot
   # drift.
@@ -442,6 +457,8 @@ evals:
       # -- Bearer token for the judge endpoint; unset = "EMPTY" (in-cluster
       # endpoints ignore auth). Supply via --set, never committed.
       apiKey: ""
+      # Optional existing Secret supplying EVAL_JUDGE_API_KEY.
+      secretName: ""
       # -- Gate thresholds; tune per deployment via HELM_SET.
       correctnessThreshold: "0.75"
       refusalThreshold: "0.9"

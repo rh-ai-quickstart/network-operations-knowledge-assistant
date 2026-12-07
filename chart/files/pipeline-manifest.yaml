@@ -923,6 +923,14 @@ spec:
             - -m
             - evals.gate_publish
             env:
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            - name: NOKA_W04_RECEIPTS_PREFIX
+              value: pipeline-receipts
             - name: MLFLOW_TRACKING_URI
               value: https://mlflow.redhat-ods-applications.svc:8443
             - name: MLFLOW_WORKSPACE
@@ -1237,6 +1245,8 @@ spec:
               value: 'false'
             - name: S4_BUCKET
               value: noka-artifacts
+            - name: NOKA_W04_RECEIPTS_PREFIX
+              value: pipeline-receipts
             - name: MLFLOW_TRACKING_URI
               value: https://mlflow.redhat-ods-applications.svc:8443
             - name: MLFLOW_WORKSPACE
@@ -1523,6 +1533,17 @@ spec:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials
             exec-eval-preflight:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:

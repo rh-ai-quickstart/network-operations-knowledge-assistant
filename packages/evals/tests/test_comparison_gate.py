@@ -203,28 +203,37 @@ def test_digest_mismatch_is_an_error_before_scores_are_read(bundle):
     assert "digest differs" in report["errors"][0]["message"]
 
 
-def test_pipeline_publishes_rejection_for_its_failure_branch(bundle, monkeypatch):
+@pytest.mark.parametrize("run_id_matches", [True, False])
+def test_pipeline_publishes_rejection_for_its_failure_branch(bundle, monkeypatch, run_id_matches):
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.setenv("NOKA_W04_RECEIPTS_PREFIX", "pipeline-receipts")
+    monkeypatch.setenv("NOKA_PIPELINE_RUN_ID", RUN_ID if run_id_matches else "different-run")
+    mirrors = []
+    monkeypatch.setattr(
+        gate_publish, "mirror_pipeline_receipt", lambda *record: mirrors.append(record)
+    )
     write_judge(bundle / "osft-rag", 38)
     refresh_file_digest(bundle / "osft-rag", "judge.json")
     report_path = bundle / "gate.json"
     verdict_path = bundle / "verdict"
 
-    assert (
-        gate_publish.main(
-            [
-                "--comparison-dir",
-                str(bundle),
-                "--output",
-                str(report_path),
-                "--verdict-output",
-                str(verdict_path),
-            ]
-        )
-        == 0
-    )
-    assert verdict_path.read_text() == "reject"
+    assert gate_publish.main(
+        [
+            "--comparison-dir",
+            str(bundle),
+            "--output",
+            str(report_path),
+            "--verdict-output",
+            str(verdict_path),
+        ]
+    ) == (0 if run_id_matches else 1)
     assert json.loads(report_path.read_bytes())["passed"] is False
+    if run_id_matches:
+        assert verdict_path.read_text() == "reject"
+        assert mirrors == [(RUN_ID, "gate.json", report_path.read_bytes())]
+    else:
+        assert not verdict_path.exists()
+        assert not mirrors
 
 
 def test_duplicate_score_is_error_even_with_updated_digest(bundle):

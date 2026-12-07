@@ -9,8 +9,10 @@ both the same env contract (``S4_ENDPOINT`` / ``S4_ACCESS_KEY`` /
 
 import hashlib
 import os
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID
 
 import boto3
 import botocore.client
@@ -27,6 +29,8 @@ CORPUS_S3_PREFIX = "corpus"
 DOCUMENTS_S3_PREFIX = "documents"
 READ_CHUNK_BYTES = 1024 * 1024
 S3_SCHEME = "s3://"
+PIPELINE_RECEIPT_PREFIX_ENV = "NOKA_W04_RECEIPTS_PREFIX"
+PIPELINE_RECEIPT_PREFIX = "pipeline-receipts"
 
 
 def bytes_md5_etag(content: bytes) -> str:
@@ -124,3 +128,32 @@ def ensure_bucket(client, bucket: str) -> None:
         client.head_bucket(Bucket=bucket)
     except client.exceptions.ClientError:
         client.create_bucket(Bucket=bucket)
+
+
+def mirror_pipeline_receipt(
+    run_id: str,
+    filename: str,
+    payload: bytes,
+    *,
+    client=None,
+    settings: S4Settings | None = None,
+) -> None:
+    """Publish exact artifact bytes for the operator using an immutable run key."""
+    prefix = os.environ.get(PIPELINE_RECEIPT_PREFIX_ENV)
+    if not prefix:
+        return
+    if str(UUID(run_id)) != run_id:
+        raise ValueError("pipeline receipt requires a canonical run ID")
+    settings = settings if settings is not None else S4Settings.from_env()
+    client = client if client is not None else s4_client(settings)
+    key = f"{prefix}/{run_id}/{filename}"
+    try:
+        client.put_object(Bucket=settings.bucket, Key=key, Body=payload, IfNoneMatch="*")
+    except client.exceptions.ClientError as error:
+        if error.response.get("Error", {}).get("Code") not in {"412", "PreconditionFailed"}:
+            raise
+        with closing(client.get_object(Bucket=settings.bucket, Key=key)["Body"]) as existing:
+            if existing.read() != payload:
+                raise ValueError(
+                    "existing pipeline receipt differs from the retried artifact"
+                ) from None

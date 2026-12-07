@@ -326,21 +326,41 @@ GPT-OSS 20B (MXFP4, ~13 GB weights). On the GPU path it is served by vLLM 0.11.x
 
 **Continuous refresh.** Re-training on new corpus documents is incremental, not from-scratch: `packages/bootstrap` resolves the previous eval-gated checkpoint (`checkpoint_sync.resolve_training_base`) and passes it to the OSFT run as `--resume-from-checkpoint` — the trainer downloads it from S4 itself (marker-gated), so there is no manual staging step, and the chart exposes the same knob as `osft.resumeFromCheckpoint` — and the promoted version records the chain (`CheckpointLineage.parent_checkpoint` lineage tag in the platform MLflow, via `promote-checkpoint --parent-checkpoint`). New model versions are meant to reach the GPU serving layer through a canary ramp (`canary.canary_rollout_plan`, `canaryTrafficPercent` 10/25/50/100) rather than a hard cutover; the KServe Serverless-mode prerequisite for live traffic splitting is recorded in that module as remaining work.
 
+### Deploy with `make up`
+
+Copy `.env.example` to `.env`. For CPU development set `SERVING_DEVICE=cpu-dev`.
+For GPU serving set `SERVING_DEVICE=gpu` and `SERVING_CHECKPOINT_URI` to a
+vetted promoted checkpoint. Run the capability checks, then deploy:
+
+```bash
+make preflight
+make up
+```
+
+The command prints the chatbot URL after seeding and chat verification.
+Cluster credentials go through Kubernetes Secrets. GPU training and automatic
+activation require a W-03-compatible pipeline with run-scoped promotion
+receipts.
+
 ### Fine-tuning pipeline (Data Science Pipelines)
 
-The build-time chain can run as a single versioned KFP pipeline on the platform's Data Science Pipelines instead of hand-wired hook Jobs and scripts (APPENG-7105): SDG → OSFT TrainJob → per-run eval endpoints → evals + promotion gate → MLflow registry promotion. Enable it with:
+`make pipelines-compile` resolves the same `.env` values as `make up`
+and writes `artifacts/pipeline-manifest.yaml` for inspection. To refresh
+the committed default-profile artifact, run
+`make pipelines-compile PIPELINE_COMPILE_DEFAULTS=1`.
+
+For a standalone pipeline deployment, set `SERVING_DEVICE=gpu` in `.env`,
+then explicitly compile into the local chart before deploying:
 
 ```bash
-make pipelines-compile SERVING_DEVICE=gpu
+make pipelines-compile PIPELINE_OUTPUT=chart/files/pipeline-manifest.yaml
 make deploy SERVING_DEVICE=gpu \
   HELM_SET="--set pipelines.enabled=true --set osft.enabled=true --set osft.trainJob.enabled=false"
-```
-
-The compile step uses the GPU values for the evaluation endpoints and writes `chart/files/pipeline-manifest.yaml`. Regenerate that manifest if the images, base model, or serving settings change. Deployment installs the Data Science Pipeline Application (DSPA), which requires the Data Science Pipelines operator. It also installs the compiled `Pipeline` and `PipelineVersion` in the release namespace and grants the run pods' service account access to TrainJob, InferenceService, and MLflow resources. Trigger a run with:
-
-```bash
 make pipeline-run PIPELINE_PARAMS="--param epochs=5"
 ```
+
+This path requires the Data Science Pipelines operator and installs the
+DSPA, Pipeline, PipelineVersion and run-pod RBAC.
 
 The TrainJob uses Kubeflow Trainer v2 to launch Red Hat Training Hub across GPUs. Set `osft.numNodes`, `osft.resources`, and `osft.tolerations` for your cluster. The sequence length and per-GPU token budget both default to 1024. See the [trainer guide](packages/osft-trainer/README.md) for the estimated GPT-OSS 20B memory budget and configuration.
 

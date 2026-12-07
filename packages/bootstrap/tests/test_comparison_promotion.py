@@ -119,6 +119,12 @@ def test_required_registry_failure_withholds_receipt(comparison, monkeypatch):
     client, _, _, receipt, args = comparison
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.test")
     monkeypatch.setenv("MLFLOW_WORKSPACE", "test")
+    mirrors = []
+    monkeypatch.setattr(
+        comparison_promotion,
+        "mirror_pipeline_receipt",
+        lambda *record, **kwargs: mirrors.append(record),
+    )
 
     def fail_registry(*args):
         raise MlflowRegistryError("registration unavailable")
@@ -126,6 +132,7 @@ def test_required_registry_failure_withholds_receipt(comparison, monkeypatch):
     monkeypatch.setattr(checkpoint_sync, "_register_mlflow", fail_registry)
     assert main([*args, "--registry-required"]) == 1
     assert not receipt.exists()
+    assert not mirrors
     assert (BUCKET, f"{DESTINATION_PREFIX}/_complete") in client.objects
 
     monkeypatch.setattr(checkpoint_sync, "_register_mlflow", lambda *args: None)
@@ -134,6 +141,7 @@ def test_required_registry_failure_withholds_receipt(comparison, monkeypatch):
     )
     assert main([*args, "--registry-required"]) == 0
     assert json.loads(receipt.read_bytes())["registry"] == {"required": True, "version": "7"}
+    assert mirrors == [(RUN_ID, "promotion.json", receipt.read_bytes())]
 
 
 def test_legacy_cli_refuses_three_way_report(comparison):

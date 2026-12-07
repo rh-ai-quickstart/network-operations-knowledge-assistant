@@ -1,0 +1,602 @@
+"""Resolve the release configuration without putting credentials in Helm values."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from secrets import token_hex
+from urllib.parse import urlsplit
+
+from dotenv.parser import parse_stream
+from noka_pipeline.compile import deep_merge, load_values
+
+MODES = ("gpu", "cpu", "cpu-dev", "compose")
+OVERLAYS = {"gpu": "values-gpu.yaml", "cpu-dev": "values-dev.yaml"}
+GPU_PROFILES = {
+    "a100-80gb": "NVIDIA-A100-SXM4-80GB",
+    "a100-40gb": "NVIDIA-A100-SXM4-40GB",
+    "l40s-48gb": "NVIDIA-L40S",
+    "custom": "",
+}
+GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
+GPU_TAINT_KEY = "nvidia.com/gpu"
+S4_SECRET = "s4-credentials"
+PGVECTOR_SECRET = "pgvector"
+S4_CREDENTIAL_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+HF_TOKEN_SECRET = "hf-token"
+JUDGE_SECRET = "eval-judge-key"
+TEACHER_SECRET = "sdg-teacher-key"
+OGX_SECRET = "ogx-client"
+DEMO_CPU_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+W03_COMPOSITE_FLOOR = Decimal("0.70")
+K8S_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?")
+HF_MODEL_ID = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?")
+DOTENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*")
+SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+PINNED_IMAGE = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
+STORAGE_QUANTITY = re.compile(r"[1-9][0-9]*(?:Ki|Mi|Gi|Ti)")
+EVAL_IMAGES = {
+    "bootstrap": "EVAL_BOOTSTRAP_IMAGE",
+    "trainer": "EVAL_TRAINER_IMAGE",
+    "evals": "EVAL_RUNNER_IMAGE",
+    "bff": "EVAL_BFF_IMAGE",
+    "vllm": "EVAL_VLLM_IMAGE",
+}
+
+
+@dataclass(frozen=True)
+class Config:
+    namespace: str
+    release: str
+    mode: str
+    values: dict
+    secrets: tuple[dict, ...] = field(repr=False)
+    required_secrets: tuple[str, ...]
+    run_finetune: bool
+    checkpoint_uri: str
+    allow_serving_downtime: bool
+    gpu_profile: str
+    gpu_taint_key: str
+    teacher_mode: str
+    corpus_custom_dir: Path | None
+    dataset_s3_key: str
+    judge_revision: str
+    corpus_manifest_uri: str
+    corpus_manifest_sha256: str
+    kfp_ca_file: Path | None
+    context: str
+    pgvector_fields: dict[str, str] = field(repr=False)
+
+
+def read_env(path: Path) -> dict[str, str]:
+    """Parse assignments without interpolation or executing shell syntax."""
+    env: dict[str, str] = {}
+    with path.open(encoding="utf-8-sig") as stream:
+        for binding in parse_stream(stream):
+            if binding.error:
+                raise ValueError(f"invalid .env assignment at line {binding.original.line}")
+            if binding.key is None:
+                continue
+            if not DOTENV_KEY.fullmatch(binding.key) or binding.value is None:
+                raise ValueError(f"expected a KEY=value assignment at line {binding.original.line}")
+            if binding.key in env:
+                raise ValueError(f"{binding.key} is defined more than once in .env")
+            env[binding.key] = binding.value
+    return env
+
+
+def alias(env: dict[str, str], name: str, legacy: str, default: str = "") -> str:
+    preferred, previous = env.get(name), env.get(legacy)
+    if preferred is not None and previous is not None and preferred != previous:
+        raise ValueError(f"{name} and its alias {legacy} must agree")
+    return preferred if preferred is not None else env.get(legacy, default)
+
+
+def choice(name: str, value: str, allowed: tuple[str, ...]) -> str:
+    if value not in allowed:
+        raise ValueError(f"{name} must be one of {', '.join(allowed)}")
+    return value
+
+
+def boolean(env: dict[str, str], name: str, default: bool) -> bool:
+    if name not in env:
+        return default
+    return choice(name, env[name].lower(), ("true", "false")) == "true"
+
+
+def integer(env: dict[str, str], name: str, default: int, minimum: int = 1) -> int:
+    try:
+        value = int(env.get(name, default))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer") from None
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}")
+    return value
+
+
+def name_for_cluster(env: dict[str, str], variable: str, max_length: int) -> str:
+    name = env.get(variable, "noka")
+    if len(name) > max_length or not K8S_NAME.fullmatch(name):
+        raise ValueError(f"{variable} must be a DNS label up to {max_length} characters")
+    return name
+
+
+def public_url(env: dict[str, str], name: str, default: str = "") -> str:
+    url = env.get(name) or default
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    if (
+        parts.scheme not in {"https", "http"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError(
+            f"{name} must be an HTTP(S) URL without inline credentials, query or fragment"
+        )
+    return url
+
+
+def local_path(base: Path, env: dict[str, str], name: str, *, directory: bool) -> Path | None:
+    if not env.get(name):
+        return None
+    path = (base / Path(env[name]).expanduser()).resolve()
+    if not (path.is_dir() if directory else path.is_file()):
+        raise ValueError(f"{name} must point to an existing {'directory' if directory else 'file'}")
+    return path
+
+
+def validate_s3_uri(name: str, uri: str) -> None:
+    if not uri:
+        return
+    parts = urlsplit(uri)
+    if (
+        parts.scheme != "s3"
+        or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", parts.netloc)
+        or not parts.path.strip("/")
+        or any(segment in {".", ".."} for segment in parts.path.split("/"))
+        or parts.query
+        or parts.fragment
+        or any(character.isspace() for character in uri)
+    ):
+        raise ValueError(f"{name} must be an s3:// URI with a bucket and object path")
+
+
+def sync_s4_values(values: dict) -> None:
+    values["aws-compatible-storage"]["s3"].update(
+        existingSecret=S4_SECRET, accessKeyId="", secretAccessKey=""
+    )
+
+
+def configure_pgvector(values: dict, env: dict[str, str]) -> dict[str, str]:
+    settings = values["pgvector"]
+    metadata = {
+        key: str(settings["secret"].get(key, default))
+        for key, default in (
+            ("user", "postgres"),
+            ("host", "pgvector"),
+            ("port", "5432"),
+            ("dbname", "rag_blueprint"),
+        )
+    }
+    for key, option in (
+        ("user", "PGVECTOR_USER"),
+        ("host", "PGVECTOR_HOST"),
+        ("dbname", "PGVECTOR_DATABASE"),
+    ):
+        metadata[key] = env.get(option) or metadata[key]
+    port = integer(env, "PGVECTOR_PORT", int(metadata["port"]))
+    if port > 65535:
+        raise ValueError("PGVECTOR_PORT must be at most 65535")
+    metadata["port"] = str(port)
+    if "PGVECTOR_HOST" in env and metadata["host"] != settings["secret"].get("host", "pgvector"):
+        settings["enabled"] = False
+    if settings["enabled"] and port != 5432:
+        raise ValueError("PGVECTOR_PORT overrides require an external PGVECTOR_HOST")
+    for option, image_key in (
+        ("PGVECTOR_IMAGE_REPOSITORY", "repository"),
+        ("PGVECTOR_IMAGE_TAG", "tag"),
+    ):
+        if env.get(option):
+            settings.setdefault("image", {})[image_key] = env[option]
+    settings["secret"].update(create=False, user="", password="", dbname="")
+    return metadata
+
+
+def secret_manifest(namespace: str, name: str, fields: dict[str, str]) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {"name": name, "namespace": namespace},
+        "stringData": fields,
+    }
+
+
+def configured_secrets(
+    env: dict[str, str], namespace: str, pgvector_fields: dict[str, str]
+) -> tuple[dict, ...]:
+    contents = {}
+    s4_key, s4_secret = env.get("S4_ACCESS_KEY"), env.get("S4_SECRET_KEY")
+    if bool(s4_key) != bool(s4_secret):
+        raise ValueError("S4_ACCESS_KEY and S4_SECRET_KEY must be supplied together")
+    if s4_key and s4_secret:
+        contents[S4_SECRET] = dict(zip(S4_CREDENTIAL_KEYS, (s4_key, s4_secret), strict=True))
+    if value := env.get("PGVECTOR_PASSWORD"):
+        contents[PGVECTOR_SECRET] = {**pgvector_fields, "password": value}
+    for name, key in (
+        (HF_TOKEN_SECRET, "HF_TOKEN"),
+        (JUDGE_SECRET, "EVAL_JUDGE_API_KEY"),
+        (TEACHER_SECRET, "TEACHER_API_KEY"),
+        (OGX_SECRET, "OGX_API_KEY"),
+    ):
+        if value := env.get(key):
+            contents[name] = {key: value}
+    return tuple(secret_manifest(namespace, name, fields) for name, fields in contents.items())
+
+
+def new_secret(config: Config, name: str) -> dict | None:
+    """Make local backing-service credentials after the caller verifies absence."""
+    if name == S4_SECRET and config.values["aws-compatible-storage"]["enabled"]:
+        fields = dict(zip(S4_CREDENTIAL_KEYS, (token_hex(12), token_hex(24)), strict=True))
+    elif name == PGVECTOR_SECRET and config.values["pgvector"]["enabled"]:
+        fields = {**config.pgvector_fields, "password": token_hex(24)}
+    else:
+        return None
+    return secret_manifest(config.namespace, name, fields)
+
+
+def apply_gpu_taint(values: dict, key: str) -> None:
+    """Add a discovered or explicit GPU taint to workloads using the profile."""
+    if not key:
+        return
+    model = values["serving"]["modelId"].rsplit("/", 1)[-1].lower()
+    workloads = (
+        values["llm-service"]["models"][model],
+        values["osft"],
+        values["sdg"]["teacher"],
+        values["embedding"]["vllm"],
+    )
+    for workload in workloads:
+        tolerations = workload.setdefault("tolerations", [])
+        if any(toleration.get("key") == key for toleration in tolerations):
+            continue
+        tolerations.append({"key": key, "operator": "Exists", "effect": "NoSchedule"})
+
+
+def configure_gpu(values: dict, env: dict[str, str], profile: str) -> None:
+    product = env.get("GPU_PRODUCT") or GPU_PROFILES[profile]
+    if product:
+        selector = {GPU_PRODUCT_LABEL: product}
+        values["serving"]["promotedNodeSelector"] = selector.copy()
+        values["osft"]["nodeSelector"] = selector.copy()
+        values["llm-service"]["models"][values["serving"]["modelId"].rsplit("/", 1)[-1].lower()][
+            "nodeSelector"
+        ] = selector.copy()
+        values["sdg"]["teacher"]["nodeSelector"] = selector.copy()
+        values["embedding"]["vllm"]["nodeSelector"] = selector.copy()
+    values["osft"]["numNodes"] = integer(env, "OSFT_NUM_NODES", 1)
+    apply_gpu_taint(values, GPU_TAINT_KEY)
+    apply_gpu_taint(values, env.get("GPU_TAINT_KEY", ""))
+
+
+def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: str) -> None:
+    serving = values["serving"]
+    original = serving["modelId"]
+    student = alias(env, "STUDENT_MODEL", "MODEL_ID", original)
+    if not HF_MODEL_ID.fullmatch(student) or any(
+        part in {".", ".."} for part in student.split("/")
+    ):
+        raise ValueError("STUDENT_MODEL must be a Hugging Face repository ID")
+    model_name = student.rsplit("/", 1)[-1].lower()
+    if mode in {"cpu", "gpu"} and (len(model_name) > 48 or not K8S_NAME.fullmatch(model_name)):
+        raise ValueError("STUDENT_MODEL's short name must be a DNS label up to 48 characters")
+    models = values["llm-service"]["models"]
+    original_name = original.rsplit("/", 1)[-1].lower()
+    models[original_name]["enabled"] = False
+    models[model_name] = {**models[original_name], "id": student, "enabled": mode != "gpu"}
+    serving.update(
+        modelId=student, promotedCheckpointUri=checkpoint, requirePromotedCheckpoint=mode == "gpu"
+    )
+    if checkpoint:
+        prefix = f"/models/{student}/osft/"
+        destination = urlsplit(checkpoint).path.rstrip("/")
+        if (
+            not destination.startswith(prefix)
+            or not destination[len(prefix) :]
+            or "/" in destination[len(prefix) :]
+        ):
+            raise ValueError(
+                "PROMOTED_CHECKPOINT_URI must select one models/<student>/osft/<checkpoint> prefix"
+            )
+        serving["promotedCheckpointUri"] = checkpoint.rstrip("/")
+    if mode in {"cpu", "gpu"}:
+        values["ogx-ai"]["models"]["noka-llm"]["url"] = f"http://{model_name}-vllm:80/v1"
+
+
+def configure_cpu_dev(values: dict, env: dict[str, str], chart: Path, release: str) -> None:
+    serving = values["serving"]
+    cpu = serving["cpu"]
+    source = public_url(env, "MODEL_URL")
+    if source:
+        filename = Path(urlsplit(source).path).name
+        if not filename.lower().endswith(".gguf"):
+            raise ValueError("MODEL_URL must name a GGUF file for cpu-dev")
+        cpu.update(modelUrl=source, modelPath=f"/artifacts/models/{filename}")
+        cpu["modelRegistry"]["modelName"] = env.get("MODEL_NAME") or Path(filename).stem
+    elif not (env.get("STUDENT_MODEL") or env.get("MODEL_ID")):
+        demo = load_values([chart / "values-ci.yaml"])["serving"]["cpu"]
+        serving["modelId"] = DEMO_CPU_MODEL
+        serving["cpu"] = cpu = deep_merge(cpu, demo)
+    cpu["ctxSize"] = integer(env, "CTX_SIZE", cpu["ctxSize"])
+    service = (
+        f"{release}-llama-server" if values["global"]["prefixedServiceNames"] else "llama-server"
+    )
+    model = values["ogx-ai"]["models"]["noka-llm"]
+    model["url"] = f"http://{service}:8080/v1"
+    model["maxTokens"] = min(model["maxTokens"], cpu["ctxSize"])
+
+
+def configure_corpus(values: dict, env: dict[str, str]) -> None:
+    corpus = values["corpus"]
+    gsma = corpus["gsma"]
+    enabled = alias(env, "ENABLE_GSMA", "GSMA_ENABLED", str(gsma["enabled"]).lower())
+    gsma["enabled"] = choice("ENABLE_GSMA", enabled.lower(), ("true", "false")) == "true"
+    gsma["sources"] = env.get("GSMA_SOURCES") or gsma["sources"]
+    gsma["perSource"] = integer(env, "GSMA_PER_SOURCE", gsma["perSource"])
+    gsma["threeGppRelease"] = env.get("GSMA_3GPP_RELEASE") or gsma["threeGppRelease"]
+    corpus["ogxWaitSeconds"] = integer(env, "OGX_WAIT_SECONDS", corpus["ogxWaitSeconds"])
+    bff = values["bff"]
+    bff["ogxVectorStoreName"] = env.get("OGX_VECTOR_STORE_NAME") or bff["ogxVectorStoreName"]
+    embedding = values["embedding"]
+    providers = {"inline-cpu": "inline", "vllm-pooling-gpu": "vllm"}
+    embedding_mode = choice(
+        "EMBEDDING_MODE", env.get("EMBEDDING_MODE", "inline-cpu"), tuple(providers)
+    )
+    embedding["provider"] = providers[embedding_mode]
+    embedding["modelId"] = env.get("EMBEDDING_MODEL") or embedding["modelId"]
+    embedding["dimension"] = integer(env, "EMBEDDING_DIMENSION", embedding["dimension"])
+
+
+def configure_training(
+    values: dict, env: dict[str, str], run: bool, mode: str, dataset: str
+) -> str:
+    teacher_mode = choice(
+        "TEACHER_MODE", env.get("TEACHER_MODE", "external"), ("external", "in-cluster")
+    )
+    external = public_url(env, "TEACHER_API_URL")
+    if run and not dataset and teacher_mode == "external" and not external:
+        raise ValueError(
+            "set TEACHER_API_URL, select TEACHER_MODE=in-cluster, or set DATASET_S3_KEY"
+        )
+    if teacher_mode == "in-cluster" and external:
+        raise ValueError("TEACHER_API_URL requires TEACHER_MODE=external")
+    sdg = values["sdg"]
+    sdg["enabled"] = False
+    sdg["teacher"]["enabled"] = run and not dataset and teacher_mode == "in-cluster"
+    sdg["teacherUrl"] = external or sdg["teacherUrl"]
+    sdg["teacherModel"] = env.get("TEACHER_MODEL") or sdg["teacherModel"]
+    sdg["teacherSecret"] = TEACHER_SECRET if env.get("TEACHER_API_KEY") else ""
+    osft = values["osft"]
+    osft["enabled"] = False
+    osft["trainJob"]["enabled"] = False
+    osft["baseModel"] = values["serving"]["modelId"]
+    if run and dataset:
+        osft["trainDataS3Key"] = dataset
+    values["pipelines"]["enabled"] = run
+    values["mlflow"]["enabled"] = boolean(env, "ENABLE_MLFLOW", run)
+    values["mlflow"]["rbac"]["create"] = boolean(env, "MLFLOW_CREATE_RBAC", False)
+    values["mlflow"]["trackingUrl"] = public_url(
+        env, "MLFLOW_TRACKING_URI", values["mlflow"]["trackingUrl"]
+    )
+    if run and not values["mlflow"]["enabled"]:
+        raise ValueError("automatic promotion requires an authorized MLflow registry")
+    values["guardrails"]["enabled"] = boolean(env, "ENABLE_GUARDRAILS", mode == "gpu")
+    return teacher_mode
+
+
+def configure_evaluation(values: dict, env: dict[str, str], run: bool) -> None:
+    job = values["evals"]["job"]
+    job["enabled"] = False
+    judge = job["judge"]
+    judge["url"] = public_url(env, "EVAL_JUDGE_URL")
+    judge["model"] = env.get("EVAL_JUDGE_MODEL", "")
+    judge["revision"] = env.get("EVAL_JUDGE_REVISION", "")
+    judge["secretName"] = JUDGE_SECRET if env.get("EVAL_JUDGE_API_KEY") else ""
+    judge["keySecret"] = judge["secretName"]
+    judge["apiKey"] = ""
+    if bool(judge["url"]) != bool(judge["model"]):
+        raise ValueError("EVAL_JUDGE_URL and EVAL_JUDGE_MODEL must be supplied together")
+    if run and not (judge["url"] and judge["model"] and judge["revision"]):
+        raise ValueError(
+            "fine-tuning requires EVAL_JUDGE_URL, EVAL_JUDGE_MODEL and EVAL_JUDGE_REVISION"
+        )
+    if (
+        run
+        and judge["model"].rsplit("/", 1)[-1].lower()
+        == values["serving"]["modelId"].rsplit("/", 1)[-1].lower()
+    ):
+        raise ValueError("the fine-tuning judge must be independent of the student")
+    values["pipelines"]["ragasJudge"].update(url=judge["url"], model=judge["model"])
+
+
+def _typed(env: dict[str, str], option: str, pattern: re.Pattern) -> str:
+    value = env.get(option) or ""
+    if value and not pattern.fullmatch(value):
+        raise ValueError(f"Invalid value for {option}")
+    return value
+
+
+def configure_comparison_profile(values: dict, env: dict[str, str]) -> None:
+    pipelines = values["pipelines"]
+    values["osft"]["baseRevision"] = _typed(env, "OSFT_BASE_REVISION", COMMIT_SHA)
+    pipelines["evalMcqRevision"] = _typed(env, "EVAL_MCQ_REVISION", COMMIT_SHA)
+    pipelines["evalImages"] = {
+        key: image
+        for key, option in EVAL_IMAGES.items()
+        if (image := _typed(env, option, PINNED_IMAGE))
+    }
+    if vllm := pipelines["evalImages"].get("vllm"):
+        pipelines["evalVllmImage"] = vllm
+    pipelines.setdefault("evalEmbedding", {}).update(
+        url=public_url(env, "EVAL_EMBEDDING_URL"),
+        revision=env.get("EVAL_EMBEDDING_REVISION", ""),
+        keySecret=env.get("EVAL_EMBEDDING_SECRET_NAME", ""),
+    )
+    pipelines.setdefault("evalRag", {}).update(
+        ogxImage=_typed(env, "EVAL_OGX_IMAGE", PINNED_IMAGE),
+        databaseImage=_typed(env, "EVAL_PGVECTOR_IMAGE", PINNED_IMAGE),
+        ogxStorage=_typed(env, "EVAL_OGX_STORAGE", STORAGE_QUANTITY),
+        databaseStorage=_typed(env, "EVAL_PGVECTOR_STORAGE", STORAGE_QUANTITY),
+        retrievalProbeQuery=env.get("EVAL_RETRIEVAL_PROBE_QUERY", ""),
+    )
+    _configure_eval_gpu_storage(values, env)
+
+
+def _configure_eval_gpu_storage(values: dict, env: dict[str, str]) -> None:
+    base = _typed(env, "EVAL_BASE_GPU_STORAGE", STORAGE_QUANTITY)
+    candidate = _typed(env, "EVAL_CANDIDATE_GPU_STORAGE", STORAGE_QUANTITY)
+    if not (base or candidate):
+        return
+    model = values["serving"]["modelId"].rsplit("/", 1)[-1].lower()
+    base_resources = values["llm-service"]["models"][model]["resources"]
+    candidate_resources = deep_merge(base_resources, {})
+    for scope in ("requests", "limits"):
+        if base:
+            base_resources[scope]["ephemeral-storage"] = base
+        candidate_resources[scope]["ephemeral-storage"] = candidate or base
+    values["pipelines"]["evalCandidateResources"] = candidate_resources
+
+
+def validate_comparison_profile(values: dict) -> None:
+    pipeline = values["pipelines"]
+    rag = pipeline["evalRag"]
+    required = {
+        "OSFT_BASE_REVISION": values["osft"]["baseRevision"],
+        "EVAL_MCQ_REVISION": pipeline["evalMcqRevision"],
+        "EVAL_EMBEDDING_URL": pipeline["evalEmbedding"]["url"],
+        "EVAL_EMBEDDING_REVISION": pipeline["evalEmbedding"]["revision"],
+        "EVAL_OGX_IMAGE": rag["ogxImage"],
+        "EVAL_PGVECTOR_IMAGE": rag["databaseImage"],
+        "EVAL_OGX_STORAGE": rag["ogxStorage"],
+        "EVAL_PGVECTOR_STORAGE": rag["databaseStorage"],
+        "EVAL_RETRIEVAL_PROBE_QUERY": rag["retrievalProbeQuery"],
+    }
+    required.update(
+        {option: pipeline["evalImages"].get(key) for key, option in EVAL_IMAGES.items()}
+    )
+    model = values["serving"]["modelId"].rsplit("/", 1)[-1].lower()
+    base = values["llm-service"]["models"][model]["resources"]
+    required["EVAL_BASE_GPU_STORAGE"] = base.get("requests", {}).get("ephemeral-storage")
+    if missing := [option for option, value in required.items() if not value]:
+        raise ValueError(f"W-03 evaluation profile requires: {', '.join(missing)}")
+
+
+def validate_evaluation_policy(values: dict, env: dict[str, str], run: bool) -> None:
+    try:
+        threshold = Decimal(env.get("GATE_COMPOSITE_THRESHOLD") or W03_COMPOSITE_FLOOR)
+    except InvalidOperation:
+        raise ValueError("GATE_COMPOSITE_THRESHOLD must be numeric") from None
+    if threshold != W03_COMPOSITE_FLOOR:
+        raise ValueError("GATE_COMPOSITE_THRESHOLD is fixed at 0.70 by noka-three-way-v1")
+    if run and values["embedding"]["provider"] != "inline":
+        raise ValueError("noka-three-way-v1 fine-tuning uses EMBEDDING_MODE=inline-cpu")
+    if run and not values["guardrails"]["enabled"]:
+        raise ValueError("noka-three-way-v1 fine-tuning requires guarded RAG evaluation")
+
+
+def prepare_values(
+    chart: Path, env: dict[str, str], mode: str, release: str, checkpoint: str
+) -> dict:
+    paths = [chart / "values.yaml"]
+    if mode in OVERLAYS:
+        paths.append(chart / OVERLAYS[mode])
+    values = load_values(paths)
+    global_values = values["global"]
+    global_values["imageRegistry"] = env.get("IMAGE_REGISTRY") or global_values["imageRegistry"]
+    global_values["imageTag"] = env.get("IMAGE_TAG") or global_values["imageTag"]
+    global_values["prefixedServiceNames"] = boolean(
+        env, "PREFIXED_SERVICE_NAMES", global_values["prefixedServiceNames"]
+    )
+    serving = values["serving"]
+    serving["hfToken"] = ""
+    serving["hfTokenSecret"] = HF_TOKEN_SECRET
+    serving["kserveDeploymentMode"] = choice(
+        "KSERVE_DEPLOYMENT_MODE",
+        env.get("KSERVE_DEPLOYMENT_MODE", "Standard" if mode == "gpu" else "RawDeployment"),
+        ("Standard", "RawDeployment"),
+    )
+    values.setdefault("orchestration", {})["enabled"] = True
+    values["ogx-ai"]["models"]["noka-llm"]["enabled"] = False
+    values["bootstrap"]["bucket"] = env.get("S4_BUCKET") or values["bootstrap"]["bucket"]
+    configure_model(values, env, mode, checkpoint)
+    if mode == "cpu-dev":
+        configure_cpu_dev(values, env, chart, release)
+    sync_s4_values(values)
+    configure_corpus(values, env)
+    return values
+
+
+def validate_inputs(env: dict[str, str], mode: str, run: bool, checkpoint: str) -> tuple[str, str]:
+    if mode != "gpu" and (checkpoint or run):
+        raise ValueError("GPU mode is required for fine-tuning or promoted checkpoint serving")
+    if mode == "gpu" and checkpoint and run:
+        raise ValueError("use either RUN_FINETUNE_PIPELINE or PROMOTED_CHECKPOINT_URI")
+    manifest_uri = env.get("CORPUS_MANIFEST_URI", "")
+    manifest_sha256 = env.get("CORPUS_MANIFEST_SHA256", "")
+    if bool(manifest_uri) != bool(manifest_sha256):
+        raise ValueError("supply CORPUS_MANIFEST_URI and CORPUS_MANIFEST_SHA256 together")
+    if manifest_sha256 and not SHA256.fullmatch(manifest_sha256):
+        raise ValueError("CORPUS_MANIFEST_SHA256 must be a SHA-256 hex digest")
+    validate_s3_uri("CORPUS_MANIFEST_URI", manifest_uri)
+    validate_s3_uri("PROMOTED_CHECKPOINT_URI", checkpoint)
+    return manifest_uri, manifest_sha256.lower()
+
+
+def resolve(root: Path, env_file: Path) -> Config:
+    env = read_env(env_file)
+    chart = root / "chart"
+    mode = choice("DEPLOYMENT_MODE", alias(env, "DEPLOYMENT_MODE", "SERVING_DEVICE", "cpu"), MODES)
+    namespace = name_for_cluster(env, "NAMESPACE", 63)
+    release = name_for_cluster(env, "HELM_RELEASE", 53)
+    run = boolean(env, "RUN_FINETUNE_PIPELINE", False)
+    checkpoint = alias(env, "PROMOTED_CHECKPOINT_URI", "SERVING_CHECKPOINT_URI")
+    manifest_uri, manifest_sha256 = validate_inputs(env, mode, run, checkpoint)
+    dataset = alias(env, "DATASET_S3_KEY", "OSFT_TRAIN_DATA_S3_KEY")
+    values = prepare_values(chart, env, mode, release, checkpoint)
+    profile = choice("GPU_PROFILE", env.get("GPU_PROFILE") or "l40s-48gb", tuple(GPU_PROFILES))
+    if mode == "gpu":
+        configure_gpu(values, env, profile)
+    teacher_mode = configure_training(values, env, run, mode, dataset)
+    configure_evaluation(values, env, run)
+    configure_comparison_profile(values, env)
+    validate_evaluation_policy(values, env, run)
+    pgvector_fields = configure_pgvector(values, env)
+    return Config(
+        namespace=namespace,
+        release=release,
+        mode=mode,
+        values=values,
+        secrets=configured_secrets(env, namespace, pgvector_fields),
+        required_secrets=() if mode == "compose" else (S4_SECRET, PGVECTOR_SECRET),
+        run_finetune=run,
+        checkpoint_uri=values["serving"]["promotedCheckpointUri"],
+        allow_serving_downtime=boolean(env, "ALLOW_SERVING_DOWNTIME", False),
+        gpu_profile=profile,
+        gpu_taint_key=env.get("GPU_TAINT_KEY", ""),
+        teacher_mode=teacher_mode,
+        corpus_custom_dir=local_path(env_file.parent, env, "CORPUS_CUSTOM_DIR", directory=True),
+        dataset_s3_key=dataset,
+        judge_revision=env.get("EVAL_JUDGE_REVISION", ""),
+        corpus_manifest_uri=manifest_uri,
+        corpus_manifest_sha256=manifest_sha256,
+        kfp_ca_file=local_path(env_file.parent, env, "KFP_CA_FILE", directory=False),
+        context=env.get("KUBE_CONTEXT", ""),
+        pgvector_fields=pgvector_fields,
+    )

@@ -35,6 +35,14 @@ spec:
           env:
             - name: OGX_BASE_URL
               value: http://ogx-ai:8321
+            {{- if .Values.orchestration.enabled }}
+            - name: OGX_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ogx-client
+                  key: OGX_API_KEY
+                  optional: true
+            {{- end }}
             - name: OGX_MODEL
               # OGX qualifies custom-provider models as "<provider_id>/<id>";
               # must match the ogx-ai.models key / ogx-run-config provider.
