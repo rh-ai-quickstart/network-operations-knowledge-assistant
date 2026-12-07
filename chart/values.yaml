@@ -314,14 +314,18 @@ osft:
   epochs: 3
   effectiveBatchSize: 32
   learningRate: "1.0e-4"
+  # -- Trainer pods. Each pod launches one worker per visible GPU.
+  numNodes: 1
+  maxSeqLen: 1024
+  maxTokensPerGpu: 1024
   resources:
     requests:
       cpu: "7"
-      memory: 48Gi
+      memory: 80Gi
       nvidia.com/gpu: "1"
     limits:
       cpu: "8"
-      memory: 64Gi
+      memory: 80Gi
       nvidia.com/gpu: "1"
   # -- Rendered into the TrainingRuntime, not the TrainJob (the trainer
   # spec is flat — pod-level concerns live in the runtime). Without a
@@ -331,6 +335,8 @@ osft:
   # -- Scratch (emptyDir) for the HF base-model snapshot (~13GB) plus the
   # trained checkpoint.
   scratchSize: 60Gi
+  # -- Memory-backed /dev/shm for PyTorch and NCCL.
+  sharedMemorySize: 1Gi
 
 # ─── MLflow (RHOAI platform service) ──────────────────────────────
 # No self-managed MLflow: tracking and registry come from the OpenShift AI

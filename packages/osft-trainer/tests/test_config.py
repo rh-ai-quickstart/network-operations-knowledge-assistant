@@ -1,7 +1,7 @@
 """TrainConfig CLI parsing and validation."""
 
 import pytest
-from noka_osft.config import TrainConfig
+from noka_osft.config import DEFAULT_TOKEN_LIMIT, TrainConfig
 
 TRAIN_ARGS = [
     "--base-model=openai/gpt-oss-20b",
@@ -33,8 +33,31 @@ def test_from_cli_defaults():
     assert config.seed == 0
 
 
-def test_gradient_accumulation_matches_effective_batch():
-    assert TrainConfig.from_cli(TRAIN_ARGS).gradient_accumulation_steps == 32
+def test_token_limits_default_without_runtime_env(monkeypatch):
+    monkeypatch.delenv("OSFT_MAX_SEQ_LEN", raising=False)
+    monkeypatch.delenv("OSFT_MAX_TOKENS_PER_GPU", raising=False)
+    config = TrainConfig.from_cli(TRAIN_ARGS)
+    assert config.max_seq_len == config.max_tokens_per_gpu == DEFAULT_TOKEN_LIMIT
+
+
+def test_token_limits_from_runtime_env_and_cli(monkeypatch):
+    monkeypatch.setenv("OSFT_MAX_SEQ_LEN", "256")
+    monkeypatch.setenv("OSFT_MAX_TOKENS_PER_GPU", "512")
+    config = TrainConfig.from_cli(TRAIN_ARGS)
+    assert (config.max_seq_len, config.max_tokens_per_gpu) == (256, 512)
+    config = TrainConfig.from_cli(TRAIN_ARGS + ["--max-seq-len=64", "--max-tokens-per-gpu=128"])
+    assert (config.max_seq_len, config.max_tokens_per_gpu) == (64, 128)
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "tokens_per_gpu", "message"),
+    [(1, 512, "max_seq_len"), (512, 256, "max_tokens_per_gpu")],
+)
+def test_invalid_token_limits_are_rejected(seq_len, tokens_per_gpu, message):
+    with pytest.raises(ValueError, match=message):
+        TrainConfig.from_cli(
+            TRAIN_ARGS + [f"--max-seq-len={seq_len}", f"--max-tokens-per-gpu={tokens_per_gpu}"]
+        )
 
 
 @pytest.mark.parametrize(

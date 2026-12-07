@@ -67,6 +67,14 @@ def test_manifest_s4_credentials_from_secret():
     assert secret_ref == {"name": "s4-credentials", "key": "AWS_SECRET_ACCESS_KEY"}
 
 
+def test_manifest_hf_token_from_optional_secret():
+    env = {entry["name"]: entry for entry in build_manifest()["spec"]["trainer"]["env"]}
+    assert env["HF_TOKEN"] == {
+        "name": "HF_TOKEN",
+        "valueFrom": {"secretKeyRef": {"name": "hf-token", "key": "HF_TOKEN", "optional": True}},
+    }
+
+
 def test_manifest_resources_passthrough():
     resources = {"limits": {"nvidia.com/gpu": "1"}}
     trainer = build_manifest(resources=resources)["spec"]["trainer"]

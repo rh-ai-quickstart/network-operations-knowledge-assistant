@@ -55,5 +55,16 @@ ogx-ai:
       # with it (the base CPU value is 8192).
       maxTokens: 32768
 
+osft:
+  # One 48 GB GPU per pod. For 80 GB GPUs use four total GPU workers.
+  numNodes: 8
+  tolerations:
+    - key: nvidia.com/gpu
+      effect: NoSchedule
+      operator: Exists
+    - key: g6e-gpu
+      effect: NoSchedule
+      operator: Exists
+
 # bff.modelHealthUrl needs no override: both real serving paths point at
 # the same predictor Service (gpt-oss-20b-vllm:80/health).

@@ -7,11 +7,13 @@ place parameters are changed.
 
 import argparse
 import math
+import os
 from dataclasses import dataclass
 
 # Recommended band (notebooks/osft/osft_finetune.ipynb): low preserves
 # general telecom knowledge, high absorbs more runbook specificity.
 RECOMMENDED_RATIO_BAND = (0.2, 0.3)
+DEFAULT_TOKEN_LIMIT = 1024
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,8 @@ class TrainConfig:
     # In-cluster: the pod's emptyDir is destroyed on exit, so a run that
     # cannot reach S4 must fail loudly rather than exit green.
     upload_required: bool = False
+    max_seq_len: int = DEFAULT_TOKEN_LIMIT
+    max_tokens_per_gpu: int = DEFAULT_TOKEN_LIMIT
 
     def __post_init__(self) -> None:
         if not self.base_model:
@@ -50,10 +54,10 @@ class TrainConfig:
         if not math.isfinite(self.learning_rate) or self.learning_rate <= 0:
             raise ValueError(f"learning_rate must be a finite number > 0, got {self.learning_rate}")
 
-    @property
-    def gradient_accumulation_steps(self) -> int:
-        """Per-sample steps per optimizer step (micro-batch is one sample)."""
-        return self.effective_batch_size
+        if self.max_seq_len < 2:
+            raise ValueError("max_seq_len must be >= 2 for causal language modeling")
+        if self.max_tokens_per_gpu < self.max_seq_len:
+            raise ValueError("max_tokens_per_gpu must be >= max_seq_len")
 
     @classmethod
     def from_cli(cls, argv: list[str] | None = None) -> "TrainConfig":
@@ -66,6 +70,14 @@ class TrainConfig:
         parser.add_argument("--effective-batch-size", type=int, default=32)
         parser.add_argument("--learning-rate", type=float, default=1e-4)
         parser.add_argument("--seed", type=int, default=0)
+        parser.add_argument(
+            "--max-seq-len", type=int, default=os.getenv("OSFT_MAX_SEQ_LEN", DEFAULT_TOKEN_LIMIT)
+        )
+        parser.add_argument(
+            "--max-tokens-per-gpu",
+            type=int,
+            default=os.getenv("OSFT_MAX_TOKENS_PER_GPU", DEFAULT_TOKEN_LIMIT),
+        )
         parser.add_argument(
             "--resume-from-checkpoint",
             default="",

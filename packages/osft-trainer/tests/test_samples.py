@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from noka_osft.samples import ChatSample, SampleError, parse_samples, sample_from_row
+from noka_osft.samples import ChatSample, SampleError, parse_samples, sample_from_row, write_samples
 
 
 def jsonl(*rows) -> str:
@@ -62,6 +62,42 @@ def test_messages_rows_keep_system_prompt():
 def test_messages_without_system_get_none():
     row = {"messages": [{"role": "user", "content": "Q?"}, {"role": "assistant", "content": "A."}]}
     assert sample_from_row(row).system is None
+
+
+def test_write_samples_round_trips_sdg_messages(tmp_path):
+    row = {
+        "messages": [
+            {"role": "user", "content": "Which interface reported ‘link down’?"},
+            {"role": "assistant", "content": "Check the interface alarm.\nThen verify the link."},
+        ]
+    }
+    output_path = tmp_path / "training.jsonl"
+    write_samples(parse_samples(jsonl(row).splitlines()), output_path)
+
+    assert [json.loads(line) for line in output_path.read_text().splitlines()] == [row]
+
+
+def test_write_samples_normalizes_legacy_pair_and_keeps_system_turn(tmp_path):
+    legacy_row = {"instruction": "Check the link", "response": "Open the interface status."}
+    system_row = {
+        "messages": [
+            {"role": "system", "content": "You are a NOC assistant."},
+            {"role": "user", "content": "Q?"},
+            {"role": "assistant", "content": "A."},
+        ]
+    }
+    output_path = tmp_path / "training.jsonl"
+    write_samples(parse_samples(jsonl(legacy_row, system_row).splitlines()), output_path)
+
+    assert [json.loads(line) for line in output_path.read_text().splitlines()] == [
+        {
+            "messages": [
+                {"role": "user", "content": legacy_row["instruction"]},
+                {"role": "assistant", "content": legacy_row["response"]},
+            ]
+        },
+        system_row,
+    ]
 
 
 def test_multi_turn_messages_are_rejected():

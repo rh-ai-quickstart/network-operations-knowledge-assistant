@@ -56,15 +56,10 @@ jobs:
       - run: make setup
       - run: make test
 
-  # The torch-marked osft-trainer tests skip under `make test` (the train
-  # group is never installed there), so without this job they run in no
-  # automated environment. CPU-only tiny models.
+  # Exercise the real Mini Trainer dataset loader with Torch on CPU.
   osft-trainer-torch-tests:
     name: OSFT trainer tests (train group)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: packages/osft-trainer
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
@@ -72,5 +67,4 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
       # --frozen: the committed uv.lock is the source of truth.
-      - run: uv sync --frozen --group train
-      - run: uv run pytest
+      - run: uv run --frozen --package noka-osft-trainer --group train pytest packages/osft-trainer/tests

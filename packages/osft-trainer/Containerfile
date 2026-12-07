@@ -1,6 +1,6 @@
 # OSFT trainer image (GAP-12): runs as the TrainJob trainer step
-# (python -m noka_osft.train). Heavy training runtime (torch,
-# transformers) comes from the ``train`` dependency group — plain
+# (python -m noka_osft.train). Training Hub and its CUDA dependencies
+# come from the ``train`` dependency group. Plain
 # `uv sync` (CI) never installs it.
 ARG BASE_IMAGE=registry.access.redhat.com/ubi9/python-312:latest
 

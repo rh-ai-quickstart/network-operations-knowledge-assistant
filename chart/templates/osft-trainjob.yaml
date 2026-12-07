@@ -29,12 +29,12 @@ metadata:
     app: osft-train
 spec:
   runtimeRef:
-    # Chart-owned runtime (osft-trainingruntime.yaml): scratch volume,
-    # tolerations, image pull policy.
+    # The runtime configures distributed rendezvous, volumes, and GPU scheduling.
     kind: TrainingRuntime
     name: osft-trainer
   trainer:
     image: "{{ include "noka.image" (dict "root" . "component" .Values.osft) }}"
+    # The Python wrapper hands Kubeflow's PET_* settings to Training Hub.
     command:
       - python
       - -m

@@ -316,8 +316,8 @@ spec:
             - --learning-rate
             - '{{$.inputs.parameters[''learning_rate'']}}'
             - --resources-json
-            - '{"requests": {"cpu": "7", "memory": "48Gi", "nvidia.com/gpu": "1"},
-              "limits": {"cpu": "8", "memory": "64Gi", "nvidia.com/gpu": "1"}}'
+            - '{"requests": {"cpu": "7", "memory": "80Gi", "nvidia.com/gpu": "1"},
+              "limits": {"cpu": "8", "memory": "80Gi", "nvidia.com/gpu": "1"}}'
             command:
             - python
             - -m

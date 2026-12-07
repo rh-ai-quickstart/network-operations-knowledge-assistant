@@ -15,6 +15,7 @@ import json
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 # (user field, assistant field) pairs, tried in order.
 PAIR_FIELDS = (
@@ -119,3 +120,16 @@ def parse_samples(lines: Iterable[str]) -> list[ChatSample]:
     if not samples:
         raise SampleError("no training samples in input")
     return samples
+
+
+def write_samples(samples: Iterable[ChatSample], path: Path) -> None:
+    """Write validated samples as OpenAI messages JSONL."""
+    with path.open("w", encoding="utf-8") as output:
+        for sample in samples:
+            turns = (
+                ("system", sample.system),
+                ("user", sample.user),
+                ("assistant", sample.assistant),
+            )
+            messages = [{"role": role, "content": content} for role, content in turns if content]
+            output.write(json.dumps({"messages": messages}) + "\n")

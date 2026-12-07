@@ -1,16 +1,18 @@
 {{- if .Values.osft.enabled }}
-{{- /* Chart-owned TrainingRuntime: the trainer is a single plain process,
-       and pod-level settings the TrainJob's flat spec.trainer cannot
-       express (imagePullPolicy, volumes) need a home. The ancestor-step
-       label marks this replicatedJob as the trainer step, so
-       spec.trainer.* fields apply to the "node" container. */}}
+{{- /* The ancestor-step label marks this replicatedJob as the trainer
+       step, so spec.trainer.* fields apply to the "node" container. */}}
 apiVersion: trainer.kubeflow.org/v1alpha1
 kind: TrainingRuntime
 metadata:
   name: osft-trainer
   labels:
     app: osft-train
+    trainer.kubeflow.org/framework: torch
 spec:
+  # Kubeflow supplies PET_* rendezvous settings to the Python launcher.
+  mlPolicy:
+    numNodes: {{ .Values.osft.numNodes }}
+    torch: {}
   template:
     spec:
       replicatedJobs:
@@ -35,6 +37,11 @@ spec:
                       # spec.trainer.image.
                       image: "{{ include "noka.image" (dict "root" . "component" .Values.osft) }}"
                       imagePullPolicy: Always
+                      env:
+                        - name: OSFT_MAX_SEQ_LEN
+                          value: {{ .Values.osft.maxSeqLen | quote }}
+                        - name: OSFT_MAX_TOKENS_PER_GPU
+                          value: {{ .Values.osft.maxTokensPerGpu | quote }}
                       # Pod-level security context lives here with the
                       # other pod-level settings (the TrainJob's flat
                       # trainer spec cannot express it).
@@ -45,8 +52,14 @@ spec:
                         # output, uploaded to S4 before exit.
                         - name: scratch
                           mountPath: /scratch
+                        - name: shm
+                          mountPath: /dev/shm
                   volumes:
                     - name: scratch
                       emptyDir:
                         sizeLimit: {{ .Values.osft.scratchSize }}
+                    - name: shm
+                      emptyDir:
+                        medium: Memory
+                        sizeLimit: {{ .Values.osft.sharedMemorySize }}
 {{- end }}

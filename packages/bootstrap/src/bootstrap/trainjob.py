@@ -55,8 +55,8 @@ def build_trainjob_manifest(
 
     The checkpoint name is derived from the run id (``pipeline-<runId>``)
     so every run uploads under a fresh raw S4 prefix — the trainer refuses
-    a reused name before any GPU time is spent. S4 credentials reach the
-    trainer pod via the same s4-credentials Secret the chart path uses.
+    a reused name before any GPU time is spent. The trainer references
+    the same s4-credentials and optional hf-token Secrets as the chart path.
     """
     checkpoint_name = f"pipeline-{run_id}"
     return {
@@ -92,6 +92,16 @@ def build_trainjob_manifest(
                     # hf-xet's chunk cache would double-count the snapshot
                     # against the scratch emptyDir's sizeLimit budget.
                     {"name": "HF_HUB_DISABLE_XET", "value": "1"},
+                    {
+                        "name": "HF_TOKEN",
+                        "valueFrom": {
+                            "secretKeyRef": {
+                                "name": "hf-token",
+                                "key": "HF_TOKEN",
+                                "optional": True,
+                            }
+                        },
+                    },
                     {"name": "S4_ENDPOINT", "value": "http://s4:7480"},
                     {"name": "S4_SECURE", "value": "false"},
                     {"name": "S4_BUCKET", "value": bucket},

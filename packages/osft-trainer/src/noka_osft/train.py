@@ -1,29 +1,11 @@
-"""OSFT training entry point (GAP-12): ``python -m noka_osft.train``.
-
-Loads the base model — or, when ``--resume-from-checkpoint`` is given,
-a previously uploaded checkpoint (the GAP-05 incremental-refresh seam)
-— attaches OSFT adapters, fine-tunes them on the SDG
-training data, merges the updates back, and saves a vanilla HF-format
-(safetensors) checkpoint. When the S4 env is set (the chart always sets
-it for the in-cluster TrainJob) the checkpoint is uploaded to the raw
-S4 prefix — the eval-gated promotion flow (``packages/bootstrap``
-``checkpoint_sync``) is what moves it to the serving prefix, never this
-trainer.
-
-Torch and transformers are imported lazily inside the training helpers
-(``_build_setup`` & co.) so pure-logic tests (config, data parsing, S4
-wiring) need no torch; the imports are not a config-error guard —
-training config is validated in ``TrainConfig`` before they happen, but
-data errors surface after.
-"""
+"""Run Training Hub OSFT and publish its final Hugging Face checkpoint."""
 
 import json
 import logging
 import math
 import os
-import random
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
 
 from common.s4 import S4Settings
@@ -35,36 +17,22 @@ from noka_osft.checkpoint_store import (
     uploaded_checkpoint_uri,
 )
 from noka_osft.config import TrainConfig
-from noka_osft.samples import ChatSample, parse_samples
+from noka_osft.samples import SampleError, parse_samples, write_samples
 from noka_osft.sources import read_train_data
-
-CHECKPOINT_SHARD_SIZE = "2GB"
 
 logger = logging.getLogger(__name__)
 
-IGNORE_LABEL = -100
 METADATA_FILENAME = "train_metadata.json"
-MAX_GRAD_NORM = 1.0
 CHECKPOINT_NAME_ENV = "CHECKPOINT_NAME"
-
-
-@dataclass
-class _TrainingSetup:
-    """What the epoch loop and the save step need (torch objects)."""
-
-    model: object
-    tokenizer: object
-    device: object
-    dataset: list
-    sample_count: int
-    fallback_samples: int
-    trainable: int
+IGNORE_LABEL = -100
+# mini_trainer/osft_utils.py MODEL_CONFIGS["gpt-oss"]. Explicit patterns
+# preserve the backend's GPT-OSS targets for resumed checkpoints with arbitrary paths.
+GPT_OSS_TARGETS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"]
 
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    config = TrainConfig.from_cli(argv)
-    run_training(config)
+    run_training(TrainConfig.from_cli(argv))
     return 0
 
 
@@ -98,200 +66,137 @@ def preflight_upload(config: TrainConfig, settings: S4Settings) -> None:
         )
 
 
-def run_training(config: TrainConfig) -> Path:
-    """Train, merge, save; returns the checkpoint directory."""
-    # default_bucket="": an unset S4_BUCKET must read as unconfigured
-    # (the checkpoint store is optional), not fall back to a guessed bucket.
+def run_training(config: TrainConfig) -> Path | None:
+    """Launch training once per node. The coordinator publishes the checkpoint."""
     settings = S4Settings.from_env(default_bucket="")
     preflight_upload(config, settings)
+    output_dir = Path(config.output_dir).resolve()
+    if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
+        raise FileExistsError(f"checkpoint output must be empty: {output_dir}")
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    setup = _build_setup(config)
-    _train_epochs(config, setup)
-    output_dir = _save_checkpoint(config, setup)
-    _upload_or_keep_local(config, settings, output_dir)
+    with tempfile.TemporaryDirectory(prefix="noka-osft-", dir=output_dir.parent) as scratch:
+        work_dir = Path(scratch)
+        model_path = _resolve_model_source(config, work_dir, settings)
+        samples_path = work_dir / "messages.jsonl"
+        samples = parse_samples(read_train_data(config.train_data_path, settings).splitlines())
+        write_samples(samples, samples_path)
+        data_path = work_dir / "data.jsonl"
+        sample_count = _prepare_dataset(model_path, samples_path, data_path, config.max_seq_len)
+        _train(config, model_path, data_path, work_dir)
+        # training_hub/utils.py get_torchrun_params consumes PET_NODE_RANK.
+        if int(os.getenv("PET_NODE_RANK", "0")) != 0:
+            return None
+        _publish_checkpoint(config, settings, work_dir, output_dir, sample_count)
     return output_dir
 
 
-def _resolve_model_source(config: TrainConfig) -> str | Path:
-    """Where ``from_pretrained`` loads the starting weights from.
-
-    Empty ``resume_from_checkpoint``: the base-model id (fresh run). An
-    s3:// URI: a previously uploaded checkpoint — this is the GAP-05
-    incremental-refresh seam. The trainer stages it to a scratch
-    directory itself (``download_checkpoint``; a marker-gated download,
-    so a partial upload is refused, not trained on), which is why the
-    chart path needs no PVC staging step. A local path: an
-    already-staged checkpoint (Workbench runs). ``base_model`` keeps
-    naming the served model id either way, so the caller must not point
-    the flag at a checkpoint of a DIFFERENT model.
-    """
+def _resolve_model_source(config: TrainConfig, work_dir: Path, settings: S4Settings) -> str:
     resume = config.resume_from_checkpoint
-    if not resume:
-        return config.base_model
-    if resume.startswith("s3://"):
-        # mkdtemp, not TemporaryDirectory: from_pretrained may keep the
-        # staged files mapped after loading, so deleting on exit is unsafe.
-        staged = Path(tempfile.mkdtemp(prefix="noka-osft-resume-"))
-        logger.info("staging resume checkpoint %s to %s", resume, staged)
-        download_checkpoint(resume, staged)
-        return staged
-    return Path(resume)
+    if not resume.startswith("s3://"):
+        return resume or config.base_model
+    staged = work_dir / "resume"
+    logger.info("staging resume checkpoint %s to %s", resume, staged)
+    download_checkpoint(resume, staged, settings=settings)
+    return str(staged)
 
 
-def _build_setup(config: TrainConfig) -> _TrainingSetup:
-    """Seed, resolve the device, load data/model, attach adapters, tokenize."""
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+def _prepare_dataset(model_path: str, samples_path: Path, data_path: Path, limit: int) -> int:
+    # instructlab/training/data_process.py process_messages_into_input_ids
+    # filters long rows. Reuse its chat masking and clip the aligned arrays
+    # before sending the processed JSONL to Training Hub instead.
+    from instructlab.training.data_process import configure_tokenizer, unmask_sample
 
-    from noka_osft.osft import attach_adapters, trainable_parameter_count
+    tokenizer = configure_tokenizer(model_path)
+    count = 0
+    with (
+        samples_path.open(encoding="utf-8") as samples,
+        data_path.open("w", encoding="utf-8") as dataset,
+    ):
+        for line in samples:
+            encoded = unmask_sample(json.loads(line), tokenizer)
+            example = _truncate_sample(encoded, limit)
+            json.dump(example, dataset)
+            dataset.write("\n")
+            count += 1
+    return count
 
-    random.seed(config.seed)
-    torch.manual_seed(config.seed)
-    # Without explicit placement a ~21B model trains on CPU despite the
-    # TrainJob's GPU request.
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    logger.info("training on %s", device.type)
 
-    data_text = read_train_data(config.train_data_path)
-    samples = parse_samples(data_text.splitlines())
-    logger.info(
-        "loaded %d samples; unfreeze_rank_ratio=%s epochs=%d effective_batch_size=%d",
-        len(samples),
-        config.unfreeze_rank_ratio,
-        config.epochs,
-        config.effective_batch_size,
+def _truncate_sample(encoded: dict, limit: int) -> dict:
+    labels = encoded["labels"]
+    first_target = next((idx for idx, label in enumerate(labels) if label != IGNORE_LABEL), None)
+    if first_target is None:
+        raise SampleError("chat template produced no supervised tokens")
+    # Keep prompts that fit. When a prompt consumes the whole window,
+    # trim its left edge to keep the answer and at least one context token.
+    start = 0
+    if first_target >= limit:
+        start = min(len(labels) - limit, first_target - 1)
+    end = start + limit
+    input_ids = encoded["input_ids"][start:end]
+    labels = labels[start:end]
+    if all(label == IGNORE_LABEL for label in labels[1:]):
+        raise SampleError("chat template produced no supervised tokens after the causal shift")
+    return {"input_ids": input_ids, "labels": labels, "len": len(input_ids)}
+
+
+def _train(config: TrainConfig, model_path: str, data_path: Path, work_dir: Path) -> None:
+    from training_hub import osft
+
+    # training_hub/algorithms/osft.py MiniTrainerOSFTBackend passes kwargs
+    # through mini_trainer/training_types.py TrainingArgs, including train_dtype.
+    osft(
+        model_path=model_path,
+        data_path=str(data_path),
+        use_processed_dataset=True,
+        ckpt_output_dir=str(work_dir),
+        target_patterns=GPT_OSS_TARGETS if "gpt-oss" in config.base_model.lower() else None,
+        unfreeze_rank_ratio=config.unfreeze_rank_ratio,
+        num_epochs=config.epochs,
+        effective_batch_size=config.effective_batch_size,
+        learning_rate=config.learning_rate,
+        max_seq_len=config.max_seq_len,
+        max_tokens_per_gpu=config.max_tokens_per_gpu,
+        seed=config.seed,
+        train_dtype="bfloat16",
+        checkpoint_at_epoch=False,
+        save_final_checkpoint=True,
     )
 
-    # Micro-batch of one (no padding): tokenizer.pad_token is never read.
-    model_source = _resolve_model_source(config)
-    tokenizer = AutoTokenizer.from_pretrained(model_source)
-    model = AutoModelForCausalLM.from_pretrained(model_source, dtype="auto")
-    attach_adapters(model, config.unfreeze_rank_ratio, config.seed)
-    model.to(device)
-    trainable = trainable_parameter_count(model)
-    total = sum(parameter.numel() for parameter in model.parameters())
-    logger.info("OSFT attached: %d trainable of %d parameters", trainable, total)
 
-    dataset = [tokenize_sample(tokenizer, sample) for sample in samples]
-    fallback_samples = sum(1 for example in dataset if example["full_loss_fallback"])
-    if fallback_samples:
-        logger.warning(
-            "chat template does not extend the prompt into the full conversation "
-            "for %d/%d samples; falling back to full-sequence loss for those",
-            fallback_samples,
-            len(dataset),
-        )
-    return _TrainingSetup(
-        model=model,
-        tokenizer=tokenizer,
-        device=device,
-        dataset=dataset,
-        sample_count=len(samples),
-        fallback_samples=fallback_samples,
-        trainable=trainable,
-    )
-
-
-def _train_epochs(config: TrainConfig, setup: _TrainingSetup) -> None:
-    """The epoch loop: per-sample loss, gradient accumulation, AdamW."""
-    import torch
-
-    optimizer = torch.optim.AdamW(
-        (parameter for parameter in setup.model.parameters() if parameter.requires_grad),
-        lr=config.learning_rate,
-    )
-    setup.model.train()
-    for epoch in range(1, config.epochs + 1):
-        order = list(range(len(setup.dataset)))
-        random.shuffle(order)
-        optimizer.zero_grad()
-        for step, sample_index in enumerate(order, start=1):
-            loss = loss_for_sample(setup.model, setup.dataset[sample_index], setup.device)
-            _assert_finite_loss(loss, epoch, step)
-            (loss / config.gradient_accumulation_steps).backward()
-            if step % config.gradient_accumulation_steps == 0 or step == len(order):
-                _optimizer_step(setup.model, optimizer)
-            if step == 1 or step % 10 == 0 or step == len(order):
-                logger.info(
-                    "epoch %d/%d step %d/%d loss %.4f",
-                    epoch,
-                    config.epochs,
-                    step,
-                    len(order),
-                    loss.item(),
-                )
-
-
-def _assert_finite_loss(loss, epoch: int, step: int) -> None:
-    """A NaN/inf loss means the run diverged — refuse to certify it.
-
-    Without this guard a diverged run folds NaN into the merged weights,
-    uploads, writes the ``_complete`` marker, and exits 0 — poisoning
-    the checkpoint name for future runs.
-    """
-    if not math.isfinite(loss.item()):
-        raise RuntimeError(
-            f"non-finite loss at epoch {epoch} step {step} — training diverged; "
-            "refusing to save or upload a NaN checkpoint"
-        )
-
-
-def _optimizer_step(model, optimizer) -> None:
-    """Clip gradients, apply one optimizer step, zero the gradients."""
-    import torch
-
-    torch.nn.utils.clip_grad_norm_(
-        (parameter for parameter in model.parameters() if parameter.requires_grad), MAX_GRAD_NORM
-    )
-    optimizer.step()
-    optimizer.zero_grad()
-
-
-def _assert_finite_weights(model) -> None:
-    """No NaN/inf weights may reach the saved checkpoint.
-
-    ``_assert_finite_loss`` fires BEFORE backward(), but a finite loss
-    can still produce inf gradients (bf16 backward overflow):
-    ``clip_grad_norm_`` with ``total_norm=inf`` clamps to a zero scale,
-    inf * 0 = NaN, and the optimizer step folds NaN into the weights.
-    On the last step of the last epoch there is no further forward pass
-    to catch it — this sweep, after the adapters are merged, is the only
-    thing between NaN weights and save/upload/``_complete``/exit 0.
-    """
-    import torch
-
-    offending = [
-        name for name, parameter in model.named_parameters() if not torch.isfinite(parameter).all()
+def _publish_checkpoint(
+    config: TrainConfig, settings: S4Settings, work_dir: Path, output_dir: Path, sample_count: int
+) -> None:
+    # mini_trainer/train.py save_model writes hf_format/samples_<count>
+    # on global rank zero. Publish exactly that directory, without logs or another disk copy.
+    checkpoints = [
+        path
+        for path in (work_dir / "hf_format").glob("samples_*")
+        if (path / "config.json").is_file() and any(path.glob("model*.safetensors"))
     ]
-    if offending:
-        raise RuntimeError(
-            f"non-finite weights after training in {offending[:5]} — training diverged "
-            "(finite loss with inf gradients on the final step); refusing to save "
-            "or upload a NaN checkpoint"
-        )
-
-
-def _save_checkpoint(config: TrainConfig, setup: _TrainingSetup) -> Path:
-    """Merge the adapters and write the vanilla HF checkpoint + metadata."""
-    from noka_osft.osft import merge_adapters
-
-    merge_adapters(setup.model)
-    _assert_finite_weights(setup.model)
-    output_dir = Path(config.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    setup.model.save_pretrained(output_dir, max_shard_size=CHECKPOINT_SHARD_SIZE)
-    setup.tokenizer.save_pretrained(output_dir)
-    metadata = {
-        **asdict(config),
-        "samples": setup.sample_count,
-        "trainable_parameters": setup.trainable,
-        "full_sequence_loss_samples": setup.fallback_samples,
-    }
-    (output_dir / METADATA_FILENAME).write_text(
+    if len(checkpoints) != 1:
+        raise RuntimeError(f"expected one final Hugging Face checkpoint, found {len(checkpoints)}")
+    _check_training_metrics(work_dir)
+    checkpoint = checkpoints[0]
+    metadata = {**asdict(config), "samples": sample_count}
+    (checkpoint / METADATA_FILENAME).write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
-    logger.info("saved merged HF checkpoint to %s", output_dir)
-    return output_dir
+    checkpoint.rename(output_dir)
+    _upload_or_keep_local(config, settings, output_dir)
+
+
+def _check_training_metrics(work_dir: Path) -> None:
+    # mini_trainer/train.py logs each optimizer step's all-reduced loss
+    # and grad norm into training_metrics_<node_rank>.jsonl.
+    with (work_dir / "training_metrics_0.jsonl").open(encoding="utf-8") as metrics:
+        for line in metrics:
+            step_metrics = json.loads(line)
+            if not all(math.isfinite(step_metrics[key]) for key in ("loss", "grad_norm")):
+                raise RuntimeError(
+                    f"non-finite training metrics at step {step_metrics['step']}; "
+                    "refusing to publish checkpoint"
+                )
 
 
 def _upload_or_keep_local(config: TrainConfig, settings: S4Settings, output_dir: Path) -> None:
@@ -315,50 +220,6 @@ def _upload_or_keep_local(config: TrainConfig, settings: S4Settings, output_dir:
             "checkpoint; bump the name and re-run"
         )
     logger.info("checkpoint uploaded to %s (raw prefix; promotion is gate-controlled)", result.uri)
-
-
-def tokenize_sample(tokenizer, sample: ChatSample) -> dict:
-    """One sample as id lists: input_ids and prompt-masked labels.
-
-    Labels carry IGNORE_LABEL for every prompt token, so the loss trains
-    only on the assistant completion. When the tokenizer's chat template
-    does not extend the prompt into the full conversation (exotic
-    templates), fall back to full-sequence loss — still a valid SFT
-    signal. The fallback is counted per sample here and reported once
-    per run (warning + ``full_sequence_loss_samples`` in
-    ``train_metadata.json``), never silently and never per-sample.
-    """
-    prefix_messages = ([{"role": "system", "content": sample.system}] if sample.system else []) + [
-        {"role": "user", "content": sample.user}
-    ]
-    full_messages = prefix_messages + [{"role": "assistant", "content": sample.assistant}]
-    # return_dict=True is the common denominator: transformers 4.x returns
-    # a bare id list without it, 5.x a BatchEncoding with it.
-    prompt_ids = tokenizer.apply_chat_template(
-        prefix_messages, add_generation_prompt=True, return_dict=True
-    )["input_ids"]
-    full_ids = tokenizer.apply_chat_template(full_messages, return_dict=True)["input_ids"]
-    if full_ids[: len(prompt_ids)] == prompt_ids:
-        labels = [IGNORE_LABEL] * len(prompt_ids) + full_ids[len(prompt_ids) :]
-        full_loss_fallback = False
-    else:
-        labels = list(full_ids)
-        full_loss_fallback = True
-    return {
-        "input_ids": list(full_ids),
-        "labels": labels,
-        "full_loss_fallback": full_loss_fallback,
-    }
-
-
-def loss_for_sample(model, example: dict, device=None):
-    """Per-sample cross-entropy (micro-batch of one, no padding)."""
-    import torch
-
-    input_ids = torch.tensor([example["input_ids"]], dtype=torch.long, device=device)
-    labels = torch.tensor([example["labels"]], dtype=torch.long, device=device)
-    attention_mask = torch.ones_like(input_ids)
-    return model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).loss
 
 
 if __name__ == "__main__":
