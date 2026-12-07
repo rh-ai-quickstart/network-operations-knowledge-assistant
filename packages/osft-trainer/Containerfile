@@ -10,7 +10,7 @@ FROM ${BASE_IMAGE} AS builder
 # The UBI python image defaults to an unprivileged user; builds need root.
 USER root
 COPY --from=uv /uv /uvx /bin/
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+ENV UV_CACHE_DIR=/root/.cache/uv UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 # The uv workspace lock lives at the repo root: copy the workspace
 # pyproject.toml + uv.lock, this member's pyproject.toml, and the
