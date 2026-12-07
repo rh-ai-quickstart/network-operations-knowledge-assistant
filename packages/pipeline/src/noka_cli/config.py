@@ -409,8 +409,6 @@ def configure_evaluation(values: dict, env: dict[str, str], run: bool) -> None:
     judge["model"] = env.get("EVAL_JUDGE_MODEL", "")
     judge["revision"] = env.get("EVAL_JUDGE_REVISION", "")
     judge["secretName"] = JUDGE_SECRET if env.get("EVAL_JUDGE_API_KEY") else ""
-    judge["keySecret"] = judge["secretName"]
-    judge["apiKey"] = ""
     if bool(judge["url"]) != bool(judge["model"]):
         raise ValueError("EVAL_JUDGE_URL and EVAL_JUDGE_MODEL must be supplied together")
     if run and not (judge["url"] and judge["model"] and judge["revision"]):
@@ -525,7 +523,6 @@ def prepare_values(
         env, "PREFIXED_SERVICE_NAMES", global_values["prefixedServiceNames"]
     )
     serving = values["serving"]
-    serving["hfToken"] = ""
     serving["hfTokenSecret"] = HF_TOKEN_SECRET
     serving["kserveDeploymentMode"] = choice(
         "KSERVE_DEPLOYMENT_MODE",

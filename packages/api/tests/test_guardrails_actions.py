@@ -53,6 +53,12 @@ SENSITIVE_CASES = [
     ("device imei 123456789012345", ["imsi_or_imei"]),
     ("call +12125550123 for escalation", ["phone_number"]),
     ("card 4111111111111111 was used", ["credit_card_number"]),
+    ("IMSI: １２３４５ ６７８９０ １２３４５", ["imsi_or_imei"]),
+    ("subscriber imsi-001010000000001", ["imsi_or_imei", "supi"]),
+    ("5G-GUTI: 001-01-aabbcc-11223344", ["guti"]),
+    ("Authorization: Bearer synthetic-example", ["credential"]),
+    ('{"api_key": "synthetic-example"}', ["credential"]),
+    ("https://operator:synthetic@example.invalid", ["credential", "email_address"]),
     # Operational data, not PII — must pass.
     ("RAN alarm R-2003 fired on site DEN-042", []),
     ("the peering IP is 10.42.0.7 on host ran-gw-01", []),

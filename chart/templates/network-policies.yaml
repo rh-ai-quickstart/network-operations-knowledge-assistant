@@ -1,0 +1,87 @@
+{{- define "noka.ingressPolicy" -}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-ingress" .name }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml .labels | nindent 6 }}
+  policyTypes: [Ingress]
+  {{- with .peers }}
+  ingress:
+    - from:
+        {{- range . }}
+        - podSelector:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $.port }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+{{ printf "\n" -}}
+{{- end -}}
+
+{{- if .Values.guardrails.enabled }}
+{{- /* Ingress-only: keep required egress to DNS, platform APIs and external services. */ -}}
+{{- $app := "app" }}
+{{- $bff := dict "matchLabels" (dict $app "bff") }}
+{{- $ui := dict "matchLabels" (dict $app "ui") }}
+{{- $seed := dict "matchLabels" (dict $app "seed") }}
+{{- $evalJob := dict "matchLabels" (dict $app "evals") }}
+{{- $pipelineRun := dict "matchExpressions" (list (dict "key" "pipeline/runid" "operator" "Exists")) }}
+{{- $evalBff := dict "matchLabels" (dict "noka-eval-phase" "candidate" "noka-eval-role" "bff") "matchExpressions" (list (dict "key" "noka-pipeline-run" "operator" "Exists")) }}
+{{- $smokeTest := dict "matchLabels" (dict "app.kubernetes.io/name" .Release.Name "app.kubernetes.io/managed-by" .Release.Service) }}
+{{- $bffPeers := list $ui }}
+{{- $modelPeers := list $bff }}
+{{- $ogxPeers := list }}
+{{- if index .Values "ogx-ai" "enabled" }}
+{{- $ogxLabels := include "ogx-ai.selectorLabels" (index .Subcharts "ogx-ai") | fromYaml }}
+{{- $ogx := dict "matchLabels" $ogxLabels }}
+{{- $ogxPeers = list $ogx }}
+{{- $bffPeers = append $bffPeers $ogx }}
+{{- $modelPeers = append $modelPeers $ogx }}
+{{- include "noka.ingressPolicy" (dict "name" "ogx" "labels" $ogxLabels "port" (index .Values "ogx-ai" "service" "port") "peers" (list $bff $seed $smokeTest)) }}
+{{- if eq .Values.embedding.provider "vllm" }}
+{{- include "noka.ingressPolicy" (dict "name" "embedding-vllm" "labels" (dict $app "embedding-vllm") "port" 8080 "peers" $ogxPeers) }}
+{{- end }}
+{{- end }}
+{{- if .Values.evals.job.enabled }}
+{{- $bffPeers = append $bffPeers $evalJob }}
+{{- $modelPeers = append $modelPeers $evalJob }}
+{{- end }}
+
+{{- include "noka.ingressPolicy" (dict "name" "bff" "labels" (dict $app "bff") "port" 8000 "peers" $bffPeers) }}
+{{- $moderation := include "noka.serviceName" (dict "root" . "name" "guardrails") }}
+{{- include "noka.ingressPolicy" (dict "name" "guardrails" "labels" (dict $app $moderation) "port" 8000 "peers" (list $bff $evalBff)) }}
+{{- if and .Values.pgvector.enabled (not .Values.pgvector.externalDatabase.enabled) }}
+{{- $pgvector := include "pgvector.selectorLabels" .Subcharts.pgvector | fromYaml }}
+{{- include "noka.ingressPolicy" (dict "name" "pgvector" "labels" $pgvector "port" .Values.pgvector.service.port "peers" $ogxPeers) }}
+{{- end }}
+
+{{- if eq .Values.serving.device "cpu-dev" }}
+{{- include "noka.ingressPolicy" (dict "name" "llama-server" "labels" (dict $app "llama-server") "port" 8080 "peers" $modelPeers) }}
+{{- end }}
+{{- with .Values.serving.promotedCheckpointUri }}
+{{- $model := include "noka.modelName" $ }}
+{{- $labels := dict $app (printf "isvc.%s-tuned-predictor" $model) }}
+{{- /* The UI init container needs the same predictor readiness path as the BFF. */}}
+{{- include "noka.ingressPolicy" (dict "name" "promoted-predictor" "labels" $labels "port" 8080 "peers" (append $modelPeers $ui)) }}
+{{- end }}
+{{- if index .Values "llm-service" "enabled" }}
+{{- $models := include "llm-service.mergeModels" (index .Subcharts "llm-service") | fromJson }}
+{{- range $name, $model := $models }}
+{{- if and $model.enabled (not $model.url) }}
+{{- $labels := dict $app (printf "isvc.%s-predictor" $name) }}
+{{- include "noka.ingressPolicy" (dict "name" (printf "%s-vllm" $name) "labels" $labels "port" 8080 "peers" $modelPeers) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.sdg.teacher.enabled }}
+{{- $sdg := dict "matchLabels" (dict $app "sdg") }}
+{{- include "noka.ingressPolicy" (dict "name" "sdg-teacher" "labels" (dict $app "sdg-teacher") "port" 8080 "peers" (list $sdg $pipelineRun)) }}
+{{- end }}
+{{- end }}

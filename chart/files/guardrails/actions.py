@@ -1,6 +1,7 @@
 """Deterministic, LLM-free guardrail actions for the NOKA chat flow."""
 
 import re
+import unicodedata
 
 from nemoguardrails.actions import action
 
@@ -14,7 +15,16 @@ SENSITIVE_DATA_PATTERNS = {
     "email_address": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
     # E.164 international phone / MSISDN format only.
     "phone_number": re.compile(r"(?<![\d])\+[1-9]\d{7,14}(?![\d])"),
-    "imsi_or_imei": re.compile(r"(?i:\b(?:IMSI|IMEI)\b)[^.!?\n]{0,15}?\d{15}"),
+    "imsi_or_imei": re.compile(r"(?i:\b(?:IMSI|IMEI)\b)[^.!?\n\d]{0,15}?(?:\d[ -]?){14}\d(?!\d)"),
+    "supi": re.compile(r"(?i:\bimsi-\d{5,15}\b|\bsupi\s*[:=]\s*[^\s,;]+)"),
+    "guti": re.compile(r"(?i:\b(?:5g-)?guti\s*[:=]\s*[0-9a-f][0-9a-f:-]{7,}\b)"),
+    "credential": re.compile(
+        r"""(?ix)
+        \bauthorization\s*:\s*(?:bearer|basic)\s+[^\s,;]+
+        |\b(?:api[_-]?key|access[_-]?token|password)["']?\s*[:=]\s*["']?[^\s"',;}{]+
+        |\bhttps?://[^\s/:@]+:[^\s/@]+@
+        """
+    ),
     "credit_card_number": re.compile(r"(?<![\d])\d{16}(?![\d])"),
 }
 
@@ -45,6 +55,7 @@ OFF_TOPIC_MARKERS = (
 @action(name="detect_sensitive_data")
 async def detect_sensitive_data(text: str) -> dict:
     """Block text that contains PII or sensitive subscriber identifiers."""
+    text = unicodedata.normalize("NFKC", text)
     matched = {name for name, pattern in SENSITIVE_DATA_PATTERNS.items() if pattern.search(text)}
     return {"blocked": bool(matched), "categories": sorted(matched)}
 

@@ -423,7 +423,7 @@ User-facing configuration lives in `.env` (see `.env.example`). The Makefile loa
 ### Security notes
 
 - No external AI API is called in the answer path; the model runs on-cluster, and model endpoints are cluster-local Services with no external Routes.
-- For gated models, put `HF_TOKEN` in the gitignored `.env`. `make deploy` applies the `hf-token` Kubernetes Secret through stdin. Serving, ingestion, and OSFT workloads read the token from a Secret reference.
+- For gated models, put `HF_TOKEN` in the gitignored `.env`. `make deploy` applies the `hf-token` Kubernetes Secret through stdin. Serving, ingestion, and OSFT workloads read the token from a Secret reference. For bare Helm installs, provision `hf-token` with an `HF_TOKEN` key and `eval-judge-key` with an `EVAL_JUDGE_API_KEY` key when the selected endpoints need authentication. Helm values accept Secret names for these credentials.
 - The chart ships documented demo credentials for its cluster-internal services (pgvector password, object-store key). These services are ClusterIP-only with no external route, but **change them before any use beyond a demo** via the corresponding `--set` flags.
 - The application pods run under a namespace-scoped ServiceAccount; the only cross-namespace RBAC is the chart-created role binding to the platform MLflow, limited to the release namespace.
 - OpenShift Routes use edge TLS termination; in-cluster MLflow traffic uses TLS with the service CA.

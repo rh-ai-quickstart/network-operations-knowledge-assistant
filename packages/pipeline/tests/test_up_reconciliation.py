@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from noka_cli import deploy
+from noka_cli import checks, deploy
 from noka_cli.checks import _predictor_pod_matches
 from noka_cli.cluster import UpError
 from noka_cli.config import resolve
@@ -197,3 +197,122 @@ def test_submit_pins_s4_inputs_and_active_attempt_resumes_without_rereading(tmp_
     assert controller._get_or_submit(pipeline, version, state, storage, "config") == RUN_ID
     assert not storage.mock_calls
     pipeline.submit.assert_called_once()
+
+
+def _controller_ref(kind, name, uid):
+    return {"kind": kind, "name": name, "uid": uid, "controller": True}
+
+
+def test_predictor_readiness_requires_current_endpoint_ownership(monkeypatch):
+    name = "gpt-oss-20b-tuned"
+    revision = "deployment.kubernetes.io/revision"
+    labels = {"serving.kserve.io/inferenceservice": name}
+    sha = "1" * 64
+    predictor = {
+        "initContainers": [
+            {"name": "fetch-checkpoint", "args": [URI, "/model", "--manifest-sha256", sha]}
+        ]
+    }
+    isvc = {
+        "metadata": {"name": name, "uid": "isvc", "generation": 9},
+        "spec": {"predictor": predictor},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+    workload = {
+        "metadata": {
+            "name": f"{name}-predictor",
+            "uid": "deployment",
+            "generation": 4,
+            "ownerReferences": [_controller_ref("InferenceService", name, "isvc")],
+            "annotations": {revision: "3"},
+        },
+        "status": {"observedGeneration": 4},
+    }
+    replica = {
+        "metadata": {
+            "name": "rs",
+            "uid": "replica",
+            "ownerReferences": [_controller_ref("Deployment", f"{name}-predictor", "deployment")],
+            "annotations": {revision: "2"},
+        },
+    }
+    pod = {
+        "metadata": {
+            "labels": labels,
+            "ownerReferences": [_controller_ref("ReplicaSet", "rs", "replica")],
+        },
+        "spec": predictor,
+    }
+    cluster = Mock()
+    resources = {"inferenceservice": isvc, "deployment": workload, "replicaset": replica}
+    cluster.get.side_effect = lambda kind, name: resources[kind]
+    cluster.forward.return_value = nullcontext("http://localhost")
+    monkeypatch.setattr(checks, "_target_pods", lambda *_: [pod])
+    monkeypatch.setattr(
+        checks, "request", lambda url: json.dumps({"data": [{"id": MODEL}]}).encode()
+    )
+
+    assert not checks._predictor_ready(cluster, "gpt-oss-20b", MODEL, URI, sha)
+    replica["metadata"]["annotations"][revision] = "3"
+    assert checks._predictor_ready(cluster, "gpt-oss-20b", MODEL, URI, sha)
+    assert not checks._predictor_ready(cluster, "gpt-oss-20b", MODEL, URI, "2" * 64)
+    isvc["status"]["observedGeneration"] = 3
+    assert not checks._predictor_ready(cluster, "gpt-oss-20b", MODEL, URI, sha)
+    isvc["status"]["observedGeneration"] = 4
+    assert checks._predictor_ready(cluster, "gpt-oss-20b", MODEL, URI, sha)
+    workload["status"].clear()
+    assert not checks._predictor_ready(cluster, "gpt-oss-20b", MODEL, URI, sha)
+
+
+@pytest.mark.parametrize("remaining", ["jobset", "trainer_pod", "eval_pod"])
+def test_run_release_waits_for_controller_and_pod_selectors(monkeypatch, remaining):
+    cluster = Mock()
+
+    def get(kind, name, *flags):
+        if remaining == "jobset" and kind == "jobset":
+            return {"metadata": {"name": name}}
+        if kind != "pods":
+            return {}
+        selector = flags[1]
+        detected = {
+            "trainer_pod": f"jobset.sigs.k8s.io/jobset-name=osft-train-{RUN_ID}",
+            "eval_pod": f"app=isvc.noka-eval-base-{RUN_ID.replace('-', '')}-predictor",
+        }
+        return {"items": [{}]} if selector == detected.get(remaining) else {"items": []}
+
+    def bounded_wait(label, probe, timeout):
+        assert not probe()
+        cluster.get.side_effect = lambda *_: {}
+        assert probe()
+
+    cluster.get.side_effect = get
+    monkeypatch.setattr(deploy, "wait_for", bounded_wait)
+    deploy._wait_for_run_release(cluster, RUN_ID)
+    cluster.delete.assert_called_once_with("configmap", deploy._teacher_ack_name(RUN_ID))
+
+
+def test_pending_helm_recovery_blocks_rollback_until_terminal_release(tmp_path, monkeypatch):
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    controller._storage = lambda: nullcontext(Mock())
+    controller._pipeline = Mock()
+    controller._rollback_and_verify = Mock()
+    state = _state(attempt="attempt", run_id=RUN_ID, version_id="version", verified_checkpoint=URI)
+    status = SimpleNamespace(
+        state="running",
+        raw=SimpleNamespace(
+            pipeline_version_reference=SimpleNamespace(pipeline_version_id="version")
+        ),
+    )
+    controller._pipeline.return_value.get_run.return_value = status
+    helm = {"info": {"status": "pending-upgrade"}}
+    release = Mock()
+    monkeypatch.setattr(deploy, "_wait_for_run_release", release)
+
+    with pytest.raises(UpError, match="matching terminal status"):
+        controller._recover_helm(helm, 4, state)
+    controller._rollback_and_verify.assert_not_called()
+    release.assert_not_called()
+    status.state = "canceled"
+    controller._recover_helm(helm, 4, state)
+    release.assert_called_once_with(controller.cluster, RUN_ID)
+    controller._rollback_and_verify.assert_called_once_with(4, URI)

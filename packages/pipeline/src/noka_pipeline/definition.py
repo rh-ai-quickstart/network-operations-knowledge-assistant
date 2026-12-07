@@ -24,7 +24,6 @@ RUN_ID = f"$({RUN_ID_ENV})"
 
 # Secrets/ConfigMaps the chart renders that the steps mount.
 S4_CREDENTIALS_SECRET = "s4-credentials"
-HF_TOKEN_SECRET = "hf-token"
 MLFLOW_CA_CONFIG_MAP = "noka-pipeline-service-ca"
 MLFLOW_CA_MOUNT_PATH = "/etc/mlflow-ca"
 
@@ -91,7 +90,7 @@ class PipelineConfig:
     follow the chart's per-model values convention (a non-gpt-oss base
     model brings its own args — ``--tool-call-parser openai`` is
     gpt-oss-only). ``hf_token_secret`` names the mounted HF token Secret
-    when the chart created one (values serving.hfToken), else None.
+    configured for pipeline downloads, if any.
     ``name`` and ``step_timeouts`` carry the chart's ``pipelines.*`` values.
     """
 
@@ -171,11 +170,13 @@ def _mlflow_env(task: dsl.PipelineTask, config: PipelineConfig) -> None:
 
 
 def _hf_token(task: dsl.PipelineTask, config: PipelineConfig) -> None:
-    """HF token only when the chart mounted one (lm-eval pulls its
-    dataset; the token never reaches workloads that don't need it)."""
+    """Mount the configured HF Secret for tasks that pull model or dataset files."""
     if config.hf_token_secret:
         use_secret_as_env(
-            task, secret_name=config.hf_token_secret, secret_key_to_env={"HF_TOKEN": "HF_TOKEN"}
+            task,
+            secret_name=config.hf_token_secret,
+            secret_key_to_env={"HF_TOKEN": "HF_TOKEN"},
+            optional=True,
         )
 
 

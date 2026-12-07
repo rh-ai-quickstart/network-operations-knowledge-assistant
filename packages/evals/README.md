@@ -32,10 +32,10 @@ model is by default the deployed model-server judging itself
 (`EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME`); point it at a different
 OpenAI-compatible endpoint with `EVAL_JUDGE_URL` / `EVAL_JUDGE_MODEL`
 (chart: `evals.job.judge.url` / `.model`). Authenticated endpoints take
-a bearer token: `EVAL_JUDGE_API_KEY` locally, chart value
-`evals.job.judge.apiKey` in-cluster (rendered as a Secret and mounted
-only into the eval Job; unset sends `EMPTY`, the vLLM/llama-server
-convention for auth-free in-cluster endpoints).
+a bearer token. Set `EVAL_JUDGE_API_KEY` locally or provide it as a key in
+the existing `eval-judge-key` Kubernetes Secret. Set
+`evals.job.judge.secretName` to reference a different Secret. The eval Job
+uses `EMPTY` for endpoints without authentication when the Secret is absent.
 
 The legs run **in-cluster** as a Job against in-cluster endpoints (the
 model-server Service and the BFF Service — no CI port-forward), log the

@@ -637,9 +637,8 @@ helm-template: helm-dep
 	# workload declares the restricted-profile container securityContext;
 	# no huggingface-secret with an EMPTY HF_TOKEN is committed (it broke
 	# anonymous pulls); the ServingRuntime reads the shared hf-token
-	# Secret optionally; the chart-managed --set path still works for
-	# bare `helm upgrade` users; and the app pods keep the same-tag
-	# rollout annotation the teacher no longer carries.
+	# Secret optionally; Helm rejects inline credentials; and the app
+	# pods keep the same-tag rollout annotation.
 	@set -e; \
 	for tpl in bff ui bootstrap seed model-sync test-model-access; do \
 		DOC="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -s templates/$$tpl.yaml)"; \
@@ -663,18 +662,30 @@ helm-template: helm-dep
 	CPU_RENDER="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE))"; \
 	if echo "$$CPU_RENDER" | grep -q 'huggingface-secret'; then \
 		echo "helm-template FAILED: huggingface-secret still rendered (empty HF_TOKEN broke anonymous HuggingFace pulls)"; exit 1; fi; \
-	echo "$$CPU_RENDER" | grep -A5 'name: HF_TOKEN' | grep -q 'name: hf-token' \
+	RUNTIME="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -s charts/llm-service/templates/serving-runtime.yaml)"; \
+	echo "$$RUNTIME" | grep -A5 'name: HF_TOKEN' | grep -q 'name: hf-token' \
 		|| { echo "helm-template FAILED: ServingRuntime does not reference the hf-token Secret"; exit 1; }; \
-	echo "$$CPU_RENDER" | grep -A5 'name: HF_TOKEN' | grep -q 'optional: true' \
+	echo "$$RUNTIME" | grep -A5 'name: HF_TOKEN' | grep -q 'optional: true' \
 		|| { echo "helm-template FAILED: hf-token reference is not optional (absent Secret must mean anonymous access)"; exit 1; }; \
 	echo "$$CPU_RENDER" | grep -q 'noka.io/helm-revision' \
 		|| { echo "helm-template FAILED: app pods lost the same-tag rollout (helm-revision) annotation"; exit 1; }; \
-	CHART_MANAGED="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.hfToken=hf-chart-managed-guard)"; \
-	echo "$$CHART_MANAGED" | grep -q 'HF_TOKEN: "hf-chart-managed-guard"' \
-		|| { echo "helm-template FAILED: chart-managed serving.hfToken no longer renders the hf-token Secret"; exit 1; }; \
-	if echo "$$CHART_MANAGED" | grep -q 'huggingface-secret'; then \
-		echo "helm-template FAILED: huggingface-secret rendered from serving.hfToken (only the hf-token Secret may carry the token)"; exit 1; fi; \
-	echo "secrets hygiene verified (restricted securityContext on all parent workloads; no empty-token huggingface-secret; optional hf-token reference; chart-managed hfToken path intact; app pods keep the rollout annotation)"
+	echo "secrets hygiene verified (restricted securityContext on all parent workloads; optional hf-token reference; app pods keep the rollout annotation)"
+	sh scripts/helm-reject.sh "serving.hfToken is unsupported" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set serving.hfToken=hf-render-guard
+	sh scripts/helm-reject.sh "evals.job.judge.apiKey is unsupported" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set evals.job.judge.apiKey=judge-render-guard
+	sh scripts/helm-reject.sh "llm-service.secret.hf_token is unsupported" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set llm-service.secret.hf_token=hf-render-guard
+	sh scripts/helm-reject.sh "ogx-ai.secrets is unsupported" \
+		template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set ogx-ai.secrets.OGX_API_KEY=ogx-render-guard
+	@set -e; \
+	EVAL="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) -s templates/eval-job.yaml \
+		--set evals.job.enabled=true --set evals.job.runId=secret-refs \
+		--set serving.hfTokenSecret=existing-hf --set evals.job.judge.secretName=existing-judge)"; \
+	echo "$$EVAL" | grep -A5 'name: HF_TOKEN' | grep -q 'name: "existing-hf"'; \
+	echo "$$EVAL" | grep -A5 'name: EVAL_JUDGE_API_KEY' | grep -q 'name: "existing-judge"'; \
+	OGX="$$(helm template $(HELM_RELEASE) chart/ -n $(NAMESPACE) --set 'ogx-ai.extraSecretRefs[0].name=existing-ogx')"; \
+	echo "$$OGX" | grep -A1 'secretRef:' | grep -q 'name: existing-ogx'
 	@set -e; \
 	SHA_OFF="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE))"; \
 	SHA_ON="$$(sh scripts/ogx-run-config-checksum.sh $(HELM_RELEASE) chart/ $(NAMESPACE) --set guardrails.enabled=true)"; \
@@ -771,9 +782,8 @@ helm-guard-render:
 
 ## helm-env-wiring-guard: assert .env deploy variables reach their Helm values
 # HF_TOKEN no longer flows through HELM_VALUE_FLAGS at all (secrets
-# hygiene): the token value must NOT appear anywhere in the render — a
-# reintroduced --set serving.hfToken would put it in the hf-token
-# Secret's stringData — while the workloads' optional secretKeyRef
+# hygiene): the token value must NOT appear anywhere in the render. The
+# workloads still need the optional secretKeyRef
 # (what the deploy recipe's out-of-band hf-token Secret feeds) must.
 # NOTE: in-recipe `#` comment lines without a trailing backslash split
 # the recipe into separate shells — every variable a grep needs must be

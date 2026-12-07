@@ -3,7 +3,7 @@
 import hashlib
 import json
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -136,8 +136,6 @@ def _compile_documents(values: dict) -> tuple[dict, dict]:
         compile_path = Path(scratch) / "pipeline.yaml"
         try:
             config = config_from_values(values)
-            if values.get("orchestration", {}).get("enabled"):
-                config = replace(config, hf_token_secret=values["serving"].get("hfTokenSecret"))
             compile_pipeline(config, values, compile_path)
         except SystemExit as error:
             raise PipelineError(str(error)) from None

@@ -20,6 +20,7 @@ from noka_pipeline.up_pipeline import (
 
 from .checks import (
     INFRA_TIMEOUT,
+    KSERVE_LABEL,
     capacity_with_serving,
     predictor_name,
     preflight,
@@ -36,6 +37,9 @@ from .storage import SEED_DATASET_KEY, Storage, corpus_digest, open_storage, sec
 
 RUN_TERMINAL = {"succeeded", "failed", "canceled", "cancelled", "skipped"}
 GPU_RELEASE_TIMEOUT = 10 * 60
+JOBSET_LABEL = "jobset.sigs.k8s.io/jobset-name"
+RUN_LABEL = "noka-pipeline-run"
+EVAL_PREDICTOR_ROLES = ("base", "osft")
 OGX_PORT = 8321
 BACKING_SECRETS = {
     "pgvector": ("user", "password", "host", "port", "dbname"),
@@ -213,7 +217,7 @@ class Orchestrator:
     def reconcile(self, state: ReleaseState) -> str:
         status = self.release.status()
         previous = int(state.values.get("verified_revision", 0))
-        self._recover_helm(status, previous)
+        self._recover_helm(status, previous, state)
         chosen = ""
         if self.config.mode == "gpu":
             chosen = self.config.checkpoint_uri or state.values.get("verified_checkpoint", "")
@@ -282,7 +286,7 @@ class Orchestrator:
             raise UpError(f"{state.values['failure']} Use make up RETRY_FAILED=1 after cleanup.")
         return None
 
-    def _recover_helm(self, status: dict, previous: int) -> None:
+    def _recover_helm(self, status: dict, previous: int, state: ReleaseState) -> None:
         condition = status.get("info", {}).get("status", "")
         if not condition.startswith("pending-"):
             return
@@ -290,7 +294,28 @@ class Orchestrator:
             raise UpError(
                 "Helm is pending with no verified revision. Resolve the pending Helm operation and rerun make up."
             )
-        self.release.rollback(previous)
+        if self.config.mode == "gpu" and attempt_in_progress(state):
+            self._check_recovery_run(state)
+        self._rollback_and_verify(previous, state.values.get("verified_checkpoint", ""))
+
+    def _check_recovery_run(self, state: ReleaseState) -> None:
+        run_id = state.values.get("run_id")
+        if not run_id:
+            raise UpError(
+                "Helm recovery is blocked until the pending pipeline submission is resolved."
+            )
+        with self._storage() as storage:
+            status = self._pipeline(storage).get_run(run_id)
+        reference = status.raw.pipeline_version_reference
+        if (
+            not reference
+            or reference.pipeline_version_id != state.values.get("version_id")
+            or status.state not in RUN_TERMINAL
+        ):
+            raise UpError(f"Helm recovery requires matching terminal status for KFP run {run_id}.")
+        _wait_for_run_release(self.cluster, run_id)
+        if self.config.values["sdg"]["teacher"]["enabled"]:
+            _wait_for_pods(self.cluster, "app=sdg-teacher", "teacher GPUs")
 
     def _seed_identity(self) -> str:
         values = self.config.values
@@ -660,6 +685,11 @@ class Orchestrator:
     def _restore(self, previous: int, checkpoint: str) -> None:
         if self.config.mode == "gpu":
             _wait_for_predictor_release(self.cluster, self.config.values)
+            if self.config.values["sdg"]["teacher"]["enabled"]:
+                _wait_for_pods(self.cluster, "app=sdg-teacher", "teacher GPUs")
+        self._rollback_and_verify(previous, checkpoint)
+
+    def _rollback_and_verify(self, previous: int, checkpoint: str) -> None:
         self.release.rollback(previous)
         values = self.release.values()
         wait_predictor(self.cluster, values, checkpoint, self.config.release)
@@ -755,15 +785,43 @@ def _teacher_ack_name(run_id: str) -> str:
 
 
 def _wait_for_run_release(cluster: Cluster, run_id: str) -> None:
-    _wait_for_pods(cluster, f"noka-pipeline-run={run_id}", f"GPU release for run {run_id}")
+    trainer = f"osft-train-{run_id}"
+    predictors = tuple(f"noka-eval-{role}-{UUID(run_id).hex}" for role in EVAL_PREDICTOR_ROLES)
+
+    def released():
+        if cluster.get("trainjob", trainer) or cluster.get("jobset", trainer):
+            return False
+        if any(
+            cluster.get("pods", "", "-l", selector).get("items")
+            for selector in (
+                f"{RUN_LABEL}={run_id}",
+                f"{JOBSET_LABEL}={trainer}",
+            )
+        ):
+            return False
+        return all(_predictor_released(cluster, predictor) for predictor in predictors)
+
+    wait_for(f"GPU release for run {run_id}", released, GPU_RELEASE_TIMEOUT)
     cluster.delete("configmap", _teacher_ack_name(run_id))
+
+
+def _predictor_released(cluster: Cluster, name: str) -> bool:
+    deployment = f"{name}-predictor"
+    if cluster.get("inferenceservice", name) or cluster.get("deployment", deployment):
+        return False
+    return not any(
+        cluster.get("pods", "", "-l", selector).get("items")
+        for selector in (f"{KSERVE_LABEL}={name}", f"app=isvc.{deployment}")
+    )
 
 
 def _wait_for_predictor_release(cluster: Cluster, values: dict) -> None:
     model = predictor_name(values)
     for workload in (model, f"{model}-tuned"):
-        _wait_for_pods(
-            cluster, f"serving.kserve.io/inferenceservice={workload}", f"GPU release for {workload}"
+        wait_for(
+            f"GPU release for {workload}",
+            lambda workload=workload: _predictor_released(cluster, workload),
+            GPU_RELEASE_TIMEOUT,
         )
 
 

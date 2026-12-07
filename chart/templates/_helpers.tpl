@@ -158,17 +158,8 @@ seccompProfile:
   type: RuntimeDefault
 {{- end -}}
 
-{{/* HF token env, shared by every serving/ingestion workload (never the
-      BFF or UI). References the hf-token Secret with optional: true so
-      ONE unconditional reference serves both token flows:
-      - chart-managed: serving.hfToken set -> hf-token.yaml renders the
-        Secret (bare `helm upgrade --set` users);
-      - out-of-band: `make deploy` / run-evals-in-cluster.sh create it
-        directly (oc apply), so the credential never appears on a helm
-        command line or in Helm release metadata.
-      No Secret in either flow -> env unset -> anonymous HuggingFace
-      access (an EMPTY token would break anonymous pulls — the bug
-      kserve-compat.yaml used to commit). */}}
+{{/* Reference an existing HF token Secret. An absent optional Secret
+      leaves the env unset for anonymous Hugging Face access. */}}
 {{- define "noka.hfTokenEnv" -}}
 - name: HF_TOKEN
   valueFrom:

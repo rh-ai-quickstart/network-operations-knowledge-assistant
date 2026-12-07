@@ -12,6 +12,8 @@ PREDICTOR_TIMEOUT = 30 * 60
 INFRA_TIMEOUT = 15 * 60
 CHAT_TIMEOUT = 300
 GPU_RESOURCE = "nvidia.com/gpu"
+DEPLOYMENT_REVISION = "deployment.kubernetes.io/revision"
+KSERVE_LABEL = "serving.kserve.io/inferenceservice"
 SERVING_API = ("serving.kserve.io/v1beta1", {"InferenceService"})
 ROUTE_API = ("route.openshift.io/v1", {"Route"})
 TRAINING_APIS = (
@@ -172,33 +174,78 @@ def predictor_name(values: dict) -> str:
 
 def _target_pods(cluster: Cluster, service: str) -> list[dict]:
     svc = cluster.get("service", service)
-    uid = svc.get("metadata", {}).get("uid")
-    if not uid:
+    if not svc.get("metadata", {}).get("uid"):
         return []
     slices = cluster.get("endpointslices", "", "-l", f"kubernetes.io/service-name={service}")
     pods = []
     for endpoint_slice in slices.get("items", ()):
-        if not any(
-            owner["uid"] == uid for owner in endpoint_slice["metadata"].get("ownerReferences", ())
-        ):
-            continue
+        owned = _owner_reference(endpoint_slice, "Service", svc, controller=False)
         for endpoint in endpoint_slice.get("endpoints", ()):
+            conditions = endpoint.get("conditions", {})
+            if conditions.get("ready") is not True or conditions.get("terminating"):
+                continue
             reference = endpoint.get("targetRef") or {}
-            if endpoint.get("conditions", {}).get("ready") and reference.get("kind") == "Pod":
-                pod = cluster.get("pod", reference["name"])
-                if pod.get("metadata", {}).get("uid") == reference.get("uid") and pod:
-                    pods.append(pod)
+            if not owned or reference.get("kind") != "Pod" or not reference.get("uid"):
+                return []
+            if reference.get("namespace", cluster.namespace) != cluster.namespace:
+                return []
+            pod = cluster.get("pod", reference.get("name", ""))
+            if pod.get("metadata", {}).get("uid") != reference["uid"]:
+                return []
+            pods.append(pod)
     return pods
+
+
+def _owner_reference(resource: dict, kind: str, owner: dict, *, controller: bool = True) -> bool:
+    metadata = owner.get("metadata", {})
+    return bool(metadata.get("uid")) and any(
+        ref.get("kind") == kind
+        and ref.get("name") == metadata.get("name")
+        and ref.get("uid") == metadata["uid"]
+        and (not controller or ref.get("controller") is True)
+        for ref in resource.get("metadata", {}).get("ownerReferences", ())
+    )
+
+
+def _deployment_revision(deployment: dict, isvc: dict) -> str:
+    metadata = deployment.get("metadata", {})
+    generation = metadata.get("generation")
+    if not generation or deployment.get("status", {}).get("observedGeneration") != generation:
+        return ""
+    # KServe PropagateRawStatus copies the Deployment counter into the
+    # InferenceService. The Deployment remains the source when that field is absent.
+    propagated = isvc.get("status", {}).get("observedGeneration")
+    if propagated is not None and propagated != generation:
+        return ""
+    if not _owner_reference(deployment, "InferenceService", isvc):
+        return ""
+    return metadata.get("annotations", {}).get(DEPLOYMENT_REVISION, "")
+
+
+def _pod_at_revision(cluster: Cluster, pod: dict, deployment: dict, revision: str) -> bool:
+    replica_owner = next(
+        (
+            ref
+            for ref in pod["metadata"].get("ownerReferences", ())
+            if ref.get("kind") == "ReplicaSet" and ref.get("controller") is True
+        ),
+        {},
+    )
+    if not replica_owner.get("name"):
+        return False
+    replica = cluster.get("replicaset", replica_owner["name"])
+    return (
+        _owner_reference(pod, "ReplicaSet", replica)
+        and _owner_reference(replica, "Deployment", deployment)
+        and replica["metadata"].get("annotations", {}).get(DEPLOYMENT_REVISION) == revision
+    )
 
 
 def _predictor_pod_matches(pod: dict, isvc: dict, checkpoint: str) -> bool:
     metadata = pod["metadata"]
     if metadata.get("deletionTimestamp"):
         return False
-    if (
-        metadata.get("labels", {}).get("serving.kserve.io/inferenceservice")
-        != isvc["metadata"]["name"]
-    ):
+    if metadata.get("labels", {}).get(KSERVE_LABEL) != isvc["metadata"]["name"]:
         return False
     if not checkpoint:
         return True
@@ -222,17 +269,26 @@ def _matching_containers(expected: list[dict], live: list[dict]) -> bool:
     return True
 
 
-def _predictor_ready(cluster: Cluster, model: str, model_id: str, checkpoint: str) -> bool:
+def _predictor_ready(
+    cluster: Cluster, model: str, model_id: str, checkpoint: str, manifest_sha256: str = ""
+) -> bool:
     service = f"{model}-vllm"
-    isvc = cluster.get("inferenceservice", f"{model}-tuned" if checkpoint else model)
-    metadata = isvc.get("metadata", {})
-    status = isvc.get("status", {})
-    if not ready_condition(isvc) or status.get(
-        "observedGeneration", metadata.get("generation")
-    ) != metadata.get("generation"):
+    name = f"{model}-tuned" if checkpoint else model
+    isvc = cluster.get("inferenceservice", name)
+    if not ready_condition(isvc):
+        return False
+    deployment = cluster.get("deployment", f"{name}-predictor")
+    revision = _deployment_revision(deployment, isvc)
+    if not revision:
+        return False
+    if checkpoint and not _declared_checkpoint(isvc, checkpoint, manifest_sha256):
         return False
     pods = _target_pods(cluster, service)
-    if not pods or not all(_predictor_pod_matches(pod, isvc, checkpoint) for pod in pods):
+    if not pods or not all(
+        _pod_at_revision(cluster, pod, deployment, revision)
+        and _predictor_pod_matches(pod, isvc, checkpoint)
+        for pod in pods
+    ):
         return False
     try:
         with cluster.forward(f"service/{service}", 80) as endpoint:
@@ -241,6 +297,16 @@ def _predictor_ready(cluster: Cluster, model: str, model_id: str, checkpoint: st
     except (UpError, URLError, TimeoutError):
         return False
     return any(entry.get("id") == model_id for entry in models)
+
+
+def _declared_checkpoint(isvc: dict, checkpoint: str, manifest_sha256: str) -> bool:
+    args = [checkpoint, "/model"]
+    if manifest_sha256:
+        args.extend(("--manifest-sha256", manifest_sha256))
+    return any(
+        container.get("name") == "fetch-checkpoint" and container.get("args") == args
+        for container in isvc.get("spec", {}).get("predictor", {}).get("initContainers", ())
+    )
 
 
 def wait_predictor(cluster: Cluster, values: dict, checkpoint: str, release: str) -> None:
@@ -254,9 +320,10 @@ def wait_predictor(cluster: Cluster, values: dict, checkpoint: str, release: str
         return
     model = predictor_name(values)
     model_id = values["serving"]["modelId"]
+    manifest_sha256 = values["serving"].get("promotedManifestSha256", "")
     wait_for(
         f"predictor {model}",
-        lambda: _predictor_ready(cluster, model, model_id, checkpoint),
+        lambda: _predictor_ready(cluster, model, model_id, checkpoint, manifest_sha256),
         PREDICTOR_TIMEOUT,
     )
 

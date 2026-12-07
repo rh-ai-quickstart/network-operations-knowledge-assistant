@@ -276,8 +276,10 @@ def config_from_values(values: dict) -> PipelineConfig:
         raise SystemExit("neither osft.baseModel nor serving.modelId is set")
     serving_model = _serving_model(values, base_model)
     pipelines_values = values.get("pipelines") or {}
-    hf_token_secret = pipelines_values.get("evalHfTokenSecret") or (
-        "hf-token" if values["serving"].get("hfToken") else None
+    hf_token_secret = (
+        pipelines_values.get("evalHfTokenSecret")
+        or values["serving"].get("hfTokenSecret")
+        or None
     )
     judge_url, judge_model = _configured_judge(values, pipelines_values)
     judge = values["evals"]["job"].get("judge") or {}
@@ -320,7 +322,7 @@ def config_from_values(values: dict) -> PipelineConfig:
         base_revision=values["osft"].get("baseRevision", ""),
         parent_checkpoint=values["osft"].get("resumeFromCheckpoint", ""),
         judge_revision=judge.get("revision", ""),
-        judge_key_secret=judge.get("keySecret", ""),
+        judge_key_secret=judge.get("secretName") or judge.get("keySecret", ""),
         embedding_url=embedding.get("url", ""),
         embedding_revision=embedding.get("revision", ""),
         embedding_key_secret=embedding.get("keySecret", ""),

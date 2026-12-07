@@ -153,6 +153,8 @@ def test_rag_private_dependencies_use_same_candidate():
     bff = bff_deployment(RUN, "bff:tested", INPUTS["base_model"], "noc-corpus", RAG_PROFILE)
     ogx = ogx_deployment(RUN, INPUTS["base_model"], RAG_PROFILE)
     database = database_deployment(RUN, RAG_PROFILE)
+    assert bff["spec"]["template"]["metadata"]["labels"]["noka-eval-role"] == "bff"
+    assert "noka-eval-role" not in ogx["spec"]["template"]["metadata"]["labels"]
     values = {entry["name"]: entry.get("value") for entry in _container(bff)["env"]}
     assert values["OGX_BASE_URL"] == RUN.ogx_url
     assert values["MODEL_HEALTH_URL"] == RUN.model_url("candidate") + "/health"

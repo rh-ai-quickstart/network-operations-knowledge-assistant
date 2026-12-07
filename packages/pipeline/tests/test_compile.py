@@ -74,7 +74,7 @@ def minimal_values(**overrides) -> dict:
                 }
             }
         },
-        "serving": {"hfToken": ""},
+        "serving": {"hfTokenSecret": ""},
         "mlflow": {"trackingUrl": "https://mlflow.example.svc:8443"},
     }
     return deep_merge(base, overrides)
@@ -410,14 +410,14 @@ def test_base_model_falls_back_to_serving_model_id():
 
 
 def test_config_fails_when_no_base_model_anywhere():
-    values = minimal_values(osft={"baseModel": ""}, serving={"hfToken": ""})
+    values = minimal_values(osft={"baseModel": ""}, serving={"hfTokenSecret": ""})
     with pytest.raises(SystemExit, match="neither osft.baseModel"):
         config_from_values(values)
 
 
 def test_config_mounts_hf_token_when_set():
-    values = minimal_values(serving={"hfToken": "not-empty"})
-    assert config_from_values(values).hf_token_secret == "hf-token"
+    values = minimal_values(serving={"hfTokenSecret": "existing-hf-token"})
+    assert config_from_values(values).hf_token_secret == "existing-hf-token"
 
 
 def test_config_fails_on_missing_serving_model():

@@ -170,16 +170,11 @@ spec:
               value: {{ .Values.evals.job.judge.url | quote }}
             - name: EVAL_JUDGE_MODEL
               value: {{ .Values.evals.job.judge.model | quote }}
-            # Judge bearer token: references the eval-judge-key Secret
-            # with optional: true (same two flows as noka.hfTokenEnv —
-            # chart-managed via evals.job.judge.apiKey, or pre-created
-            # out-of-band by run-evals-in-cluster.sh). No Secret -> env
-            # unset -> the runner's "EMPTY" default, which covers
-            # in-cluster endpoints that ignore auth.
+            # With no Secret the runner uses the auth-free "EMPTY" default.
             - name: EVAL_JUDGE_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.evals.job.judge.secretName | default "eval-judge-key" | quote }}
+                  name: {{ .Values.evals.job.judge.secretName | default .Values.evals.job.judge.keySecret | default "eval-judge-key" | quote }}
                   key: EVAL_JUDGE_API_KEY
                   optional: true
             {{- with .Values.evals.job.judge.correctnessThreshold }}

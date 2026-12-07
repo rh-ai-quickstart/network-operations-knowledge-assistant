@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 RUN_LABEL = "noka-pipeline-run"
 PHASE_LABEL = "noka-eval-phase"
+EVAL_ROLE_LABEL = "noka-eval-role"
 RUNNER_LABEL = "pipeline/runid"
 VLLM_PORT = 8080
 BFF_PORT = 8000
@@ -296,7 +297,8 @@ def bff_deployment(
         [env(name, value) for name, value in variables.items()],
     )
     container["readinessProbe"] = _http_probe("/ready", BFF_PORT)
-    return deployment(run.name("bff"), run.labels("candidate"), container)
+    labels = {**run.labels("candidate"), EVAL_ROLE_LABEL: "bff"}
+    return deployment(run.name("bff"), labels, container)
 
 
 def ogx_deployment(run: EvalRun, model_name: str, profile: dict) -> dict:

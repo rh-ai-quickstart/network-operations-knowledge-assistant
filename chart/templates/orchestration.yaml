@@ -1,9 +1,6 @@
 {{- if .Values.orchestration.enabled -}}
 {{- $storage := index .Values "aws-compatible-storage" -}}
 {{- $ogx := index .Values "ogx-ai" -}}
-{{- if or .Values.serving.hfToken .Values.evals.job.judge.apiKey $ogx.secrets -}}
-{{- fail "Orchestrated deployments require Secret references for Hugging Face, judge, and OGX credentials" -}}
-{{- end -}}
 {{- if and $storage.enabled (ne $storage.s3.existingSecret "s4-credentials") -}}
 {{- fail "Orchestrated S4 requires an existing s4-credentials Secret" -}}
 {{- end -}}

@@ -110,9 +110,8 @@ apply_credentials
 
 # Clear the credential values from the release: the upgrade uses
 # --reuse-values, so a token/key --set by a previous (pre-secrets-
-# hygiene) run would otherwise stick in Helm release metadata forever
-# and keep rendering a chart-managed Secret alongside the out-of-band
-# one.
+# hygiene) run would otherwise remain in the reused values and cause
+# the chart to reject the upgrade.
 credential_reset_flags=(
 	--set "serving.hfToken="
 	--set "evals.job.judge.apiKey="

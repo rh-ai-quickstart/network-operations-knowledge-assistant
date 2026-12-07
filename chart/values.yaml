@@ -56,17 +56,9 @@ serving:
   requirePromotedCheckpoint: true
   # W-04 keeps the UI and BFF stopped while the selected predictor starts.
   holdChatbot: false
-  # -- HuggingFace token for gated model/dataset pulls. NEVER commit a real
-  # value. Two supply paths: `make deploy` / `make evals-in-cluster` create
-  # the hf-token Secret in the namespace directly from $HF_TOKEN (the
-  # credential never touches a helm command line or release metadata);
-  # bare `helm upgrade` users may instead --set serving.hfToken=...,
-  # which renders the same Secret chart-managed (the value then lives in
-  # Helm release metadata — the reason the make targets avoid it). Workloads
-  # reference the Secret with optional: true: absent Secret = anonymous
-  # HuggingFace access.
-  hfToken: ""
-  # An optional existing Secret supplying HF_TOKEN to orchestrated workloads.
+  # -- Existing Secret with an HF_TOKEN key for parent chart workloads.
+  # Defaults to the optional hf-token Secret, also used by the vendored
+  # vLLM ServingRuntime. An absent optional Secret permits anonymous pulls.
   hfTokenSecret: ""
 
   # Rendered only when serving.device: cpu-dev (chart/values-dev.yaml).
@@ -436,8 +428,7 @@ evals:
       enabled: true
     # -- Judge leg (LLM-as-judge correctness + refusal + contrast grading).
     # url/model empty = self-judging via the deployed model server's
-    # endpoint; apiKey is the bearer token for authenticated endpoints
-    # (unset = "EMPTY").
+    # endpoint. Authenticated endpoints use an existing Secret.
     judge:
       # -- false skips the judge step entirely (gate falls back to
       # composite-only). Leave true for gating runs — refusal/correctness
@@ -452,12 +443,10 @@ evals:
         seed: 0
       url: ""
       model: ""
-      # -- Three-way comparison identity and optional pre-created key Secret.
+      # -- Three-way comparison identity.
       revision: ""
+      # Legacy alias for the compiled pipeline judge Secret.
       keySecret: ""
-      # -- Bearer token for the judge endpoint; unset = "EMPTY" (in-cluster
-      # endpoints ignore auth). Supply via --set, never committed.
-      apiKey: ""
       # Optional existing Secret supplying EVAL_JUDGE_API_KEY.
       secretName: ""
       # -- Gate thresholds; tune per deployment via HELM_SET.
@@ -639,8 +628,7 @@ llm-service:
   # HF_TOKEN moves off the subchart's huggingface-secret (which this chart
   # had to back with an EMPTY token, breaking anonymous pulls of ungated
   # repos) onto the shared hf-token Secret with optional: true — absent
-  # Secret = anonymous access, present Secret (chart-managed via
-  # serving.hfToken, or created out-of-band by make deploy) = token.
+  # Secret = anonymous access, present Secret = token.
   servingRuntime:
     env:
       - name: HOME

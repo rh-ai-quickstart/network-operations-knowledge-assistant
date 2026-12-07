@@ -58,7 +58,7 @@ redeploy. "Per-run parameter" means settable on
 | SDG teacher URL/model, teacher wait | `sdg.teacherUrl`, `sdg.teacherModel`, `sdg.waitSeconds` | Helm value |
 | MLflow tracking URL / experiment | `mlflow.trackingUrl`, `evals.job.experimentName` | Helm value |
 | MLflow workspace (namespace) | release namespace, substituted at render time | Deploy-time (the placeholder pattern) |
-| HF token Secret | `serving.hfToken` | Helm value |
+| HF token Secret | `pipelines.evalHfTokenSecret` or `serving.hfTokenSecret` | Existing Secret with an `HF_TOKEN` key |
 | Vector store name | `bff.ogxVectorStoreName` | Helm value |
 | Eval-endpoints readiness wait | `pipelines.evalEndpointsWaitSeconds` | Helm value (promoted by APPENG-7127; compile-baked only — no chart template reads it, so a deploy-time `--set` override is inert until `make pipelines-compile`) |
 | Step wall-clock caps (sdg/train/evals/endpoints/promote) | `pipelines.timeouts.*Seconds` | Helm value (promoted by APPENG-7127; compile-baked only — no chart template reads them, so a deploy-time `--set` override is inert until `make pipelines-compile`) |
