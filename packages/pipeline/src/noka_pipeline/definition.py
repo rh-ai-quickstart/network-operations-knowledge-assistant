@@ -105,6 +105,7 @@ class PipelineConfig:
     mlflow_tracking_uri: str
     mlflow_workspace: str
     mlflow_experiment: str
+    teacher_key_secret: str = ""
     embedding_model: str = ""
     sdg_max_completions: int = 0
     ragas_judge_url: str = ""
@@ -293,6 +294,12 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             set_image_pull_policy(sdg_task, "Always")
             sdg_task.set_env_variable("VLLM_API_BASE", config.teacher_url)
             sdg_task.set_env_variable("TEACHER_MODEL", config.teacher_model)
+            if config.teacher_key_secret:
+                use_secret_as_env(
+                    sdg_task,
+                    secret_name=config.teacher_key_secret,
+                    secret_key_to_env={"TEACHER_API_KEY": "TEACHER_API_KEY"},
+                )
             sdg_task.set_env_variable("SDG_WAIT_SECONDS", config.sdg_wait_seconds)
             if config.sdg_max_completions:
                 sdg_task.set_env_variable(

@@ -300,6 +300,7 @@ def config_from_values(values: dict) -> PipelineConfig:
         checkpoint_s3_prefix=values["osft"]["checkpointS3Prefix"],
         teacher_url=values["sdg"]["teacherUrl"],
         teacher_model=values["sdg"]["teacherModel"],
+        teacher_key_secret=values["sdg"].get("teacherSecret", ""),
         sdg_wait_seconds=str(values["sdg"]["waitSeconds"]),
         sdg_max_completions=values["pipelines"].get("sdgMaxCompletionsPerPrompt", 0),
         trainer_resources=values["osft"]["resources"],

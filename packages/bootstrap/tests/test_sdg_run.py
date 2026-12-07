@@ -434,7 +434,8 @@ def test_litellm_model_string_reads_teacher_model_env(monkeypatch):
     assert _litellm_model_string() == "hosted_vllm/openai/gpt-oss-120b-v2"
 
 
-def test_teacher_client_reads_api_base_env(monkeypatch):
+@pytest.mark.parametrize("api_key", [None, "teacher-test-key"])
+def test_teacher_client_reads_api_base_env(monkeypatch, api_key):
     """_teacher_client builds the OpenAI client from VLLM_API_BASE (the
     chart's sdg.teacherUrl); a wrong URL would otherwise be hardcoded."""
     import sys
@@ -452,12 +453,17 @@ def test_teacher_client_reads_api_base_env(monkeypatch):
     monkeypatch.setitem(sys.modules, "openai", fake_module)
     monkeypatch.setenv("VLLM_API_BASE", "http://teacher-chart:80/v1")
 
+    if api_key is None:
+        monkeypatch.delenv("TEACHER_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("TEACHER_API_KEY", api_key)
+
     from bootstrap.sdg_run import _teacher_client
 
     teacher = _teacher_client()
     assert isinstance(teacher, FakeOpenAI)
     assert constructed["base_url"] == "http://teacher-chart:80/v1"
-    assert constructed["api_key"] == "EMPTY"
+    assert constructed["api_key"] == (api_key or "EMPTY")
 
 
 def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch):
@@ -524,6 +530,7 @@ def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch
     monkeypatch.setitem(sys.modules, "sdg_hub", fake_sdg_hub)
     monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
     monkeypatch.setenv("TEACHER_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setenv("TEACHER_API_KEY", "teacher-test-key")
     monkeypatch.setenv("SDG_LITELLM_TIMEOUT", "720")
     monkeypatch.setenv("SDG_MAX_COMPLETIONS_PER_PROMPT", "1")
 
@@ -537,7 +544,7 @@ def test_run_flows_wires_the_teacher_and_icl_columns_into_every_flow(monkeypatch
         assert flow.model_config == {
             "model": "hosted_vllm/openai/gpt-oss-120b",
             "api_base": "http://teacher-test:80/v1",  # str(teacher.base_url)
-            "api_key": "EMPTY",
+            "api_key": "teacher-test-key",
             "timeout": 720,
         }
         assert flow.blocks[0].max_tokens == sdg_run.MIN_LLM_COMPLETION_TOKENS

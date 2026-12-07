@@ -47,6 +47,7 @@ serving:
   # -- GPU serving override. Pin a promoted S4 checkpoint and disable the
   # corresponding llm-service.models entry to take over its stable Service.
   promotedCheckpointUri: ""
+  promotedManifestSha256: ""
   # -- Optional node labels for the promoted predictor, independent of training.
   promotedNodeSelector: {}
   # -- Total input and output context for the promoted predictor.

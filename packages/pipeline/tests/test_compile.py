@@ -465,6 +465,7 @@ def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
 @pytest.fixture
 def comparison_version(tmp_path: Path) -> dict:
     values = minimal_values(
+        sdg={"teacherSecret": "teacher-auth"},
         evals={
             "job": {
                 "judge": {
@@ -481,6 +482,18 @@ def comparison_version(tmp_path: Path) -> dict:
     path = tmp_path / "manifest.yaml"
     compile_pipeline(config_from_values(values), values, output=path)
     return list(yaml.safe_load_all(path.read_text(encoding="utf-8")))[1]["spec"]
+
+
+def test_compiled_sdg_reads_teacher_api_key_from_secret(comparison_version):
+    platform = comparison_version["platformSpec"]["platforms"]["kubernetes"]["deploymentSpec"]
+    teacher_mapping = {"envVar": "TEACHER_API_KEY", "secretKey": "TEACHER_API_KEY"}
+    assert [
+        name
+        for name, executor in platform["executors"].items()
+        for secret in executor.get("secretAsEnv", [])
+        if secret["secretName"] == "teacher-auth" and teacher_mapping in secret["keyToEnv"]
+    ] == ["exec-sdg"]
+    assert "TEACHER_API_KEY" not in yaml.safe_dump(comparison_version["pipelineSpec"])
 
 
 def test_comparison_uses_independent_judge_and_fixed_gate(comparison_version):

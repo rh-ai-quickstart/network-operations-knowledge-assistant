@@ -49,9 +49,18 @@ class RunFailed(UpError):
     """KFP reported a terminal run that cannot be activated."""
 
 
-def phase_values(values: dict, checkpoint: str, *, hold: bool, teacher: bool = False) -> dict:
+def _verified_manifest(state: ReleaseState, checkpoint: str) -> str:
+    if checkpoint and checkpoint == state.values.get("verified_checkpoint"):
+        return state.values.get("verified_manifest_sha256", "")
+    return ""
+
+
+def phase_values(
+    values: dict, checkpoint: str, *, hold: bool, teacher: bool = False, manifest_sha256: str = ""
+) -> dict:
     phase = deepcopy(values)
     serving = phase["serving"]
+    serving["promotedManifestSha256"] = manifest_sha256 if checkpoint else ""
     serving["holdChatbot"] = hold
     serving["promotedCheckpointUri"] = checkpoint
     phase["sdg"]["teacher"]["enabled"] = teacher
@@ -216,23 +225,62 @@ class Orchestrator:
                 "A fine-tuning attempt is in progress. Restore its original configuration to resume it."
             )
         identity = self._seed_identity()
-        training = self._training_identity(identity)
-        if active_attempt and state.values["training_digest"] != training:
-            raise UpError(
-                "The in-flight run uses different inputs. Resume it with its original configuration."
+        training_config = self._training_identity(identity)
+        if active_attempt:
+            expected_config = state.values.get("training_config_digest") or state.values.get(
+                "training_digest"
             )
+            actual_config = training_config
+            if "training_config_digest" not in state.values:
+                actual_config = self._training_identity(identity, legacy=True)
+            if expected_config != actual_config:
+                raise UpError(
+                    "The in-flight run uses different inputs. Resume it with its original configuration."
+                )
         self.legacy_secrets = prepare_secrets(self.cluster, self.config, installed=bool(status))
-        selected = Activation(chosen, training)
-        if self.compiled and state.values.get("verified_training_digest") != training:
-            selected = self._train(state, chosen, identity, training)
-        else:
-            previous_checkpoint = (
-                state.values.get("verified_checkpoint", "") if self.config.mode == "gpu" else ""
-            )
-            baseline = phase_values(self.config.values, previous_checkpoint, hold=not previous)
-            self._apply_phase(baseline)
-            self._seed(baseline, identity)
+        selected = self._reconcile_training(state, chosen, identity, training_config)
         return self._activate(state, selected, previous)
+
+    def _reconcile_training(
+        self, state: ReleaseState, chosen: str, identity: str, training_config: str
+    ) -> Activation:
+        if attempt_in_progress(state):
+            return self._train(state, chosen, identity, training_config)
+        training = ""
+        if self.compiled:
+            if state.values.get("training_config_digest") != training_config:
+                return self._train(state, chosen, identity, training_config)
+            self.cluster.check_write()
+            with self._storage() as storage:
+                if self.config.corpus_custom_dir and not self.config.corpus_manifest_uri:
+                    storage.upload_corpus(self.config.corpus_custom_dir)
+                training = digest([training_config, _run_params(self.config, storage)])
+            if state.values.get("verified_training_digest") != training:
+                pending = self._pending_activation(state, training)
+                return pending or self._train(state, chosen, identity, training_config)
+        previous = state.values.get("verified_checkpoint", "") if self.config.mode == "gpu" else ""
+        baseline = phase_values(
+            self.config.values,
+            previous,
+            hold=not state.values.get("verified_revision"),
+            manifest_sha256=_verified_manifest(state, previous),
+        )
+        self._apply_phase(baseline)
+        self._seed(baseline, identity)
+        return Activation(chosen, training)
+
+    def _pending_activation(self, state: ReleaseState, training: str) -> Activation | None:
+        if state.values.get("training_digest") != training:
+            return None
+        if state.values.get("pending_checkpoint"):
+            return Activation(
+                state.values["pending_checkpoint"],
+                training,
+                state.values["pending_manifest_sha256"],
+            )
+        if state.values.get("failure") and not self.retry_failed:
+            raise UpError(f"{state.values['failure']} Use make up RETRY_FAILED=1 after cleanup.")
+        return None
 
     def _recover_helm(self, status: dict, previous: int) -> None:
         condition = status.get("info", {}).get("status", "")
@@ -258,18 +306,19 @@ class Orchestrator:
             ]
         )
 
-    def _training_identity(self, seed: str) -> str:
+    def _training_identity(self, seed: str, *, legacy: bool = False) -> str:
         if self.compiled is None:
             return ""
-        return digest(
-            [
-                self.compiled.digest,
-                seed,
-                self.config.dataset_s3_key,
-                self.config.corpus_manifest_sha256,
-                self.config.judge_revision,
-            ]
-        )
+        inputs = [
+            self.compiled.digest,
+            seed,
+            self.config.dataset_s3_key,
+            self.config.corpus_manifest_sha256,
+            self.config.judge_revision,
+        ]
+        if not legacy:
+            inputs.append(self.config.corpus_manifest_uri)
+        return digest(inputs)
 
     def _apply_phase(self, values: dict) -> int:
         desired = deepcopy(values)
@@ -317,14 +366,10 @@ class Orchestrator:
             values, job_name(self.config.release, job, identity), job, retry=self.retry_failed
         )
 
-    def _train(self, state: ReleaseState, chosen: str, identity: str, training: str) -> Activation:
-        pending = state.values.get("pending_checkpoint")
-        if pending and state.values.get("training_digest") == training:
-            return Activation(pending, training, state.values["pending_manifest_sha256"])
+    def _train(
+        self, state: ReleaseState, chosen: str, identity: str, training_config: str
+    ) -> Activation:
         previous = int(state.values.get("verified_revision", 0))
-        retry = self.retry_failed or state.values.get("training_digest") != training
-        if state.values.get("failure") and not retry:
-            raise UpError(f"{state.values['failure']} Use make up RETRY_FAILED=1 after cleanup.")
         if not attempt_in_progress(state):
             state.save(teacher_released=False)
         values = self._training_phase(state, chosen)
@@ -332,16 +377,23 @@ class Orchestrator:
             self._seed(values, identity)
             wait_moderation(self.cluster, values, self.config.release)
             with self._storage() as storage:
-                activation = self._run_pipeline(state, storage, training)
+                activation = self._run_pipeline(state, storage, training_config)
         except RunFailed as error:
             state.save(failure=str(error), pending_checkpoint="")
             retained = state.values.get("training_serving_checkpoint", "")
-            self._apply_phase(phase_values(self.config.values, retained, hold=not retained))
+            self._apply_phase(
+                phase_values(
+                    self.config.values,
+                    retained,
+                    manifest_sha256=_verified_manifest(state, retained),
+                    hold=not retained,
+                )
+            )
             if previous and not retained:
                 self._restore(previous, chosen)
             raise
         state.save(
-            training_digest=training,
+            training_digest=activation.training_digest,
             pending_checkpoint=activation.checkpoint,
             pending_manifest_sha256=activation.manifest_sha256,
             failure="",
@@ -359,7 +411,13 @@ class Orchestrator:
             state.save(training_serving_checkpoint=retained)
         if not retained:
             print("Chatbot waiting for a promoted checkpoint.", flush=True)
-        values = phase_values(self.config.values, retained, hold=not retained, teacher=teacher)
+        values = phase_values(
+            self.config.values,
+            retained,
+            manifest_sha256=_verified_manifest(state, retained),
+            hold=not retained,
+            teacher=teacher,
+        )
         self._apply_phase(values)
         if chosen and not retained:
             _wait_for_predictor_release(self.cluster, self.config.values)
@@ -378,14 +436,16 @@ class Orchestrator:
             "Serving shares the required GPU capacity. Set ALLOW_SERVING_DOWNTIME=true to drain chat."
         )
 
-    def _run_pipeline(self, state: ReleaseState, storage: Storage, training: str) -> Activation:
+    def _run_pipeline(
+        self, state: ReleaseState, storage: Storage, training_config: str
+    ) -> Activation:
         pipeline = self._pipeline(storage)
         version = wait_for(
             "exact registered pipeline version",
             lambda: pipeline.find_version(self.compiled),
             INFRA_TIMEOUT,
         )
-        run_id = self._get_or_submit(pipeline, version, state, storage, training)
+        run_id = self._get_or_submit(pipeline, version, state, storage, training_config)
         stop = self._observe_run(pipeline, storage, state, run_id, version)
         _wait_for_run_release(self.cluster, run_id)
         if stop != "succeeded":
@@ -398,7 +458,7 @@ class Orchestrator:
             raise RunFailed(
                 f"KFP run {run_id} completed without usable promotion evidence."
             ) from error
-        return Activation(uri, training, sha)
+        return Activation(uri, state.values["training_digest"], sha)
 
     def _pipeline(self, storage: Storage) -> Pipeline:
         dspa = self.config.values["pipelines"]["name"]
@@ -425,7 +485,7 @@ class Orchestrator:
         version: PipelineVersion,
         state: ReleaseState,
         storage: Storage,
-        training: str,
+        training_config: str,
     ) -> str:
         if attempt_in_progress(state):
             if state.values.get("version_id") != version.version_id:
@@ -445,7 +505,8 @@ class Orchestrator:
         state.save(
             attempt=attempt,
             run_id="",
-            training_digest=training,
+            training_digest=digest([training_config, params]),
+            training_config_digest=training_config,
             version_id=version.version_id,
             failure="",
             pending_checkpoint="",
@@ -509,7 +570,14 @@ class Orchestrator:
             raise UpError(f"KFP run {run_id} did not publish its expected SDG output.")
         state.save(teacher_released=True)
         retained = state.values.get("training_serving_checkpoint", "")
-        self._apply_phase(phase_values(self.config.values, retained, hold=not retained))
+        self._apply_phase(
+            phase_values(
+                self.config.values,
+                retained,
+                manifest_sha256=_verified_manifest(state, retained),
+                hold=not retained,
+            )
+        )
         _wait_for_pods(self.cluster, "app=sdg-teacher", "teacher GPUs")
         self.cluster.apply(
             {
@@ -523,13 +591,18 @@ class Orchestrator:
 
     def _activate(self, state: ReleaseState, activation: Activation, previous: int) -> str:
         checkpoint = activation.checkpoint
+        manifest_sha256 = activation.manifest_sha256 or _verified_manifest(state, checkpoint)
         if checkpoint:
             with self._storage() as storage:
                 storage.check_checkpoint(checkpoint, self.config.values["serving"]["modelId"])
-                if activation.manifest_sha256:
-                    _check_staged_manifest(storage, checkpoint, activation.manifest_sha256)
-        desired = phase_values(self.config.values, checkpoint, hold=False)
-        held = phase_values(self.config.values, checkpoint, hold=True)
+                if manifest_sha256:
+                    _check_staged_manifest(storage, checkpoint, manifest_sha256)
+        desired = phase_values(
+            self.config.values, checkpoint, hold=False, manifest_sha256=manifest_sha256
+        )
+        held = phase_values(
+            self.config.values, checkpoint, hold=True, manifest_sha256=manifest_sha256
+        )
         current = state.values.get("verified_checkpoint")
         replacing = current and current != checkpoint and self.config.mode == "gpu"
         must_drain = (
@@ -558,6 +631,7 @@ class Orchestrator:
             raise
         state.save(
             verified_checkpoint=checkpoint,
+            verified_manifest_sha256=manifest_sha256,
             verified_training_digest=activation.training_digest,
             verified_revision=revision,
             verified_phase=configuration,
@@ -608,14 +682,13 @@ def _verify_vector_store(cluster: Cluster, name: str) -> None:
 
 
 def _run_params(config: Config, storage: Storage) -> dict:
-    if config.dataset_s3_key and not storage.has(config.dataset_s3_key):
-        raise UpError("The configured prebuilt S4 dataset does not exist.")
+    dataset = storage.freeze_dataset(config.dataset_s3_key) if config.dataset_s3_key else ""
     uri = config.corpus_manifest_uri
     sha = config.corpus_manifest_sha256
     if not uri:
         uri, sha = storage.corpus_manifest()
     params = {
-        "dataset_s3_key": config.dataset_s3_key,
+        "dataset_s3_key": dataset,
         "evaluate_reused_dataset": bool(config.dataset_s3_key),
         "corpus_manifest_uri": uri,
         "corpus_manifest_sha256": sha,

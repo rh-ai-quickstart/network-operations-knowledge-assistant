@@ -69,6 +69,8 @@ REQUIRED_MESSAGE_ROLES = ("user", "assistant")
 # The sdg-teacher Service the chart renders (chart value sdg.teacherUrl).
 DEFAULT_TEACHER_API_BASE = "http://sdg-teacher:80/v1"
 TEACHER_API_BASE_ENV = "VLLM_API_BASE"
+TEACHER_API_KEY_ENV = "TEACHER_API_KEY"
+DEFAULT_TEACHER_API_KEY = "EMPTY"
 # Must equal the teacher vLLM's --served-model-name (both come from the
 # chart's sdg.teacherModel); verified against the endpoint's served ids.
 TEACHER_MODEL_ENV = "TEACHER_MODEL"
@@ -442,12 +444,12 @@ def _wait_for_teacher(teacher, timeout_seconds: int | None = None) -> None:
 
 
 def _teacher_client():
-    """OpenAI-compatible client for the in-cluster vLLM teacher Service."""
+    """OpenAI-compatible client for the configured teacher endpoint."""
     from openai import OpenAI
 
     return OpenAI(
         base_url=os.environ.get(TEACHER_API_BASE_ENV, DEFAULT_TEACHER_API_BASE),
-        api_key="EMPTY",
+        api_key=os.environ.get(TEACHER_API_KEY_ENV) or DEFAULT_TEACHER_API_KEY,
     )
 
 
@@ -503,7 +505,7 @@ def _run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
         flow.set_model_config(
             model=model,
             api_base=api_base,
-            api_key="EMPTY",
+            api_key=os.environ.get(TEACHER_API_KEY_ENV) or DEFAULT_TEACHER_API_KEY,
             timeout=int(os.environ.get(LITELLM_TIMEOUT_ENV, DEFAULT_LITELLM_TIMEOUT)),
         )
         result = flow.generate(seed_dataset)

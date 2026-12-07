@@ -23,6 +23,7 @@ S4_PORT = 7480
 SEED_DATASET_KEY = "sdg/ft_dataset.jsonl"
 DOCUMENT_SUFFIXES = {".pdf", ".docx", ".html", ".htm", ".md", ".txt"}
 EVALUATION_PREFIX = "w04-eval-corpus"
+DATASET_SNAPSHOT_PREFIX = "w04-training-datasets"
 COMPLETE_MARKER = "_complete"
 
 
@@ -86,6 +87,24 @@ class Storage:
                 with path.open("rb") as content:
                     self.write(key, content)
 
+    def freeze_dataset(self, key: str) -> str:
+        content = self.read(key)
+        if content is None:
+            raise UpError("The configured prebuilt S4 dataset does not exist.")
+        sha = hashlib.sha256(content).hexdigest()
+        snapshot = f"{DATASET_SNAPSHOT_PREFIX}/{sha}.jsonl"
+        self._write_snapshot(snapshot, content)
+        return snapshot
+
+    def _write_snapshot(self, key: str, content: bytes) -> None:
+        try:
+            self.client.put_object(Bucket=self.bucket, Key=key, Body=content, IfNoneMatch="*")
+        except self.client.exceptions.ClientError as error:
+            if error.response["Error"]["Code"] not in {"412", "PreconditionFailed"}:
+                raise
+            if self.read(key) != content:
+                raise UpError(f"S4 snapshot contains unexpected bytes: {key}.") from error
+
     def corpus_manifest(self) -> tuple[str, str]:
         documents = []
         for prefix in (CORPUS_S3_PREFIX, DOCUMENTS_S3_PREFIX):
@@ -99,8 +118,7 @@ class Storage:
         ).encode()
         sha = hashlib.sha256(manifest).hexdigest()
         key = f"{EVALUATION_PREFIX}/manifests/{sha}.json"
-        if not self.has(key):
-            self.write(key, manifest)
+        self._write_snapshot(key, manifest)
         return f"s3://{self.bucket}/{key}", sha
 
     def _freeze_document(self, key: str) -> dict:
@@ -109,8 +127,7 @@ class Storage:
             raise UpError(f"Corpus document changed while freezing evaluation: {key}.")
         sha = hashlib.sha256(content).hexdigest()
         snapshot = f"{EVALUATION_PREFIX}/objects/{sha}/{Path(key).name}"
-        if not self.has(snapshot):
-            self.write(snapshot, content)
+        self._write_snapshot(snapshot, content)
         return {"uri": f"s3://{self.bucket}/{snapshot}", "path": key, "sha256": sha}
 
 

@@ -4,7 +4,8 @@ import hashlib
 import json
 
 import pytest
-from bootstrap import checkpoint_sync, comparison_promotion
+from bootstrap import checkpoint_sync, comparison_promotion, eval_checkpoint
+from bootstrap.__main__ import main as bootstrap_main
 from bootstrap.eval_checkpoint import fetch_verified, write_candidate
 from bootstrap.model_sync import ModelSyncError
 from bootstrap.promote import main
@@ -113,6 +114,29 @@ def test_strict_promotion_blocks_post_eval_checkpoint_mutation(comparison, tmp_p
     assert main(args) == 1
     assert not receipt.exists()
     assert (BUCKET, f"{DESTINATION_PREFIX}/_complete") not in client.objects
+
+
+def test_promoted_predictor_rejects_mutation_on_reload(comparison, tmp_path, monkeypatch, capsys):
+    client, report, _, receipt, args = comparison
+    assert main(args) == 0
+    monkeypatch.setattr(eval_checkpoint, "s4_client", lambda settings: client)
+    promoted_uri = json.loads(receipt.read_bytes())["promoted_checkpoint_uri"]
+    fetch_args = ["fetch-checkpoint", promoted_uri]
+    digest_args = ["--manifest-sha256", report["candidate_manifest_sha256"]]
+    first_load = tmp_path / "first-load"
+    assert bootstrap_main([*fetch_args, str(first_load), *digest_args]) == 0
+    assert (first_load / "model.safetensors").read_bytes() == b"candidate weights"
+
+    client.put_object(
+        Bucket=BUCKET, Key=f"{DESTINATION_PREFIX}/model.safetensors", Body=b"modified weights!"
+    )
+    second_load = tmp_path / "second-load"
+    assert bootstrap_main([*fetch_args, str(second_load), *digest_args]) == 1
+    assert "downloaded checkpoint does not match manifest" in capsys.readouterr().err
+
+    client.put_object(Bucket=BUCKET, Key=f"{DESTINATION_PREFIX}/{MANIFEST_NAME}", Body=b"{}")
+    assert bootstrap_main([*fetch_args, str(second_load), *digest_args]) == 1
+    assert "checkpoint manifest digest mismatch" in capsys.readouterr().err
 
 
 def test_required_registry_failure_withholds_receipt(comparison, monkeypatch):

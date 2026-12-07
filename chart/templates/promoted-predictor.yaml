@@ -1,3 +1,10 @@
+{{- $digest := .Values.serving.promotedManifestSha256 }}
+{{- if and $digest (not .Values.serving.promotedCheckpointUri) }}
+{{- fail "serving.promotedManifestSha256 requires serving.promotedCheckpointUri" }}
+{{- end }}
+{{- if and $digest (not (regexMatch "^[0-9a-f]{64}$" (toString $digest))) }}
+{{- fail "serving.promotedManifestSha256 must be a lowercase SHA-256 hex digest" }}
+{{- end }}
 {{- with .Values.serving.promotedCheckpointUri }}
 {{- $root := $ }}
 {{- $name := include "noka.modelName" $root }}
@@ -33,7 +40,7 @@ spec:
         securityContext:
           {{- include "noka.containerSecurityContext" $root | nindent 10 }}
         command: ["python", "-m", "bootstrap", "fetch-checkpoint"]
-        args: [{{ . | quote }}, "/model"]
+        args: [{{ . | quote }}, "/model"{{ if $digest }}, "--manifest-sha256", {{ $digest | quote }}{{ end }}]
         env:
           {{- include "noka.s4Env" $root | nindent 10 }}
         volumeMounts:
@@ -75,6 +82,7 @@ spec:
         volumeMounts:
           - name: checkpoint
             mountPath: /model
+            readOnly: true
     volumes:
       - name: checkpoint
         emptyDir: {}

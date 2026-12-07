@@ -20,10 +20,9 @@ Commands:
                          registry: the HF snapshot of MODEL_ID (llm-service
                          paths) or, when MODEL_URL is set, the single GGUF
                          it points at (cpu-dev path)
-    fetch-checkpoint URI DIR
-                         materialize a raw-prefix checkpoint from S4 into
-                         DIR (the pipeline eval endpoint's initContainer;
-                         refuses a prefix without the completion marker)
+    fetch-checkpoint URI DIR [--manifest-sha256 DIGEST]
+                         materialize a completed checkpoint from S4,
+                         verifying the manifest and file bytes when pinned
     promote-checkpoint   stage + register an OSFT checkpoint, but only
                          when its eval gate report passed (GAP-14);
                          flags: --gate-report --base-model
@@ -39,6 +38,7 @@ Commands:
                          bootstrap.eval_endpoints)
 """
 
+import argparse
 import logging
 import sys
 
@@ -71,11 +71,37 @@ COMMANDS = (
     "upload-corpus",
     "upload-documents",
 )
+
+
+def _fetch_checkpoint_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fetch-checkpoint")
+    parser.add_argument("uri")
+    parser.add_argument("directory")
+    parser.add_argument("--manifest-sha256")
+    args = parser.parse_args(argv)
+    if args.manifest_sha256 is not None:
+        return eval_checkpoint_main(
+            [
+                "fetch",
+                "--uri",
+                args.uri,
+                "--destination",
+                args.directory,
+                "--manifest-sha256",
+                args.manifest_sha256,
+            ]
+        )
+    checkpoint_dir = fetch_checkpoint(args.uri, args.directory)
+    print(f"{args.uri} -> {checkpoint_dir}")
+    return 0
+
+
 # Commands taking positional arguments: command -> count.
-ARG_COMMANDS = {"fetch-checkpoint": 2, "upload-documents": 1}
+ARG_COMMANDS = {"upload-documents": 1}
 # Flag-rich commands: parsed by their own argparse modules.
 COMMAND_PARSERS = {
     "eval-checkpoint": eval_checkpoint_main,
+    "fetch-checkpoint": _fetch_checkpoint_main,
     "fetch-eval-checkpoint": lambda args: eval_checkpoint_main(["fetch", *args]),
     "eval-endpoints": eval_endpoints_main,
     "launch-trainjob": trainjob_main,
@@ -99,10 +125,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if command == "fetch-artifacts":
         results = fetch_artifacts()
-    elif command == "fetch-checkpoint":
-        checkpoint_dir = fetch_checkpoint(args[0], args[1])
-        print(f"{args[0]} -> {checkpoint_dir}")
-        return 0
     elif command == "fetch-gsma":
         results = fetch_gsma()
     elif command == "sync-model":
