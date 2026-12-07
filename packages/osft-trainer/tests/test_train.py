@@ -4,7 +4,7 @@ import json
 import sys
 from dataclasses import replace
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -12,6 +12,7 @@ from noka_osft import train
 from noka_osft.checkpoint_store import CheckpointUploadError, UploadResult
 from noka_osft.config import TrainConfig
 from noka_osft.samples import SampleError
+from noka_osft.worker import _align_initial_state
 
 BASE_MODEL = "openai/gpt-oss-20b"
 CHECKPOINT_URI = "s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/run-42"
@@ -269,3 +270,20 @@ def test_mini_trainer_reads_capped_tokens_and_counts_causal_labels(tmp_path, mon
     assert example["input_ids"].tolist() == [1, 2, 3, 4]
     assert example["labels"].tolist() == [-100, -100, -100, 4]
     assert example["num_loss_counted_tokens"] == 1
+
+
+def test_worker_keeps_materialized_fsdp_state_in_training_dtype():
+    torch = pytest.importorskip("torch")
+    osft_utils = pytest.importorskip("mini_trainer.osft_utils")
+    state = {"norm.weight": torch.ones(2), "integer": torch.arange(2)}
+    model = SimpleNamespace(
+        orig_param_registry={
+            "attn.weight": osft_utils.ParamSpec("attn.weight", (2, 2), torch.float32, "osft_target")
+        },
+        _lazy_init_og_state_dict=state,
+    )
+    _align_initial_state(model, torch.bfloat16)
+
+    assert model.orig_param_registry["attn.weight"].dtype == torch.bfloat16
+    assert state["norm.weight"].dtype == torch.bfloat16
+    assert state["integer"].dtype == torch.int64

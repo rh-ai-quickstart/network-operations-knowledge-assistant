@@ -19,6 +19,7 @@ from noka_osft.checkpoint_store import (
 from noka_osft.config import TrainConfig
 from noka_osft.samples import SampleError, parse_samples, write_samples
 from noka_osft.sources import read_train_data
+from noka_osft.worker import training_worker
 
 logger = logging.getLogger(__name__)
 
@@ -145,23 +146,24 @@ def _train(config: TrainConfig, model_path: str, data_path: Path, work_dir: Path
 
     # training_hub/algorithms/osft.py MiniTrainerOSFTBackend passes kwargs
     # through mini_trainer/training_types.py TrainingArgs, including train_dtype.
-    osft(
-        model_path=model_path,
-        data_path=str(data_path),
-        use_processed_dataset=True,
-        ckpt_output_dir=str(work_dir),
-        target_patterns=GPT_OSS_TARGETS if "gpt-oss" in config.base_model.lower() else None,
-        unfreeze_rank_ratio=config.unfreeze_rank_ratio,
-        num_epochs=config.epochs,
-        effective_batch_size=config.effective_batch_size,
-        learning_rate=config.learning_rate,
-        max_seq_len=config.max_seq_len,
-        max_tokens_per_gpu=config.max_tokens_per_gpu,
-        seed=config.seed,
-        train_dtype="bfloat16",
-        checkpoint_at_epoch=False,
-        save_final_checkpoint=True,
-    )
+    with training_worker():
+        osft(
+            model_path=model_path,
+            data_path=str(data_path),
+            use_processed_dataset=True,
+            ckpt_output_dir=str(work_dir),
+            target_patterns=GPT_OSS_TARGETS if "gpt-oss" in config.base_model.lower() else None,
+            unfreeze_rank_ratio=config.unfreeze_rank_ratio,
+            num_epochs=config.epochs,
+            effective_batch_size=config.effective_batch_size,
+            learning_rate=config.learning_rate,
+            max_seq_len=config.max_seq_len,
+            max_tokens_per_gpu=config.max_tokens_per_gpu,
+            seed=config.seed,
+            train_dtype="bfloat16",
+            checkpoint_at_epoch=False,
+            save_final_checkpoint=True,
+        )
 
 
 def _publish_checkpoint(
