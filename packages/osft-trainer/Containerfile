@@ -28,18 +28,19 @@ COPY packages/common/src packages/common/src
 COPY packages/osft-trainer/src packages/osft-trainer/src
 # --no-editable: bake a real wheel into site-packages; /app/src is not
 # copied to the runtime stage.
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --package noka-osft-trainer --group train --no-dev --no-editable
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --package noka-osft-trainer --group train --no-dev --no-editable \
+    && chmod -R g+rwX /app/.venv
 
 FROM ${BASE_IMAGE} AS runtime
 USER root
 WORKDIR /app
-COPY --from=builder /app/.venv /app/.venv
+RUN chown 1001:0 /app && chmod g+rwX /app
+COPY --from=builder --chown=1001:0 /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 # Only the HF_HOME env is baked into the image; runtime downloads (the
 # ~13GB base-model snapshot) land in /scratch/hf — the TrainingRuntime
 # mounts the scratch emptyDir (sizeLimit-bounded) at /scratch.
 ENV HF_HOME=/scratch/hf
-RUN chown -R 1001:0 /app && chmod -R g+rwX /app
 # The base image already ships unprivileged uid 1001 ("default"); run as it.
 USER 1001
 ENTRYPOINT ["python", "-m", "noka_osft.train"]
