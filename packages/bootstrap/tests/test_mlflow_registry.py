@@ -5,8 +5,8 @@ import json
 import logging
 import urllib.error
 
-import pytest
 import common.mlflow as mlflow_registry
+import pytest
 from common.mlflow import (
     MlflowRegistryError,
     register_model_version,
