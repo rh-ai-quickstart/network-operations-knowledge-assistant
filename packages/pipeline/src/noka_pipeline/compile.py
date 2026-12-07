@@ -277,9 +277,7 @@ def config_from_values(values: dict) -> PipelineConfig:
     serving_model = _serving_model(values, base_model)
     pipelines_values = values.get("pipelines") or {}
     hf_token_secret = (
-        pipelines_values.get("evalHfTokenSecret")
-        or values["serving"].get("hfTokenSecret")
-        or None
+        pipelines_values.get("evalHfTokenSecret") or values["serving"].get("hfTokenSecret") or None
     )
     judge_url, judge_model = _configured_judge(values, pipelines_values)
     judge = values["evals"]["job"].get("judge") or {}

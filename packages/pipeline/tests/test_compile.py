@@ -466,13 +466,14 @@ def test_compile_pipeline_writes_pipeline_and_version(tmp_path: Path):
 def comparison_version(tmp_path: Path) -> dict:
     values = minimal_values(
         sdg={"teacherSecret": "teacher-auth"},
+        serving={"hfTokenSecret": "model-download-auth"},
         evals={
             "job": {
                 "judge": {
                     "url": "https://judge.example/v1",
                     "model": "independent-judge",
                     "revision": "judge-revision",
-                    "keySecret": "judge-auth",
+                    "secretName": "judge-auth",
                     "correctnessThreshold": 0,
                     "refusalThreshold": 0,
                 }
@@ -494,6 +495,22 @@ def test_compiled_sdg_reads_teacher_api_key_from_secret(comparison_version):
         if secret["secretName"] == "teacher-auth" and teacher_mapping in secret["keyToEnv"]
     ] == ["exec-sdg"]
     assert "TEACHER_API_KEY" not in yaml.safe_dump(comparison_version["pipelineSpec"])
+
+
+def test_comparison_uses_optional_hf_secret(comparison_version):
+    platform = comparison_version["platformSpec"]["platforms"]["kubernetes"]["deploymentSpec"]
+    credential = {"envVar": "HF_TOKEN", "secretKey": "HF_TOKEN"}
+    references = [
+        secret
+        for executor in platform["executors"].values()
+        for secret in executor.get("secretAsEnv", [])
+        if credential in secret["keyToEnv"]
+    ]
+    assert references
+    assert all(
+        secret["secretName"] == "model-download-auth" and secret["optional"]
+        for secret in references
+    )
 
 
 def test_comparison_uses_independent_judge_and_fixed_gate(comparison_version):
