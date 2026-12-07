@@ -178,7 +178,7 @@ def test_launch_trainjob_applies_before_polling():
 def test_cli_prints_checkpoint_uri_and_exits_zero(monkeypatch, capsys):
     server = FakeK8sServer("noka")
     patch_k8s(monkeypatch, server)
-    from bootstrap.k8s import K8sClient
+    from common.k8s import K8sClient
 
     succeeded_status = {"status": {"conditions": [{"type": "Succeeded", "status": "True"}]}}
 

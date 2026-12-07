@@ -11,7 +11,7 @@ experiment mode reads a finished run of a platform-MLflow experiment
 (where RHOAI Evaluation Hub logs its scores) via MLFLOW_TRACKING_URI /
 MLFLOW_WORKSPACE — the latest one, or the one tagged ``--run-name`` (the
 in-cluster eval job passes the runId it just logged, so a concurrent run
-in the experiment is never scored) — see ``evals.mlflow_results``.
+in the experiment is never scored) — see ``common.mlflow``.
 
 The judge leg (APPENG-7122) adds two hard thresholds beside the 0.70
 composite: judge correctness >= 0.75 and refusal >= 0.90. In file mode
@@ -36,17 +36,19 @@ import json
 import os
 import sys
 
+from common.mlflow import MlflowEvalsClient, MlflowResultsError
+
 from evals.composite import (
     JUDGE_CORRECTNESS_THRESHOLD,
     JUDGE_REFUSAL_THRESHOLD,
     PASS_THRESHOLD,
     composite_score,
+    gate_inputs_from_metrics,
     judge_only_score,
     load_judge_scores,
     load_lm_eval_accuracy,
     load_ragas_scores,
 )
-from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError, gate_inputs_from_metrics
 
 CORRECTNESS_THRESHOLD_ENV = "EVAL_JUDGE_CORRECTNESS_THRESHOLD"
 REFUSAL_THRESHOLD_ENV = "EVAL_JUDGE_REFUSAL_THRESHOLD"

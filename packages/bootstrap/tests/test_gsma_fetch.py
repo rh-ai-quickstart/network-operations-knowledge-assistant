@@ -12,7 +12,7 @@ from bootstrap.gsma_fetch import (
     sanitize_doc_id,
     tcc_rows,
 )
-from bootstrap.s4 import S4Settings
+from common.s4 import S4Settings
 
 from tests.fake_s3 import FakeS3Client
 

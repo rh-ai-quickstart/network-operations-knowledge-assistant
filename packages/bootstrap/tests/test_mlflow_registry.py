@@ -6,8 +6,8 @@ import logging
 import urllib.error
 
 import pytest
-from bootstrap import mlflow_registry
-from bootstrap.mlflow_registry import (
+import common.mlflow as mlflow_registry
+from common.mlflow import (
     MlflowRegistryError,
     register_model_version,
     resolve_model_version,
@@ -206,7 +206,7 @@ def test_resolve_model_version_logs_warning_on_empty_workspace(monkeypatch, capl
     fake = FakeUrlopen([FakeResponse({"model_versions": []})])
     monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
 
-    with caplog.at_level(logging.WARNING, logger="bootstrap.mlflow_registry"):
+    with caplog.at_level(logging.WARNING, logger="common.mlflow"):
         version = resolve_model_version(
             name="gpt-oss-20b",
             tracking_uri=TRACKING_URI,
@@ -228,7 +228,7 @@ def test_resolve_model_version_keeps_info_level_when_workspace_readable(monkeypa
     )
     monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
 
-    with caplog.at_level(logging.INFO, logger="bootstrap.mlflow_registry"):
+    with caplog.at_level(logging.INFO, logger="common.mlflow"):
         version = resolve_model_version(
             name="gpt-oss-20b",
             tracking_uri=TRACKING_URI,
@@ -279,7 +279,7 @@ def test_find_model_version_returns_none_when_absent(monkeypatch, caplog):
     fake = FakeUrlopen([FakeResponse({"model_versions": []})])
     monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
 
-    with caplog.at_level(logging.WARNING, logger="bootstrap.mlflow_registry"):
+    with caplog.at_level(logging.WARNING, logger="common.mlflow"):
         version = mlflow_registry.find_model_version(
             name="gpt-oss-20b-osft",
             source="s3://bucket/run-1",

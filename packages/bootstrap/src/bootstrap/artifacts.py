@@ -25,8 +25,8 @@ import shutil
 import urllib.request
 from pathlib import Path
 
-from bootstrap.mlflow_registry import register_model_version, resolve_model_version
-from bootstrap.s4 import S4Settings, file_md5_etag, remote_etag, s4_client
+from common.mlflow import register_model_version, resolve_model_version
+from common.s4 import S4Settings, file_md5_etag, remote_etag, s4_client
 
 logger = logging.getLogger(__name__)
 

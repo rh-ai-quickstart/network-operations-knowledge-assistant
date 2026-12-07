@@ -15,6 +15,8 @@ quality legs. Contrast (over-refusal canary) is report-only.
 import json
 import math
 
+from common.mlflow import MlflowResultsError
+
 PASS_THRESHOLD = 0.70
 ACCURACY_WEIGHT = 0.5
 RAG_WEIGHT = 0.5
@@ -222,3 +224,125 @@ def load_judge_scores(results_path: str) -> dict[str, float]:
     if results.get("contrast") is not None:
         scores["contrast"] = as_finite_score(results["contrast"], "judge metric contrast")
     return scores
+
+
+def gate_inputs_from_metrics(
+    metrics: dict[str, float],
+    require_judge: bool = True,
+    require_composite: bool = True,
+) -> tuple[float | None, dict[str, float], dict[str, float] | None]:
+    """Split a flat MLflow metric dict into composite-gate inputs.
+
+    Metric names may carry a task/provider prefix (EvalHub jobs log
+    ``<prefix>/<metric>``, e.g. ``telecom_qa/acc`` or ``ragas/faithfulness``);
+    the bare name after the last ``/`` is what is matched (an unprefixed
+    name is its own bare name). MCQ accuracy keeps the file-mode loader's
+    semantics: each task (prefix) contributes one accuracy — lm-eval key
+    precedence (``acc,none`` then ``acc``) applies per task — and the
+    per-task values are averaged, so a run mixing both key families
+    counts every task. RAGAS metrics with the same bare name from several
+    sources must agree.
+
+    Judge metrics (``judge/correctness``, ``judge/refusal``) are required
+    by default: a run without them predates the judge leg and must not
+    silently gate as if it had passed it. With ``require_judge=False``
+    (the chart's judge toggle off — the eval Job ran without the judge
+    step) a run carrying no judge metrics gates composite-only
+    (``judge_scores`` is None); partially present gating metrics still
+    error. ``judge/contrast`` is carried through when present
+    (report-only) — its absence is not an error.
+
+    Composite-leg metrics (MCQ accuracy, RAGAS) are likewise required by
+    default. With ``require_composite=False`` (the chart's mcq/ragas
+    toggles — a judge-only smoke run) absent legs read back as ``None`` /
+    ``{}`` so the caller can gate judge-only; what is present is still
+    read and conflicting duplicates still error.
+
+    Non-finite metric values are rejected: bare ``NaN``/``Infinity``
+    literals survive JSON parsing (and the ``float()`` in the MLflow
+    client's metric reader), NaN fails closed only later and writes an
+    invalid-strict-JSON gate report, while Infinity would exit 0 with
+    ``passed=True`` on corrupt data.
+    """
+    for name, value in metrics.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            raise MlflowResultsError(f"MLflow run metric {name!r} is not finite: {value!r}")
+    accuracy = _mcq_accuracy(metrics, required=require_composite)
+    ragas_scores = _ragas_scores(metrics, required=require_composite)
+    judge_scores = _judge_scores(metrics, required=require_judge)
+    return accuracy, ragas_scores, judge_scores
+
+
+def _mcq_accuracy(metrics: dict[str, float], required: bool = True) -> float | None:
+    """Mean MCQ accuracy across tasks, one accuracy per task."""
+    per_task: dict[str, tuple[int, float]] = {}
+    for name, value in metrics.items():
+        task, _, key = name.rpartition("/")
+        if key not in LM_EVAL_ACC_KEYS:
+            continue
+        rank = LM_EVAL_ACC_KEYS.index(key)
+        current = per_task.get(task)
+        if current is None or rank < current[0]:
+            per_task[task] = (rank, value)
+    if not per_task:
+        if not required:
+            return None
+        raise MlflowResultsError(
+            f"metrics contain no MCQ accuracy (looked for {LM_EVAL_ACC_KEYS}): {sorted(metrics)}"
+        )
+    return sum(value for _, value in per_task.values()) / len(per_task)
+
+
+def _ragas_scores(metrics: dict[str, float], required: bool = True) -> dict[str, float]:
+    """RAGAS scores by bare metric name; conflicting duplicates are an error."""
+    scores: dict[str, float] = {}
+    for name, value in metrics.items():
+        bare_name = name.rpartition("/")[2]
+        if bare_name not in RAGAS_METRICS:
+            continue
+        if bare_name in scores and scores[bare_name] != value:
+            raise MlflowResultsError(
+                f"conflicting values for RAGAS metric {bare_name!r}: "
+                f"{scores[bare_name]} and {value} (from {name!r})"
+            )
+        scores[bare_name] = value
+    if not scores and required:
+        raise MlflowResultsError(
+            f"metrics contain no RAGAS scores (looked for {RAGAS_METRICS}): {sorted(metrics)}"
+        )
+    return scores
+
+
+def _judge_scores(metrics: dict[str, float], required: bool = True) -> dict[str, float] | None:
+    """Gating judge scores by bare metric name; missing gating metrics are an error.
+
+    Same bare-name matching and conflicting-duplicate rules as the RAGAS
+    reader, but fail-closed on missing gating metrics: a run lacking
+    ``judge/correctness`` or ``judge/refusal`` was logged by a pre-judge
+    (or broken) eval job and must not gate as a pass. The one sanctioned
+    exception is ``required=False`` — the eval Job's judge toggle was off,
+    so a run with no judge metrics at all gates composite-only. Partial
+    gating metrics still error even then: half a judge leg is a broken
+    run, not a disabled one.
+    """
+    scores: dict[str, float] = {}
+    for name, value in metrics.items():
+        bare_name = name.rpartition("/")[2]
+        if bare_name not in JUDGE_GATING_METRICS and bare_name != "contrast":
+            continue
+        if bare_name in scores and scores[bare_name] != value:
+            raise MlflowResultsError(
+                f"conflicting values for judge metric {bare_name!r}: "
+                f"{scores[bare_name]} and {value} (from {name!r})"
+            )
+        scores[bare_name] = value
+    missing = [name for name in JUDGE_GATING_METRICS if name not in scores]
+    if not missing:
+        return scores
+    if required or missing != list(JUDGE_GATING_METRICS):
+        raise MlflowResultsError(
+            f"metrics contain no judge scores for {missing} — the run predates the "
+            "judge leg or the judge step failed (looked for judge/<metric>): "
+            f"{sorted(metrics)}"
+        )
+    return None

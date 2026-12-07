@@ -206,7 +206,7 @@ def _mlflow_env(task: dsl.PipelineTask, config: PipelineConfig) -> None:
     task.set_env_variable("MLFLOW_TRACKING_URI", config.mlflow_tracking_uri)
     task.set_env_variable("MLFLOW_WORKSPACE", config.mlflow_workspace)
     task.set_env_variable("MLFLOW_EXPERIMENT", config.mlflow_experiment)
-    # Per-connection CA (NOT SSL_CERT_FILE — see bootstrap mlflow_registry.py).
+    # Per-connection CA (NOT SSL_CERT_FILE — see common/mlflow.py).
     task.set_env_variable("MLFLOW_CA_FILE", f"{MLFLOW_CA_MOUNT_PATH}/service-ca.crt")
     use_config_map_as_volume(
         task, config_map_name=MLFLOW_CA_CONFIG_MAP, mount_path=MLFLOW_CA_MOUNT_PATH

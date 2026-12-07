@@ -55,7 +55,7 @@ The CI-runner eval harness is retired. What was deleted and what stayed:
 | `ragas_runner.py`, `pairs.py`, `fixtures.py`, `fixtures/` | the RAGAS leg — pair generation from the BFF is a thin, question-fixture-driven step; running it inside the Job keeps the leg self-contained |
 | `judge.py` | the judge leg (APPENG-7122) — BFF chats graded by the judge model, output fed to `evals-mlflow-log --judge` |
 | `composite.py`, `gate.py` | the gate math and verdict — one definition shared by the Job's self-gate and any external gate read |
-| `mlflow_log.py`, `mlflow_results.py` | the MLflow write/read seam — the run the Job logs is the same one `evals-gate --experiment` (and anything else) consumes |
+| `mlflow_log.py` | the MLflow write seam — the run the Job logs is the same one `evals-gate --experiment` (and anything else) consumes; the client itself lives in `packages/common` (`common.mlflow`) |
 | `Containerfile` | bakes the above plus the heavy runners into the `noka-evals` image the Job runs |
 
 Deleted with the runner harness (`scripts/ci/run-nightly-evals.sh`,
@@ -219,7 +219,7 @@ the judge gating metrics (`correctness`, `refusal` — required;
 `contrast` reported when present). Auth is the
 platform-MLflow kubernetes-auth protocol (SA JWT bearer +
 `X-MLFLOW-WORKSPACE`, optional `MLFLOW_CA_FILE`), mirroring the bootstrap
-registry client. See `src/evals/mlflow_results.py`.
+registry client. See `packages/common/src/common/mlflow.py`.
 
 ### Checkpoint promotion (gate-consuming workflow)
 

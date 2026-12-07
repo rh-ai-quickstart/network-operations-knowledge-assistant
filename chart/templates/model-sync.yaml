@@ -64,8 +64,8 @@ spec:
               value: "1"
             {{- end }}
             {{- if .Values.mlflow.enabled }}
-            # Platform MLflow registration (see packages/bootstrap
-            # mlflow_registry.py for the protocol notes).
+            # Platform MLflow registration (see packages/common
+            # src/common/mlflow.py for the protocol notes).
             - name: MLFLOW_TRACKING_URI
               value: {{ .Values.mlflow.trackingUrl | quote }}
             - name: MLFLOW_WORKSPACE

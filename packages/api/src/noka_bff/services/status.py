@@ -9,6 +9,7 @@ import asyncio
 import time
 
 import httpx
+from common.mlflow import MLFLOW_STATIC_PREFIX
 
 STATUS_OK = "ok"
 STATUS_DEGRADED = "degraded"
@@ -26,7 +27,7 @@ SERVICE_GUARDRAILS = "guardrails"
 
 # The RHOAI platform MLflow serves nothing at the tracking URL root (404);
 # everything lives under the /mlflow static prefix, including /health.
-MLFLOW_HEALTH_PATH = "/mlflow/health"
+MLFLOW_HEALTH_PATH = f"{MLFLOW_STATIC_PREFIX}/health"
 
 # A health endpoint answering 4xx is not healthy (wrong path or lost access).
 HTTP_UNHEALTHY_THRESHOLD = 400

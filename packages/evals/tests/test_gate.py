@@ -2,10 +2,11 @@
 
 import json
 
+import common.mlflow as mlflow_results
 import pytest
-from evals import gate, mlflow_results
+from common.mlflow import MlflowEvalsClient
+from evals import gate
 from evals.composite import RAGAS_METRICS
-from evals.mlflow_results import MlflowEvalsClient
 
 PASSING_JUDGE = {"judge/correctness": 0.9, "judge/refusal": 0.95, "judge/contrast": 0.8}
 
@@ -396,7 +397,7 @@ def test_experiment_mode_mlflow_errors_print_error_not_a_traceback(
     result_files, monkeypatch, capsys
 ):
     # Error contract: exit 1 with "ERROR: <msg>" on stderr, never a traceback.
-    from evals.mlflow_results import MlflowResultsError
+    from common.mlflow import MlflowResultsError
 
     class FakeClient:
         def __enter__(self):

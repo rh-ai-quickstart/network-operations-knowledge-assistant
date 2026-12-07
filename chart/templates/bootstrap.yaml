@@ -92,7 +92,7 @@ spec:
               value: {{ .Release.Namespace | quote }}
             - name: MLFLOW_MODEL_NAME
               value: {{ .Values.serving.cpu.modelRegistry.modelName | default (printf "%s-gguf" (include "noka.modelName" .)) | quote }}
-            # Per-connection CA (NOT SSL_CERT_FILE — see mlflow_registry.py).
+            # Per-connection CA (NOT SSL_CERT_FILE — see packages/common/src/common/mlflow.py).
             - name: MLFLOW_CA_FILE
               value: /etc/mlflow-ca/service-ca.crt
             {{- end }}

@@ -1,5 +1,6 @@
 """BFF configuration via environment variables (pydantic-settings)."""
 
+from common.s4 import DEFAULT_S4_ENDPOINT
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The scope/refusal sentence is load-bearing: without it the model answers
@@ -24,7 +25,9 @@ DEFAULT_CORS_ORIGINS = "http://localhost:5173"
 # CPU-path default (llama-server Service); the GPU path overrides this at
 # deploy time with the vLLM/KServe predictor health URL.
 DEFAULT_MODEL_HEALTH_URL = "http://llama-server:8080/health"
-DEFAULT_S4_HEALTH_URL = "http://s4:7480"
+# The in-cluster S4 service (same endpoint the chart's noka.s4Env feeds
+# the jobs); its root answers the health probe.
+DEFAULT_S4_HEALTH_URL = DEFAULT_S4_ENDPOINT
 DEFAULT_GUARDRAILS_BASE_URL = "http://guardrails:8000"
 DEFAULT_GUARDRAILS_CONFIG_ID = "noka"
 # Model name sent in /v1/checks bodies (must be non-empty — see

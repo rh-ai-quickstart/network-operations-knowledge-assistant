@@ -9,12 +9,12 @@ from pathlib import Path
 from statistics import mean
 
 import httpx
+from common.mlflow import MlflowEvalsClient, MlflowResultsError
 from mlflow.entities import Feedback
 from mlflow.exceptions import MlflowException
 from mlflow.genai.scorers import Correctness, Guidelines
 
 from evals.fixtures import load_contrast_questions, load_off_topic_questions, load_questions
-from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError
 from evals.pairs import DEFAULT_REQUEST_TIMEOUT_SECONDS, BffClient
 
 OPENAI_PREFIX = "/v1"

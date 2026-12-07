@@ -11,8 +11,8 @@ Only the operations the chain needs — server-side apply (create or
 update), get, delete — for exactly the kinds the chain manages. No CRD
 discovery: kind -> (group, version, plural) is an explicit table, so an
 unsupported kind is a loud build-time error, not a silent 404. Follows
-the mlflow_registry.py conventions (stdlib-shaped errors, per-connection
-CA) but uses requests, already a bootstrap dependency.
+the common.mlflow registry conventions (stdlib-shaped errors, per-connection
+CA) but uses requests, already a common dependency.
 """
 
 import json

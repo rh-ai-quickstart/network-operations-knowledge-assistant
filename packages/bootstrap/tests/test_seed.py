@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from bootstrap.docling_parse import chunk_digest, chunk_filename, parse_markdown, rag_chunks
-from bootstrap.s4 import S4Settings
 from bootstrap.seed_corpus import (
     ATTACH_CHUNKING_ID,
     ATTACH_CHUNKING_STRATEGY,
@@ -18,6 +17,7 @@ from bootstrap.seed_corpus import (
     _seed_chunk,
     seed_corpus,
 )
+from common.s4 import S4Settings
 
 from tests.fake_ogx import AUTO_CHUNK_WINDOW_TOKENS, FakeOgxClient
 from tests.fake_s3 import FakeS3Client

@@ -21,7 +21,7 @@ import logging
 import sys
 import time
 
-from bootstrap.k8s import K8sClient, K8sError
+from common.k8s import K8sClient, K8sError
 
 logger = logging.getLogger(__name__)
 

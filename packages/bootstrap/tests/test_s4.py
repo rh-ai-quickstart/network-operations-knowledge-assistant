@@ -1,7 +1,7 @@
 """S4 client unit tests (FakeS3Client, no network)."""
 
 import pytest
-from bootstrap.s4 import remote_etag
+from common.s4 import remote_etag
 
 from tests.fake_s3 import ClientError, FakeS3Client
 

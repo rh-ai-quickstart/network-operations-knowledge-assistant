@@ -1,38 +1,74 @@
-"""MLflow transport for eval results (RHOAI platform MLflow, EvalHub-backed).
+"""Clients for the RHOAI platform MLflow: model registry + eval tracking.
 
-RHOAI Evaluation Hub runs the eval legs as in-cluster jobs and logs their
-scores as MLflow runs, so the promotion gate can consume platform results
-instead of CI-artifact JSON files. This module is that seam's transport:
-the read side (``latest_run_metrics``) fetches the metrics of an
-experiment's latest finished run for the gate; the write side
-(``log_finished_run``) records one finished run of gating metrics for the
-in-cluster eval job (``evals.mlflow_log``).
+The platform MLflow is operator-managed with ``--app-name=kubernetes-auth``
+and ``--workspace-store-uri=kubernetes://``, which shapes the client
+protocol (all verified against the live service):
 
-Speaks the same platform-MLflow protocol as the bootstrap registry client
-(``bootstrap.mlflow_registry``): ``Authorization: Bearer <SA JWT>`` (from
-``MLFLOW_TRACKING_TOKEN``, falling back to the service-account token file),
-``X-MLFLOW-WORKSPACE: <namespace>`` on every request, the ``/mlflow``
-static prefix on the tracking URL, and a per-connection CA from
-``MLFLOW_CA_FILE`` (never ``SSL_CERT_FILE``, which would poison every
-other TLS client in the process).
+- auth: ``Authorization: Bearer <service-account JWT>`` — the pod's own
+  SA token by default (``mlflow-client``, bound to the
+  ``mlflow-operator-mlflow-edit`` ClusterRole), or ``MLFLOW_TRACKING_TOKEN``
+- workspace: ``X-MLFLOW-WORKSPACE: <namespace>`` header on every request
+  (workspaces map to Kubernetes namespaces; there is no default)
+- URL: the tracking URL plus the ``/mlflow`` static prefix
+- TLS: the service CA is loaded per-connection from ``MLFLOW_CA_FILE``
+  (NOT via SSL_CERT_FILE — that env var replaces the process-wide CA
+  bundle and breaks external HTTPS such as the HuggingFace download)
 
-Split from the gate CLI so the MLflow protocol is testable without any
-server: ``transport`` accepts an ``httpx.MockTransport``.
+Two clients over that one protocol:
+
+* the **model-registry client** (``register_model_version`` /
+  ``resolve_model_version`` / ``find_model_version``, stdlib
+  ``urllib.request``) used by the bootstrap promote/stage steps:
+  - idempotency: the ClusterRole grants create/update/delete on
+    registeredmodels but no read verbs, so repeats are detected by
+    tolerating ``RESOURCE_ALREADY_EXISTS`` from registered-models/create
+    (the RHOAI server does not expose the delete endpoint).
+  - reads: the only exposed read surface is ``GET
+    model-versions/search`` — ``POST`` search and most other read
+    endpoints return 404 ENDPOINT_NOT_FOUND; the ``name`` query
+    parameter is ignored (every version in the workspace comes back and
+    must be filtered client-side); results are permission-filtered, not
+    403-guarded — without a Role granting ``get``/``list`` on
+    ``registeredmodels.mlflow.kubeflow.org`` in the workspace namespace
+    (see chart mlflow-rbac.yaml) the endpoint silently returns an empty
+    list.
+
+* the **tracking/results client** (``MlflowEvalsClient``, ``httpx``)
+  used by the eval harness: RHOAI Evaluation Hub runs the eval legs as
+  in-cluster jobs and logs their scores as MLflow runs, so the promotion
+  gate can consume platform results instead of CI-artifact JSON files.
+  The read side (``latest_run_metrics``) fetches the metrics of an
+  experiment's latest finished run for the gate; the write side
+  (``log_finished_run``) records one finished run of gating metrics for
+  the in-cluster eval job; ``register_judges`` registers the judge
+  definitions as MLflow scorers. ``transport`` accepts an
+  ``httpx.MockTransport`` so the protocol is testable without a server.
 """
 
 import json
-import math
+import logging
 import os
 import ssl
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import httpx
 
-from evals.composite import JUDGE_GATING_METRICS, LM_EVAL_ACC_KEYS, RAGAS_METRICS
+logger = logging.getLogger(__name__)
 
 SA_TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 MLFLOW_STATIC_PREFIX = "/mlflow"
+MLFLOW_CA_FILE_ENV = "MLFLOW_CA_FILE"
+REQUEST_TIMEOUT_SECONDS = 30.0
+
+# ── model-registry endpoints ─────────────────────────────────────────
+REGISTERED_MODELS_CREATE = "/api/2.0/mlflow/registered-models/create"
+MODEL_VERSIONS_CREATE = "/api/2.0/mlflow/model-versions/create"
+MODEL_VERSIONS_SEARCH = "/api/2.0/mlflow/model-versions/search"
+
+# ── tracking/results endpoints ───────────────────────────────────────
 EXPERIMENT_BY_NAME = "/api/2.0/mlflow/experiments/get-by-name"
 EXPERIMENT_CREATE = "/api/2.0/mlflow/experiments/create"
 SCORERS_LIST = "/api/3.0/mlflow/scorers/list"
@@ -44,9 +80,12 @@ RUN_UPDATE = "/api/2.0/mlflow/runs/update"
 RUN_NAME_TAG = "mlflow.runName"
 RESOURCE_DOES_NOT_EXIST = "RESOURCE_DOES_NOT_EXIST"
 RESOURCE_ALREADY_EXISTS = "RESOURCE_ALREADY_EXISTS"
-REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_RUNS_PER_SEARCH = 25
 FINISHED_RUN_FILTER = "attributes.status = 'FINISHED'"
+
+
+class MlflowRegistryError(Exception):
+    """MLflow registry request failed (non-2xx beyond tolerated, or transport)."""
 
 
 class MlflowResultsError(Exception):
@@ -61,6 +100,205 @@ class MlflowResultsError(Exception):
     def __init__(self, message: str, error_code: str | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+# ── model-registry client (stdlib urllib) ────────────────────────────
+
+
+def register_model_version(
+    name: str,
+    source: str,
+    tracking_uri: str | None = None,
+    token: str | None = None,
+    workspace: str | None = None,
+    tags: dict[str, str] | None = None,
+) -> str:
+    """Ensure registered model ``name`` exists and add a version at ``source``.
+
+    Returns the created version number. The registered model itself may
+    already exist (tolerated); each call creates a new version — callers
+    only invoke this for a genuinely new snapshot copy. ``tags`` become
+    MLflow version tags (lineage metadata for tuned checkpoints).
+    """
+    tracking_uri, token, workspace = _connection(tracking_uri, token, workspace)
+
+    _post(
+        tracking_uri,
+        token,
+        workspace,
+        REGISTERED_MODELS_CREATE,
+        {"name": name},
+        tolerated_codes=("RESOURCE_ALREADY_EXISTS",),
+    )
+    version_body: dict = {"name": name, "source": source}
+    if tags:
+        # MLflow's REST API requires tags as a [{"key": ..., "value": ...}]
+        # array; a plain dict is rejected with HTTP 400.
+        version_body["tags"] = [{"key": key, "value": value} for key, value in tags.items()]
+    response = _post(tracking_uri, token, workspace, MODEL_VERSIONS_CREATE, version_body)
+    version = response["model_version"]["version"]
+    logger.info("MLflow model %s version %s registered (source %s)", name, version, source)
+    return version
+
+
+def resolve_model_version(
+    name: str,
+    tracking_uri: str | None = None,
+    token: str | None = None,
+    workspace: str | None = None,
+) -> dict | None:
+    """Return the highest-numbered version of registered model ``name``.
+
+    The returned dict is the MLflow model-version body (``source`` holds
+    the artifact URI, e.g. ``s3://bucket/models/x.gguf``), or None when
+    the model is not registered in this workspace. See the module
+    docstring for the platform read-path quirks (GET-only search,
+    client-side name filter, permission-filtered results).
+    """
+    tracking_uri, token, workspace = _connection(tracking_uri, token, workspace)
+
+    all_versions = _search_model_versions(tracking_uri, token, workspace)
+    versions = [v for v in all_versions if v.get("name") == name]
+    # Total vs matched distinguishes a readable registry that merely
+    # lacks this model (N/0 — registering is correct) from an ambiguous
+    # 0/0, which _search_model_versions escalates to warning (a
+    # permission-filtered read and a genuinely empty workspace produce
+    # the same counts; see the module docstring).
+    if all_versions:
+        logger.info(
+            "model-versions search: %d versions in the workspace, %d matching %r",
+            len(all_versions),
+            len(versions),
+            name,
+        )
+    if not versions:
+        return None
+    return max(versions, key=lambda version: int(version["version"]))
+
+
+def find_model_version(
+    name: str,
+    source: str,
+    tracking_uri: str | None = None,
+    token: str | None = None,
+    workspace: str | None = None,
+) -> dict | None:
+    """Return the version of registered model ``name`` at ``source``, if any.
+
+    The idempotency probe for re-registration: a caller re-running a
+    promote over an already-staged snapshot uses this to tell "registered
+    already" (skip) from "registration never happened" (create the
+    version). See the module docstring for the read-path quirks; an
+    unreadable-but-permission-filtered workspace yields None, not an
+    error. Returns the MLflow model-version body, or None.
+    """
+    tracking_uri, token, workspace = _connection(tracking_uri, token, workspace)
+
+    for version in _search_model_versions(tracking_uri, token, workspace):
+        if version.get("name") == name and version.get("source") == source:
+            return version
+    return None
+
+
+def _search_model_versions(tracking_uri: str, token: str, workspace: str) -> list[dict]:
+    """Every model version in the workspace (name filtering is client-side).
+
+    An empty result is the RBAC-drift signature the module docstring
+    documents — reads are permission-filtered, not 403-guarded, so a
+    workspace with no read Role is indistinguishable from a genuinely
+    empty one. Escalated to warning so it is not lost in hook noise.
+    """
+    response = _request("GET", tracking_uri, token, workspace, MODEL_VERSIONS_SEARCH)
+    versions = response.get("model_versions", [])
+    if not versions:
+        logger.warning(
+            "model-versions search: 0 versions in the workspace "
+            "(read RBAC missing or registry empty — indistinguishable here)"
+        )
+    return versions
+
+
+def _connection(
+    tracking_uri: str | None, token: str | None, workspace: str | None
+) -> tuple[str, str, str]:
+    """Resolve ``(base_url, token, workspace)`` from args or env, validating."""
+    tracking_uri = (tracking_uri or os.environ.get("MLFLOW_TRACKING_URI", "")).rstrip("/")
+    workspace = workspace or os.environ.get("MLFLOW_WORKSPACE", "")
+    token = token or _load_token()
+    if not (tracking_uri and workspace and token):
+        raise MlflowRegistryError(
+            "MLFLOW_TRACKING_URI, MLFLOW_WORKSPACE and a token (SA file or "
+            "MLFLOW_TRACKING_TOKEN) are all required"
+        )
+    return tracking_uri, token, workspace
+
+
+def _post(
+    base_url: str,
+    token: str,
+    workspace: str,
+    path: str,
+    body: dict,
+    tolerated_codes: tuple[str, ...] = (),
+) -> dict:
+    return _request("POST", base_url, token, workspace, path, body, tolerated_codes)
+
+
+def _request(
+    method: str,
+    base_url: str,
+    token: str,
+    workspace: str,
+    path: str,
+    body: dict | None = None,
+    tolerated_codes: tuple[str, ...] = (),
+) -> dict:
+    if not base_url.endswith(MLFLOW_STATIC_PREFIX):
+        base_url += MLFLOW_STATIC_PREFIX
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(base_url + path, data=data, method=method)
+    request.add_header("Authorization", f"Bearer {token}")
+    request.add_header("X-MLFLOW-WORKSPACE", workspace)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(
+            request, timeout=REQUEST_TIMEOUT_SECONDS, context=_ssl_context_from_env()
+        ) as response:
+            payload = response.read()
+    except urllib.error.HTTPError as error:
+        code = _error_code_from_http_error(error)
+        if code in tolerated_codes:
+            return {}
+        raise MlflowRegistryError(f"MLflow {path} failed: HTTP {error.code} {code}") from error
+    except urllib.error.URLError as error:
+        raise MlflowRegistryError(f"MLflow unreachable for {path}: {error.reason}") from error
+    return json.loads(payload) if payload else {}
+
+
+def _ssl_context_from_env() -> ssl.SSLContext | None:
+    """SSL context for the in-cluster platform MLflow, or None (default).
+
+    The context is built per-connection from MLFLOW_CA_FILE because the
+    serving CA only signs cluster-internal services; exporting it via
+    SSL_CERT_FILE would poison every other TLS client in the process.
+    """
+    ca_file = os.environ.get(MLFLOW_CA_FILE_ENV, "")
+    if not ca_file:
+        return None
+    return ssl.create_default_context(cafile=ca_file)
+
+
+def _error_code_from_http_error(error: urllib.error.HTTPError) -> str:
+    """Error code from either error shape (OSS top-level, platform nested)."""
+    try:
+        payload = json.loads(error.read())
+    except (ValueError, OSError):
+        return ""
+    return payload.get("error_code") or payload.get("error", {}).get("code", "")
+
+
+# ── tracking/results client (httpx) ──────────────────────────────────
 
 
 class MlflowEvalsClient:
@@ -286,7 +524,7 @@ class MlflowEvalsClient:
         if response.status_code != 200:
             raise MlflowResultsError(
                 f"MLflow {path} failed: HTTP {response.status_code} {response.text}",
-                error_code=_error_code(response),
+                error_code=_error_code_from_response(response),
             )
         try:
             return response.json()
@@ -312,7 +550,7 @@ class MlflowEvalsClient:
         return cls(
             tracking_uri,
             workspace,
-            ca_file=os.environ.get("MLFLOW_CA_FILE") or None,
+            ca_file=os.environ.get(MLFLOW_CA_FILE_ENV) or None,
             transport=transport,
         )
 
@@ -348,129 +586,7 @@ def _metrics_by_name(run: dict) -> dict[str, float]:
         raise MlflowResultsError(f"malformed metric entry in MLflow run: {error!r}") from error
 
 
-def gate_inputs_from_metrics(
-    metrics: dict[str, float],
-    require_judge: bool = True,
-    require_composite: bool = True,
-) -> tuple[float | None, dict[str, float], dict[str, float] | None]:
-    """Split a flat MLflow metric dict into composite-gate inputs.
-
-    Metric names may carry a task/provider prefix (EvalHub jobs log
-    ``<prefix>/<metric>``, e.g. ``telecom_qa/acc`` or ``ragas/faithfulness``);
-    the bare name after the last ``/`` is what is matched (an unprefixed
-    name is its own bare name). MCQ accuracy keeps the file-mode loader's
-    semantics:
-    each task (prefix) contributes one accuracy — lm-eval key precedence
-    (``acc,none`` then ``acc``) applies per task — and the per-task values
-    are averaged, so a run mixing both key families counts every task.
-    RAGAS metrics with the same bare name from several sources must agree.
-
-    Judge metrics (``judge/correctness``, ``judge/refusal``) are required
-    by default: a run without them predates the judge leg and must not
-    silently gate as if it had passed it. With ``require_judge=False``
-    (the chart's judge toggle off — the eval Job ran without the judge
-    step) a run carrying no judge metrics gates composite-only
-    (``judge_scores`` is None); partially present gating metrics still
-    error. ``judge/contrast`` is carried through when present
-    (report-only) — its absence is not an error.
-
-    Composite-leg metrics (MCQ accuracy, RAGAS) are likewise required by
-    default. With ``require_composite=False`` (the chart's mcq/ragas
-    toggles — a judge-only smoke run) absent legs read back as ``None`` /
-    ``{}`` so the caller can gate judge-only; what is present is still
-    read and conflicting duplicates still error.
-
-    Non-finite metric values are rejected: bare ``NaN``/``Infinity``
-    literals survive JSON parsing (and the ``float()`` in
-    ``_metrics_by_name``), NaN fails closed only later and writes an
-    invalid-strict-JSON gate report, while Infinity would exit 0 with
-    ``passed=True`` on corrupt data.
-    """
-    for name, value in metrics.items():
-        if isinstance(value, float) and not math.isfinite(value):
-            raise MlflowResultsError(f"MLflow run metric {name!r} is not finite: {value!r}")
-    accuracy = _mcq_accuracy(metrics, required=require_composite)
-    ragas_scores = _ragas_scores(metrics, required=require_composite)
-    judge_scores = _judge_scores(metrics, required=require_judge)
-    return accuracy, ragas_scores, judge_scores
-
-
-def _mcq_accuracy(metrics: dict[str, float], required: bool = True) -> float | None:
-    """Mean MCQ accuracy across tasks, one accuracy per task."""
-    per_task: dict[str, tuple[int, float]] = {}
-    for name, value in metrics.items():
-        task, _, key = name.rpartition("/")
-        if key not in LM_EVAL_ACC_KEYS:
-            continue
-        rank = LM_EVAL_ACC_KEYS.index(key)
-        current = per_task.get(task)
-        if current is None or rank < current[0]:
-            per_task[task] = (rank, value)
-    if not per_task:
-        if not required:
-            return None
-        raise MlflowResultsError(
-            f"metrics contain no MCQ accuracy (looked for {LM_EVAL_ACC_KEYS}): {sorted(metrics)}"
-        )
-    return sum(value for _, value in per_task.values()) / len(per_task)
-
-
-def _ragas_scores(metrics: dict[str, float], required: bool = True) -> dict[str, float]:
-    """RAGAS scores by bare metric name; conflicting duplicates are an error."""
-    scores: dict[str, float] = {}
-    for name, value in metrics.items():
-        bare_name = name.rpartition("/")[2]
-        if bare_name not in RAGAS_METRICS:
-            continue
-        if bare_name in scores and scores[bare_name] != value:
-            raise MlflowResultsError(
-                f"conflicting values for RAGAS metric {bare_name!r}: "
-                f"{scores[bare_name]} and {value} (from {name!r})"
-            )
-        scores[bare_name] = value
-    if not scores and required:
-        raise MlflowResultsError(
-            f"metrics contain no RAGAS scores (looked for {RAGAS_METRICS}): {sorted(metrics)}"
-        )
-    return scores
-
-
-def _judge_scores(metrics: dict[str, float], required: bool = True) -> dict[str, float] | None:
-    """Gating judge scores by bare metric name; missing gating metrics are an error.
-
-    Same bare-name matching and conflicting-duplicate rules as the RAGAS
-    reader, but fail-closed on missing gating metrics: a run lacking
-    ``judge/correctness`` or ``judge/refusal`` was logged by a pre-judge
-    (or broken) eval job and must not gate as a pass. The one sanctioned
-    exception is ``required=False`` — the eval Job's judge toggle was off,
-    so a run with no judge metrics at all gates composite-only. Partial
-    gating metrics still error even then: half a judge leg is a broken
-    run, not a disabled one.
-    """
-    scores: dict[str, float] = {}
-    for name, value in metrics.items():
-        bare_name = name.rpartition("/")[2]
-        if bare_name not in JUDGE_GATING_METRICS and bare_name != "contrast":
-            continue
-        if bare_name in scores and scores[bare_name] != value:
-            raise MlflowResultsError(
-                f"conflicting values for judge metric {bare_name!r}: "
-                f"{scores[bare_name]} and {value} (from {name!r})"
-            )
-        scores[bare_name] = value
-    missing = [name for name in JUDGE_GATING_METRICS if name not in scores]
-    if not missing:
-        return scores
-    if required or missing != list(JUDGE_GATING_METRICS):
-        raise MlflowResultsError(
-            f"metrics contain no judge scores for {missing} — the run predates the "
-            "judge leg or the judge step failed (looked for judge/<metric>): "
-            f"{sorted(metrics)}"
-        )
-    return None
-
-
-def _error_code(response: httpx.Response) -> str | None:
+def _error_code_from_response(response: httpx.Response) -> str | None:
     """MLflow error code from an error response body, if present."""
     try:
         code = response.json().get("error_code")

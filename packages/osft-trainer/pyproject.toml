@@ -4,13 +4,15 @@ version = "0.1.0"
 description = "In-cluster OSFT (orthogonal subspace fine-tuning) trainer for the NOC assistant model (GAP-12)"
 requires-python = ">=3.12"
 dependencies = [
-    # S4 (S3-compatible) upload of the trained checkpoint (sources.py,
-    # checkpoint_store.py). Torch and transformers stay in the opt-in
-    # ``train`` group — see below. Floor 1.35.2: put_object gained the
-    # IfNoneMatch conditional-write parameter there (used for the
-    # completion-marker race guard). Verified against botocore's S3
-    # service model — present in 1.35.2, absent in 1.35.1; boto3 1.35.2
-    # pins botocore>=1.35.2, so the boto3 floor carries the guarantee.
+    # Shared S4 client (sources.py, checkpoint_store.py). Torch and
+    # transformers stay in the opt-in ``train`` group — see below.
+    "noka-common",
+    # checkpoint_store.py imports boto3.s3.transfer / botocore.exceptions
+    # directly (upload/download config, conditional-write race guard), so
+    # the trainer keeps its own floor: put_object gained the IfNoneMatch
+    # conditional-write parameter in 1.35.2 (verified against botocore's
+    # S3 service model — present in 1.35.2, absent in 1.35.1; boto3 1.35.2
+    # pins botocore>=1.35.2, so the boto3 floor carries the guarantee).
     "boto3>=1.35.2",
 ]
 
@@ -42,6 +44,10 @@ testpaths = ["tests"]
 
 [tool.uv]
 package = true
+
+[tool.uv.sources]
+# Workspace member (shared S4/MLflow/K8s clients).
+noka-common = { workspace = true }
 
 [tool.uv.build-backend]
 module-name = "noka_osft"

@@ -26,8 +26,7 @@ from pathlib import Path
 
 from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError
-
-from noka_osft.s4 import S4Settings, parse_s3_uri, s4_client
+from common.s4 import S4Settings, parse_s3_uri, s4_client
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +159,9 @@ def uploaded_checkpoint_uri(
     hours of GPU time with the old artifact kept and a green exit code.
     The trainer refuses up front instead.
     """
-    settings = settings or S4Settings.from_env()
+    # default_bucket="": unset S4_* env means "no checkpoint store", not
+    # the bootstrap jobs' DEFAULT_BUCKET guess (see common.s4.from_env).
+    settings = settings or S4Settings.from_env(default_bucket="")
     client = client or s4_client(settings)
     prefix = checkpoint_s3_prefix(base_model, checkpoint_name)
     if f"{prefix}/{COMPLETE_MARKER}" in _existing_keys(client, settings.bucket, prefix):
@@ -243,7 +244,7 @@ def upload_checkpoint(
     itself is written CONDITIONALLY (see ``_write_completion_marker``)
     so a concurrent same-name run cannot land silently.
     """
-    settings = settings or S4Settings.from_env()
+    settings = settings or S4Settings.from_env(default_bucket="")
     client = client or s4_client(settings)
     checkpoint_dir = Path(checkpoint_dir)
     # Only None falls back to the dir name: an explicit "" must reach
@@ -297,7 +298,7 @@ def download_checkpoint(
     refused. ``_existing_keys`` filters at slash boundaries, so a
     sibling checkpoint under a longer name never leaks in.
     """
-    settings = settings or S4Settings.from_env()
+    settings = settings or S4Settings.from_env(default_bucket="")
     client = client or s4_client(settings)
     bucket, prefix = parse_s3_uri(checkpoint_uri)
     prefix = prefix.rstrip("/")

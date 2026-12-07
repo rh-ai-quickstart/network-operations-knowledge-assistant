@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from bootstrap import checkpoint_sync
 from bootstrap.checkpoint_sync import CheckpointLineage
-from bootstrap.mlflow_registry import MlflowRegistryError
 from bootstrap.promote import main as promote_main
+from common.mlflow import MlflowRegistryError
 
 from tests.fake_s3 import FakeS3Client
 

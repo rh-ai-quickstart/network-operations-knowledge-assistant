@@ -4,10 +4,10 @@ import json
 
 import httpx
 import pytest
+from common.mlflow import MlflowEvalsClient, MlflowResultsError
 from evals import mlflow_log
-from evals.composite import RAGAS_METRICS
+from evals.composite import RAGAS_METRICS, gate_inputs_from_metrics
 from evals.mlflow_log import gate_metrics_from_files
-from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError, gate_inputs_from_metrics
 
 EXPERIMENT_ID = "7"
 RUN_ID = "run-42"

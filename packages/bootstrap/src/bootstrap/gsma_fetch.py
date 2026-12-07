@@ -23,9 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import requests
-from huggingface_hub import HfApi, hf_hub_download
-
-from bootstrap.s4 import (
+from common.s4 import (
     CORPUS_S3_PREFIX,
     S4Settings,
     bytes_md5_etag,
@@ -33,6 +31,7 @@ from bootstrap.s4 import (
     remote_etag,
     s4_client,
 )
+from huggingface_hub import HfApi, hf_hub_download
 
 logger = logging.getLogger(__name__)
 

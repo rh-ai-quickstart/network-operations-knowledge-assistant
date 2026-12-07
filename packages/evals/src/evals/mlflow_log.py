@@ -16,12 +16,14 @@ Metric names mirror what the read side matches: ``<task>/<acc-key>`` per
 lm-eval task, ``ragas/<metric>`` per RAGAS score, and ``judge/<metric>``
 per judge score (correctness, refusal, contrast). Auth is the same
 platform-MLflow kubernetes-auth protocol as the reader — see
-``evals.mlflow_results``.
+``common.mlflow``.
 """
 
 import argparse
 import json
 import sys
+
+from common.mlflow import MlflowEvalsClient, MlflowResultsError
 
 from evals.composite import (
     LM_EVAL_ACC_KEYS,
@@ -30,7 +32,6 @@ from evals.composite import (
     load_judge_scores,
     load_ragas_scores,
 )
-from evals.mlflow_results import MlflowEvalsClient, MlflowResultsError
 
 # lm-eval 0.4.x suffixes aggregation-only metrics with ",none" (e.g.
 # "acc,none"); the comma is invalid in an MLflow metric name.

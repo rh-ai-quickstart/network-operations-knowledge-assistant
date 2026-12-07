@@ -120,7 +120,7 @@ EVAL_JUDGE_SAMPLE_SEED ?= 0
 PIPELINES_NAME ?= noka-pipelines
 
 
-PY_PACKAGES := packages/api packages/bootstrap packages/evals packages/osft-trainer packages/pipeline
+PY_PACKAGES := packages/api packages/bootstrap packages/common packages/evals packages/osft-trainer packages/pipeline
 UI_PACKAGE := noka-ui
 # Application images built/pushed together (the chart references them all).
 APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-evals

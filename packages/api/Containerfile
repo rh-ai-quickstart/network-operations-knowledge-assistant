@@ -10,12 +10,18 @@ COPY --from=uv /uv /uvx /bin/
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 # Build context is the REPOSITORY ROOT: the uv workspace lock lives at the
-# root, so the workspace pyproject.toml + uv.lock and this member's
-# pyproject.toml are copied at their workspace-relative paths. --frozen
-# needs no other members' metadata.
+# root, so the workspace pyproject.toml + uv.lock, this member's
+# pyproject.toml, and the pyproject of noka-common (the shared
+# S4/MLflow/K8s clients this package depends on) are copied at their
+# workspace-relative paths. --frozen needs no other members' metadata.
 COPY pyproject.toml uv.lock ./
+COPY packages/common/pyproject.toml packages/common/pyproject.toml
 COPY packages/api/pyproject.toml packages/api/pyproject.toml
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --package noka-bff --no-install-project --no-dev
+# --no-install-package noka-common defers building the shared-clients
+# member to the second sync below, so this dependency layer stays keyed
+# on the lockfiles (+ member metadata) only.
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --package noka-bff --no-install-project --no-dev --no-install-package noka-common
+COPY packages/common/src packages/common/src
 COPY packages/api/src packages/api/src
 # --no-editable: bake a real wheel into site-packages; /app/src is not
 # copied to the runtime stage.

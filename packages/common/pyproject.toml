@@ -1,0 +1,35 @@
+[project]
+name = "noka-common"
+version = "0.1.0"
+description = "Shared S4 (S3-compatible), platform-MLflow, and Kubernetes clients for the NOC assistant packages"
+requires-python = ">=3.12"
+dependencies = [
+    # S4 client (s4.py). Floor 1.35.2: put_object gained the IfNoneMatch
+    # conditional-write parameter there (the trainer's checkpoint-store
+    # race guard uses it). boto3 1.35.2 pins botocore>=1.35.2, so the
+    # boto3 floor carries the guarantee.
+    "boto3>=1.35.2",
+    # MLflow tracking/results client (mlflow.py).
+    "httpx>=0.28",
+    # Kubernetes API client (k8s.py).
+    "requests>=2.32",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.10"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.uv]
+package = true
+
+[tool.uv.build-backend]
+module-name = "common"

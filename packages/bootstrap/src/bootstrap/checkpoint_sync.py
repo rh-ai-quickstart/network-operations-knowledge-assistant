@@ -25,10 +25,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from boto3.s3.transfer import TransferConfig
+from common.mlflow import find_model_version, register_model_version
+from common.s4 import S4Settings, ensure_bucket, s4_client
 
-from bootstrap.mlflow_registry import find_model_version, register_model_version
 from bootstrap.model_sync import COMPLETE_MARKER, ModelSyncError, upload_snapshot
-from bootstrap.s4 import S4Settings, ensure_bucket, s4_client
 
 logger = logging.getLogger(__name__)
 

@@ -36,6 +36,13 @@ import logging
 import os
 import time
 
+from common.s4 import (
+    CORPUS_S3_PREFIX,
+    DOCUMENTS_S3_PREFIX,
+    S4Settings,
+    s4_client,
+)
+
 from bootstrap.docling_parse import (
     DEFAULT_CHUNK_MAX_TOKENS,
     FT_DATASET_S3_KEY,
@@ -51,12 +58,6 @@ from bootstrap.docling_parse import (
     rag_chunks,
 )
 from bootstrap.ogx import OgxClient, OgxError
-from bootstrap.s4 import (
-    CORPUS_S3_PREFIX,
-    DOCUMENTS_S3_PREFIX,
-    S4Settings,
-    s4_client,
-)
 
 logger = logging.getLogger(__name__)
 

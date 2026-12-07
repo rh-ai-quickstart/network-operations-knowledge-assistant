@@ -6,6 +6,8 @@ requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28",
     "mlflow-skinny>=3.14,<4",
+    # Shared S4/MLflow/K8s clients (workspace member).
+    "noka-common",
 ]
 
 [project.scripts]
@@ -35,6 +37,10 @@ testpaths = ["tests"]
 
 [tool.uv]
 package = true
+
+[tool.uv.sources]
+# Workspace member (shared S4/MLflow/K8s clients).
+noka-common = { workspace = true }
 
 [tool.uv.build-backend]
 module-name = "evals"

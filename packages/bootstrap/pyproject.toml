@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "Fetch pre-built artifacts from S4 and upload the demo corpus (CPU-path bootstrap)"
 requires-python = ">=3.12"
 dependencies = [
-    "boto3>=1.35",
+    # Shared S4/MLflow/K8s clients (workspace member).
+    "noka-common",
     # Docling document model + Hierarchical/HybridChunker (docling_parse).
     "docling-core>=2.108.0",
     # DocumentConverter for non-markdown corpus formats (docling_parse):
@@ -69,7 +70,8 @@ testpaths = ["tests"]
 package = true
 
 [tool.uv.sources]
-# Workspace member (was a path source before the uv workspace merge).
+# Workspace members (were path sources before the uv workspace merge).
+noka-common = { workspace = true }
 noka-osft-trainer = { workspace = true }
 
 [tool.uv.build-backend]

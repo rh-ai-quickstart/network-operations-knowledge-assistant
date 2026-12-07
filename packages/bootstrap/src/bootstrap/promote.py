@@ -46,8 +46,9 @@ import json
 import sys
 from pathlib import Path
 
+from common.mlflow import MlflowRegistryError
+
 from bootstrap.checkpoint_sync import CheckpointGateError, CheckpointLineage, sync_checkpoint
-from bootstrap.mlflow_registry import MlflowRegistryError
 from bootstrap.model_sync import ModelSyncError
 
 

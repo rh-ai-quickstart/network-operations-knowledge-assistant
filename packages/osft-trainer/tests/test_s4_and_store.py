@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from botocore.exceptions import ClientError
+from common.s4 import S4Settings, parse_s3_uri
 from noka_osft.checkpoint_store import (
     COMPLETE_MARKER,
     CONDITIONAL_WRITE_UNSUPPORTED_CODES,
@@ -15,7 +16,6 @@ from noka_osft.checkpoint_store import (
     upload_checkpoint,
     uploaded_checkpoint_uri,
 )
-from noka_osft.s4 import S4Settings, parse_s3_uri
 from noka_osft.sources import read_train_data
 
 

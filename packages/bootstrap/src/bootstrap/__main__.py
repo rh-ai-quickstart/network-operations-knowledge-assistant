@@ -42,13 +42,14 @@ Commands:
 import logging
 import sys
 
+from common.s4 import DOCUMENTS_S3_PREFIX
+
 from bootstrap.artifacts import fetch_artifacts
 from bootstrap.checkpoint_sync import fetch_checkpoint
 from bootstrap.eval_endpoints import main as eval_endpoints_main
 from bootstrap.gsma_fetch import fetch_gsma
 from bootstrap.model_sync import sync_model
 from bootstrap.promote import main as promote_main
-from bootstrap.s4 import DOCUMENTS_S3_PREFIX
 from bootstrap.sdg_run import main as sdg_main
 from bootstrap.seed_corpus import seed_corpus
 from bootstrap.trainjob import main as trainjob_main

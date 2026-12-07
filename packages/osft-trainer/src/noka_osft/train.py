@@ -26,6 +26,8 @@ import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from common.s4 import S4Settings
+
 from noka_osft.checkpoint_store import (
     CheckpointUploadError,
     download_checkpoint,
@@ -33,7 +35,6 @@ from noka_osft.checkpoint_store import (
     uploaded_checkpoint_uri,
 )
 from noka_osft.config import TrainConfig
-from noka_osft.s4 import S4Settings
 from noka_osft.samples import ChatSample, parse_samples
 from noka_osft.sources import read_train_data
 
@@ -99,7 +100,9 @@ def preflight_upload(config: TrainConfig, settings: S4Settings) -> None:
 
 def run_training(config: TrainConfig) -> Path:
     """Train, merge, save; returns the checkpoint directory."""
-    settings = S4Settings.from_env()
+    # default_bucket="": an unset S4_BUCKET must read as unconfigured
+    # (the checkpoint store is optional), not fall back to a guessed bucket.
+    settings = S4Settings.from_env(default_bucket="")
     preflight_upload(config, settings)
 
     setup = _build_setup(config)

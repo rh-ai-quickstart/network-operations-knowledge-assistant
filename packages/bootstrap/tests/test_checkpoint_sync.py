@@ -12,9 +12,9 @@ from bootstrap.checkpoint_sync import (
     resolve_training_base,
     sync_checkpoint,
 )
-from bootstrap.mlflow_registry import MlflowRegistryError
 from bootstrap.model_sync import ModelSyncError
-from bootstrap.s4 import S4Settings
+from common.mlflow import MlflowRegistryError
+from common.s4 import S4Settings
 
 from tests.fake_s3 import FakeS3Client
 

@@ -45,8 +45,9 @@ import os
 import time
 from pathlib import Path
 
+from common.s4 import S4Settings, s4_client
+
 from bootstrap.docling_parse import FT_DATASET_S3_KEY
-from bootstrap.s4 import S4Settings, s4_client
 
 logger = logging.getLogger(__name__)
 

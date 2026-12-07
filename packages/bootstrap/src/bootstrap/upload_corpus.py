@@ -7,8 +7,7 @@ against the local MD5 before each put.
 import logging
 from pathlib import Path
 
-from bootstrap.docling_parse import INGESTED_EXTENSIONS
-from bootstrap.s4 import (
+from common.s4 import (
     CORPUS_S3_PREFIX,
     S4Settings,
     ensure_bucket,
@@ -16,6 +15,8 @@ from bootstrap.s4 import (
     remote_etag,
     s4_client,
 )
+
+from bootstrap.docling_parse import INGESTED_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 

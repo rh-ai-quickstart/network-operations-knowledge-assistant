@@ -4,15 +4,11 @@ import json
 import ssl
 from pathlib import Path
 
+import common.mlflow as mlflow_results
 import httpx
 import pytest
-from evals import mlflow_results
-from evals.composite import RAGAS_METRICS
-from evals.mlflow_results import (
-    MlflowEvalsClient,
-    MlflowResultsError,
-    gate_inputs_from_metrics,
-)
+from common.mlflow import MlflowEvalsClient, MlflowResultsError
+from evals.composite import RAGAS_METRICS, gate_inputs_from_metrics
 
 EXPERIMENT_ID = "7"
 BASE_URL = "https://mlflow.example.svc:8443/mlflow"

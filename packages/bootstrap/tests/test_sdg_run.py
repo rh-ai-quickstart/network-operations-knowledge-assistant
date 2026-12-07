@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 
 import pytest
-from bootstrap.s4 import S4Settings
 from bootstrap.sdg_run import (
     FLOW_NAMES,
     ICL_EXAMPLE,
@@ -21,6 +20,7 @@ from bootstrap.sdg_run import (
     reuse_dataset,
     run_sdg,
 )
+from common.s4 import S4Settings
 
 from tests.fake_s3 import ClientError, FakeS3Client
 

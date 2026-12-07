@@ -9,6 +9,9 @@ dependencies = [
     "httpx>=0.28",
     "pydantic>=2.10",
     "pydantic-settings>=2.7",
+    # Shared S4/MLflow/K8s clients (status probes use the platform
+    # MLflow static-prefix and S4 endpoint constants).
+    "noka-common",
 ]
 
 [dependency-groups]
@@ -33,3 +36,7 @@ testpaths = ["tests"]
 
 [tool.uv]
 package = true
+
+[tool.uv.sources]
+# Workspace member (shared S4/MLflow/K8s clients).
+noka-common = { workspace = true }

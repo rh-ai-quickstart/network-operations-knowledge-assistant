@@ -7,6 +7,7 @@
 members = [
     "packages/api",
     "packages/bootstrap",
+    "packages/common",
     "packages/evals",
     "packages/osft-trainer",
     "packages/pipeline",

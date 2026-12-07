@@ -27,13 +27,14 @@ import os
 from pathlib import Path
 from urllib.parse import urlparse
 
-from bootstrap.artifacts import download_url
-from bootstrap.mlflow_registry import (
+from common.mlflow import (
     find_model_version,
     register_model_version,
     resolve_model_version,
 )
-from bootstrap.s4 import S4Settings, ensure_bucket, remote_etag, s4_client
+from common.s4 import S4Settings, ensure_bucket, remote_etag, s4_client
+
+from bootstrap.artifacts import download_url
 
 logger = logging.getLogger(__name__)
 

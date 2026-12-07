@@ -218,7 +218,7 @@ spec:
               value: {{ .Values.mlflow.trackingUrl | quote }}
             - name: MLFLOW_WORKSPACE
               value: {{ .Release.Namespace | quote }}
-            # Per-connection CA (NOT SSL_CERT_FILE — see mlflow_registry.py).
+            # Per-connection CA (NOT SSL_CERT_FILE — see packages/common/src/common/mlflow.py).
             - name: MLFLOW_CA_FILE
               value: /etc/mlflow-ca/service-ca.crt
             # lm-eval pulls the GSMA/ot-lite dataset; the token is never

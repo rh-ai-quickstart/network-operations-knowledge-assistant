@@ -1,7 +1,7 @@
 """Kubernetes API client tests: URL shapes, apply/get/delete, failures (no cluster)."""
 
 import pytest
-from bootstrap.k8s import K8sClient, K8sError
+from common.k8s import K8sClient, K8sError
 
 from tests.fake_k8s import FakeK8sServer, patch_k8s
 

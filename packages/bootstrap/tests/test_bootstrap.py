@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-import bootstrap.mlflow_registry as mlflow_registry
+import common.mlflow as mlflow_registry
 import pytest
 from bootstrap.artifacts import (
     DEFAULT_ARTIFACTS,
@@ -10,9 +10,9 @@ from bootstrap.artifacts import (
     ArtifactError,
     fetch_artifacts,
 )
-from bootstrap.mlflow_registry import resolve_model_version
-from bootstrap.s4 import S4Settings
 from bootstrap.upload_corpus import corpus_files, upload_corpus
+from common.mlflow import resolve_model_version
+from common.s4 import S4Settings
 
 from tests.fake_s3 import FakeS3Client
 

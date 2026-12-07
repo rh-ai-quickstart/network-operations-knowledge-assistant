@@ -1,4 +1,11 @@
-"""S4 (S3-compatible) storage client and settings."""
+"""S4 (S3-compatible) storage client and settings.
+
+Single canonical client for every package: the bootstrap jobs (corpus
+upload, artifact fetch, checkpoint staging) and the OSFT trainer
+(checkpoint store) share it. The chart's ``noka.s4Env`` helper feeds
+both the same env contract (``S4_ENDPOINT`` / ``S4_ACCESS_KEY`` /
+``S4_SECRET_KEY`` / ``S4_BUCKET`` / ``S4_SECURE``).
+"""
 
 import hashlib
 import os
@@ -8,6 +15,9 @@ from pathlib import Path
 import boto3
 import botocore.client
 
+# In-cluster S4 service endpoint — the chart's ``noka.s4Env`` default and
+# the BFF status probe's default health URL.
+DEFAULT_S4_ENDPOINT = "http://s4:7480"
 DEFAULT_BUCKET = "network-operations-knowledge-assistant"
 # S3 key prefix shared by the corpus uploader (write) and the OGX
 # seeder (read).
@@ -16,6 +26,7 @@ CORPUS_S3_PREFIX = "corpus"
 # corpus, but populated by the operator instead of the bootstrap job.
 DOCUMENTS_S3_PREFIX = "documents"
 READ_CHUNK_BYTES = 1024 * 1024
+S3_SCHEME = "s3://"
 
 
 def bytes_md5_etag(content: bytes) -> str:
@@ -56,6 +67,14 @@ def remote_etag(client, bucket: str, key: str) -> str | None:
     return head.get("ETag")
 
 
+def parse_s3_uri(uri: str) -> tuple[str, str]:
+    rest = uri[len(S3_SCHEME) :]
+    bucket, _, key = rest.partition("/")
+    if not uri.startswith(S3_SCHEME) or not bucket or not key:
+        raise ValueError(f"expected s3://bucket/key, got {uri}")
+    return bucket, key
+
+
 @dataclass(frozen=True)
 class S4Settings:
     endpoint: str
@@ -65,14 +84,26 @@ class S4Settings:
     secure: bool
 
     @classmethod
-    def from_env(cls) -> "S4Settings":
+    def from_env(cls, default_bucket: str = DEFAULT_BUCKET) -> "S4Settings":
+        """Settings from the S4_* env contract.
+
+        ``default_bucket`` is the bucket when S4_BUCKET is unset: the
+        bootstrap jobs pass the quickstart's DEFAULT_BUCKET; the trainer
+        passes "" so an unset S4_BUCKET reads as unconfigured (its
+        checkpoint store is optional and must not fall back to a
+        guessed bucket).
+        """
         return cls(
             endpoint=os.environ.get("S4_ENDPOINT", ""),
             access_key=os.environ.get("S4_ACCESS_KEY", ""),
             secret_key=os.environ.get("S4_SECRET_KEY", ""),
-            bucket=os.environ.get("S4_BUCKET", DEFAULT_BUCKET),
+            bucket=os.environ.get("S4_BUCKET", default_bucket),
             secure=os.environ.get("S4_SECURE", "true").lower() == "true",
         )
+
+    def configured(self) -> bool:
+        """True when enough env was set to talk to S4 at all."""
+        return bool(self.endpoint and self.access_key and self.secret_key and self.bucket)
 
 
 def s4_client(settings: S4Settings):

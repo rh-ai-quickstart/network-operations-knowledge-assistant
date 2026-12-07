@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 from bootstrap import model_sync
-from bootstrap.mlflow_registry import MlflowRegistryError
 from bootstrap.model_sync import (
     ModelSyncError,
     download_snapshot,
     sync_model,
     sync_single_file_model,
 )
-from bootstrap.s4 import S4Settings
+from common.mlflow import MlflowRegistryError
+from common.s4 import S4Settings
 
 from tests.fake_s3 import FakeS3Client
 

@@ -1,6 +1,6 @@
 """In-memory Kubernetes API double for unit tests.
 
-``patch_k8s`` swaps ``bootstrap.k8s.requests`` for a transport whose
+``patch_k8s`` swaps ``common.k8s.requests`` for a transport whose
 Session answers from a ``FakeK8sServer`` holding plain object dicts —
 the same requests-shaped surface (Request.prepare / Session.send /
 Response.json) the real client uses, so tests exercise apply/get/delete
@@ -10,7 +10,7 @@ end to end without a cluster.
 import json
 import types
 
-import bootstrap.k8s
+import common.k8s
 
 
 class FakeRequest:
@@ -106,21 +106,21 @@ class FakeK8sServer:
         path = url.split("?")[0].rstrip("/")
         segments = path.split("/")
         plural, name = segments[-2], segments[-1]
-        for kind, (_group, _version, kind_plural) in bootstrap.k8s.KIND_API.items():
+        for kind, (_group, _version, kind_plural) in common.k8s.KIND_API.items():
             if kind_plural == plural:
                 return kind, name
         return plural, name
 
 
 def patch_k8s(monkeypatch, server: FakeK8sServer) -> None:
-    """Point bootstrap.k8s's requests at ``server`` for this test."""
+    """Point common.k8s's requests at ``server`` for this test."""
     fake_requests = types.SimpleNamespace(
         RequestException=FakeTransportError,
         Request=FakeRequest,
         Session=lambda: FakeSession(server),
     )
-    monkeypatch.setattr(bootstrap.k8s, "requests", fake_requests)
-    monkeypatch.setattr(bootstrap.k8s, "_read_file", lambda path: "")
+    monkeypatch.setattr(common.k8s, "requests", fake_requests)
+    monkeypatch.setattr(common.k8s, "_read_file", lambda path: "")
     monkeypatch.setenv("K8S_API_URL", f"https://{server.namespace}-api.example")
     monkeypatch.setenv("K8S_TOKEN", "test-token")
     monkeypatch.setenv("K8S_NAMESPACE", server.namespace)
