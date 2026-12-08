@@ -42,9 +42,7 @@ function stubFetchWithStoredSession() {
           {
             role: "assistant",
             content: "stored answer",
-            citations: [
-              { file_id: "f1", filename: "bgp-flap-recovery.md", quote: "stored quote" },
-            ],
+            citations: [{ file_id: "f1", filename: "bgp-flap-recovery.md", quote: "stored quote" }],
           },
         ],
       })
@@ -104,9 +102,7 @@ describe("useChat stream aborts", () => {
       {
         role: "assistant",
         content: "stored answer",
-        citations: [
-          { file_id: "f1", filename: "bgp-flap-recovery.md", quote: "stored quote" },
-        ],
+        citations: [{ file_id: "f1", filename: "bgp-flap-recovery.md", quote: "stored quote" }],
       },
     ])
   })
@@ -121,5 +117,94 @@ describe("useChat stream aborts", () => {
     await act(async () => {
       await sendPromise
     })
+  })
+})
+
+describe("useChat session loading", () => {
+  /** A response promise the test resolves on demand, simulating a slow API. */
+  function deferredResponse() {
+    let resolve!: (response: Response) => void
+    const promise = new Promise<Response>((settle) => {
+      resolve = settle
+    })
+    return { promise, resolve }
+  }
+
+  it("discards the stale response when sessions are switched rapidly", async () => {
+    const slow = deferredResponse()
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith("/api/sessions/slow")) return slow.promise
+        if (url.endsWith("/api/sessions/fast")) {
+          return jsonResponse({
+            session_id: "fast",
+            messages: [{ role: "user", content: "fast question" }],
+          })
+        }
+        throw new Error(`unexpected fetch: ${url}`)
+      }),
+    )
+    const rendered = renderHook(() => useChat())
+
+    // Click slow, then fast before slow's response arrives: the fast
+    // response must win and the late slow response must be discarded.
+    let slowLoad!: Promise<void>
+    let fastLoad!: Promise<void>
+    act(() => {
+      slowLoad = rendered.result.current.loadSession("slow")
+      fastLoad = rendered.result.current.loadSession("fast")
+    })
+    await act(async () => {
+      await fastLoad
+    })
+    await act(async () => {
+      slow.resolve(
+        jsonResponse({
+          session_id: "slow",
+          messages: [{ role: "user", content: "slow question" }],
+        }),
+      )
+      await slowLoad
+    })
+
+    expect(rendered.result.current.activeSessionId).toBe("fast")
+    expect(rendered.result.current.messages).toEqual([
+      { role: "user", content: "fast question", citations: [] },
+    ])
+  })
+
+  it("discards a session load that resolves after startNewChat", async () => {
+    const slow = deferredResponse()
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith("/api/sessions/slow")) return slow.promise
+        throw new Error(`unexpected fetch: ${url}`)
+      }),
+    )
+    const rendered = renderHook(() => useChat())
+
+    let slowLoad!: Promise<void>
+    act(() => {
+      slowLoad = rendered.result.current.loadSession("slow")
+    })
+    act(() => {
+      rendered.result.current.startNewChat()
+    })
+    await act(async () => {
+      slow.resolve(
+        jsonResponse({
+          session_id: "slow",
+          messages: [{ role: "user", content: "slow question" }],
+        }),
+      )
+      await slowLoad
+    })
+
+    expect(rendered.result.current.activeSessionId).toBeNull()
+    expect(rendered.result.current.messages).toEqual([])
   })
 })

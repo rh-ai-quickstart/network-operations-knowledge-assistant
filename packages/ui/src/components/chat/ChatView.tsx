@@ -25,6 +25,7 @@ import { useReadiness } from "../../hooks/useReadiness"
 import { useSessions } from "../../hooks/useSessions"
 import { SignalTrace } from "../SignalTrace"
 import { Citations } from "./Citations"
+import { reindexCitationAnchors } from "./citationNumbering"
 
 const CHATBOT_DISPLAY_MODE = ChatbotDisplayMode.embedded
 
@@ -103,7 +104,11 @@ export function ChatView() {
         <Message
           key={index}
           role={message.role === "user" ? "user" : "bot"}
-          content={message.content}
+          content={
+            message.role === "assistant" && message.citations.length > 0
+              ? reindexCitationAnchors(message.content, message.citations)
+              : message.content
+          }
           isLoading={
             streaming &&
             message.role === "assistant" &&
@@ -144,7 +149,10 @@ export function ChatView() {
             <ChatbotHeaderMain>
               {/* The masthead already carries the product name in embedded
                   mode; only fullscreen/docked views need the header title. */}
-              <ChatbotHeaderTitle showOnFullScreen="NOC Knowledge Assistant" showOnDocked="NOC Knowledge Assistant" />
+              <ChatbotHeaderTitle
+                showOnFullScreen="NOC Knowledge Assistant"
+                showOnDocked="NOC Knowledge Assistant"
+              />
             </ChatbotHeaderMain>
             <ChatbotHeaderActions>
               <Label
@@ -154,7 +162,10 @@ export function ChatView() {
               >
                 {backendLabel}
               </Label>
-              <ChatbotHeaderNewChatButton onClick={startNewChat} tooltipContent="Start a new chat" />
+              <ChatbotHeaderNewChatButton
+                onClick={startNewChat}
+                tooltipContent="Start a new chat"
+              />
               <ChatbotHeaderMenu
                 onMenuToggle={() => setIsHistoryOpen(!isHistoryOpen)}
                 tooltipContent="Conversation history"
@@ -168,9 +179,7 @@ export function ChatView() {
                 title="Degraded mode"
               >{`Unavailable: ${(lastDeps.unavailable ?? ["unknown"]).join(", ")}. Answers may be fallback replies.`}</ChatbotAlert>
             ) : null}
-            {error ? (
-              <ChatbotAlert variant="danger" title={error} className="chat-error" />
-            ) : null}
+            {error ? <ChatbotAlert variant="danger" title={error} className="chat-error" /> : null}
             <MessageBox
               aria-label="Message history"
               announcement={streaming ? "Assistant is responding" : undefined}

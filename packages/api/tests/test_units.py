@@ -250,3 +250,20 @@ def test_session_store_caps_history_and_evicts_oldest():
         store.append(third, {"role": "user", "content": f"m{index}"})
     history = store.history(third)
     assert [m["content"] for m in history] == ["m2", "m3", "m4"]
+
+
+def test_citation_schema_defaults_score_to_none():
+    from noka_bff.schemas.chat import Citation
+
+    citation = Citation(file_id="file-1", filename="bgp.md", quote="quote A")
+
+    assert citation.score is None
+
+
+def test_citation_schema_carries_relevance_score():
+    from noka_bff.schemas.chat import Citation
+
+    citation = Citation(file_id="file-1", quote="quote A", score=0.87)
+
+    assert citation.score == 0.87
+    assert Citation.model_validate(citation.model_dump()).score == 0.87

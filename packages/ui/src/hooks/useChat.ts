@@ -1,11 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import {
-  fetchSession,
-  streamChat,
-  type ChatEvent,
-  type Citation,
-  type Deps,
-} from "../services/api"
+import { fetchSession, streamChat, type ChatEvent, type Citation, type Deps } from "../services/api"
 
 export interface ChatMessage {
   role: "user" | "assistant"
@@ -38,6 +32,11 @@ export function useChat() {
   const flushHandleRef = useRef<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const streamingRef = useRef(false)
+  // Monotonic token for "who owns the message list next". Each user action
+  // that replaces the messages (loadSession, startNewChat, send) bumps it;
+  // a session load that resolves after a newer action is stale and must be
+  // discarded — last click wins.
+  const loadSeqRef = useRef(0)
 
   const flushMessages = useCallback(() => {
     flushHandleRef.current = null
@@ -85,6 +84,9 @@ export function useChat() {
       // (e.g. a suggested prompt clicked mid-answer) would interleave two
       // streams into one message list.
       if (!message || streamingRef.current) return
+      // Invalidate any session load still in flight: it must not splice
+      // its stored history over the exchange this send starts.
+      loadSeqRef.current += 1
       streamingRef.current = true
       setError(null)
       setStreaming(true)
@@ -147,6 +149,9 @@ export function useChat() {
 
   const startNewChat = useCallback(() => {
     abortActiveStream()
+    // A session load that resolves after this reset would repopulate the
+    // just-cleared chat; invalidate it.
+    loadSeqRef.current += 1
     sessionIdRef.current = null
     setActiveSessionId(null)
     setError(null)
@@ -157,8 +162,12 @@ export function useChat() {
   const loadSession = useCallback(
     async (sessionId: string) => {
       abortActiveStream()
+      const seq = ++loadSeqRef.current
       try {
         const session = await fetchSession(sessionId)
+        // A newer loadSession/startNewChat/send won the race: this response
+        // is stale and would render the wrong session's messages.
+        if (seq !== loadSeqRef.current) return
         sessionIdRef.current = sessionId
         setActiveSessionId(sessionId)
         setError(null)
@@ -171,6 +180,7 @@ export function useChat() {
           })),
         )
       } catch {
+        if (seq !== loadSeqRef.current) return
         setError(CHAT_ERROR_MESSAGE)
       }
     },

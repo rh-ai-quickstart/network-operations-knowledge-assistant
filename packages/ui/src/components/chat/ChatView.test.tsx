@@ -120,6 +120,46 @@ describe("ChatView", () => {
     await waitFor(() => expect(screen.getByText("check the link")).toBeVisible())
   })
 
+  it("re-indexes inline citation anchors to match the numbered cards", async () => {
+    // One file cited with two quotes plus a second file: the BFF numbers
+    // inline anchors per file ([1]=file-a, [2]=file-b) while the cards are
+    // numbered per (file_id, quote) — 1, 2, 3. The rendered anchor for
+    // file-b must read [3], pointing at card 3.
+    vi.stubGlobal(
+      "fetch",
+      stubFetch([
+        { type: "session", session_id: "s1" },
+        { type: "delta", text: "Check [1] first and [2] for transport." },
+        {
+          type: "citations",
+          citations: [
+            { file_id: "file-a", filename: "bgp-flap-recovery.md", quote: "quote A1", score: 0.9 },
+            { file_id: "file-a", filename: "bgp-flap-recovery.md", quote: "quote A2", score: 0.8 },
+            { file_id: "file-b", filename: "amf-registration.md", quote: "quote B1", score: 0.7 },
+          ],
+        },
+        { type: "done", model: "gpt-oss-20b", deps: { status: "ok" } },
+      ]),
+    )
+    renderChatView()
+
+    const user = userEvent.setup()
+    await user.type(screen.getByLabelText(MESSAGE_PLACEHOLDER), "BGP session is flapping")
+    await user.click(screen.getByRole("button", { name: "Send" }))
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          (_, element) =>
+            element?.tagName === "P" &&
+            element.textContent === "Check [1] first and [3] for transport.",
+        ),
+      ).toBeInTheDocument(),
+    )
+    // Three cards, numbered per (file_id, quote).
+    expect(screen.getAllByText(/relevance /)).toHaveLength(3)
+  })
+
   it("shows a degraded alert when the done event carries degraded deps", async () => {
     vi.stubGlobal(
       "fetch",

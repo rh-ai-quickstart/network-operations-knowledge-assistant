@@ -237,11 +237,24 @@
   border: 1px solid var(--noka-signal);
   border-radius: 50%;
   color: var(--noka-signal);
-  font: 500 0.75rem/1 "Red Hat Mono", ui-monospace, monospace;
+  font:
+    500 0.75rem/1 "Red Hat Mono",
+    ui-monospace,
+    monospace;
 }
 
 .citation-filename {
   word-break: break-word;
+}
+
+/* Relevance score badge, right-aligned after the expander in the header. */
+.citation-score {
+  flex: none;
+  align-self: center;
+  font:
+    500 0.6875rem/1 "Red Hat Mono",
+    ui-monospace,
+    monospace;
 }
 
 /* -------------------------------------------------------- services */

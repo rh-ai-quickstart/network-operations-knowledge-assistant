@@ -38,6 +38,7 @@ const NODES: DiagramNode[] = [
   { id: "seed", label: "Seed job", sublabel: "chunk + embed", x: 340, y: 190 },
   { id: "guardrails", label: "Guardrails", sublabel: "fail-closed checks", x: 340, y: 126 },
   { id: "vector-store", label: "pgvector", sublabel: "vector store", x: 520, y: 190 },
+  { id: "mlflow", label: "MLflow", sublabel: "model registry", x: 700, y: 190 },
 ]
 
 const EDGES: DiagramEdge[] = [
@@ -62,6 +63,13 @@ const EDGES: DiagramEdge[] = [
     label: "moderate when enabled",
     path: "M 405 92 L 405 126",
     labelAt: { x: 413, y: 112, anchor: "start" },
+  },
+  {
+    from: "mlflow",
+    to: "model",
+    label: "checkpoint",
+    path: "M 765 190 L 765 92",
+    labelAt: { x: 773, y: 145, anchor: "start" },
   },
 ]
 
@@ -88,8 +96,9 @@ function center(node: DiagramNode) {
 
 /**
  * Static architecture/workflow map with live status coloring: the query
- * path (user → UI → BFF → OGX → model), retrieval (OGX → pgvector), and
- * the ingestion path (S4 → seed job → OGX). Node, edge, and status colors
+ * path (user → UI → BFF → OGX → model), retrieval (OGX → pgvector), the
+ * ingestion path (S4 → seed job → OGX), and the fine-tuned checkpoint
+ * registered in MLflow for the model server. Node, edge, and status colors
  * come from the --noka-diagram-* CSS variables, so the diagram follows
  * the app theme.
  */
@@ -107,7 +116,7 @@ export function WorkflowDiagram({ statuses }: { statuses: Record<string, Service
         viewBox="0 0 860 280"
         className="workflow-diagram"
         role="img"
-        aria-label="Architecture workflow: NOC engineer chats through the UI and BFF to OGX, which retrieves from pgvector and generates with the model server; the S4 seed job ingests the corpus into OGX. When Guardrails is enabled, the BFF releases only approved content."
+        aria-label="Architecture workflow: NOC engineer chats through the UI and BFF to OGX, which retrieves from pgvector and generates with the model server; the S4 seed job ingests the corpus into OGX. MLflow registers the fine-tuned checkpoint that the model server runs. When Guardrails is enabled, the BFF releases only approved content."
       >
         <defs>
           <marker

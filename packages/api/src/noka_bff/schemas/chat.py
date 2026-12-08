@@ -12,6 +12,7 @@ class Citation(BaseModel):
     file_id: str = ""
     filename: str | None = None
     quote: str | None = None
+    score: float | None = None
 
 
 class RetrieveRequest(BaseModel):
