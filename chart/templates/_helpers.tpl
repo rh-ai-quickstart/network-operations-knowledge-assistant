@@ -49,7 +49,12 @@ true
       key mismatch at render time; an id != serving.modelId passes
       render and surfaces later as a runtime vLLM 404. */}}
 {{- define "noka.modelName" -}}
-{{- base .Values.serving.modelId | lower -}}
+{{- $name := base .Values.serving.modelId | lower -}}
+{{- if eq .Values.serving.device "cpu-dev" -}}
+{{- $name -}}
+{{- else -}}
+{{- $name | replace "." "-" -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "noka.kserveDeploymentMode" -}}

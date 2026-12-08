@@ -256,7 +256,7 @@ def apply_gpu_taint(values: dict, key: str) -> None:
     """Add a discovered or explicit GPU taint to workloads using the profile."""
     if not key:
         return
-    model = values["serving"]["modelId"].rsplit("/", 1)[-1].lower()
+    model = model_dns_name(values["serving"]["modelId"])
     workloads = (
         values["llm-service"]["models"][model],
         values["osft"],
@@ -276,7 +276,7 @@ def configure_gpu(values: dict, env: dict[str, str], profile: str) -> None:
         selector = {GPU_PRODUCT_LABEL: product}
         values["serving"]["promotedNodeSelector"] = selector.copy()
         values["osft"]["nodeSelector"] = selector.copy()
-        values["llm-service"]["models"][values["serving"]["modelId"].rsplit("/", 1)[-1].lower()][
+        values["llm-service"]["models"][model_dns_name(values["serving"]["modelId"])][
             "nodeSelector"
         ] = selector.copy()
         values["sdg"]["teacher"]["nodeSelector"] = selector.copy()
@@ -284,6 +284,10 @@ def configure_gpu(values: dict, env: dict[str, str], profile: str) -> None:
     values["osft"]["numNodes"] = integer(env, "OSFT_NUM_NODES", 1)
     apply_gpu_taint(values, GPU_TAINT_KEY)
     apply_gpu_taint(values, env.get("GPU_TAINT_KEY", ""))
+
+
+def model_dns_name(model_id: str) -> str:
+    return model_id.rsplit("/", 1)[-1].lower().replace(".", "-")
 
 
 def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: str) -> None:
@@ -294,7 +298,9 @@ def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: st
         part in {".", ".."} for part in student.split("/")
     ):
         raise ValueError("STUDENT_MODEL must be a Hugging Face repository ID")
-    model_name = student.rsplit("/", 1)[-1].lower()
+    model_name = (
+        model_dns_name(student) if mode in {"cpu", "gpu"} else student.rsplit("/", 1)[-1].lower()
+    )
     if mode in {"cpu", "gpu"} and (len(model_name) > 48 or not K8S_NAME.fullmatch(model_name)):
         raise ValueError("STUDENT_MODEL's short name must be a DNS label up to 48 characters")
     models = values["llm-service"]["models"]
@@ -462,7 +468,7 @@ def _configure_eval_gpu_storage(values: dict, env: dict[str, str]) -> None:
     candidate = _typed(env, "EVAL_CANDIDATE_GPU_STORAGE", STORAGE_QUANTITY)
     if not (base or candidate):
         return
-    model = values["serving"]["modelId"].rsplit("/", 1)[-1].lower()
+    model = model_dns_name(values["serving"]["modelId"])
     base_resources = values["llm-service"]["models"][model]["resources"]
     candidate_resources = deep_merge(base_resources, {})
     for scope in ("requests", "limits"):
@@ -489,7 +495,7 @@ def validate_comparison_profile(values: dict) -> None:
     required.update(
         {option: pipeline["evalImages"].get(key) for key, option in EVAL_IMAGES.items()}
     )
-    model = values["serving"]["modelId"].rsplit("/", 1)[-1].lower()
+    model = model_dns_name(values["serving"]["modelId"])
     base = values["llm-service"]["models"][model]["resources"]
     required["EVAL_BASE_GPU_STORAGE"] = base.get("requests", {}).get("ephemeral-storage")
     if missing := [option for option, value in required.items() if not value]:

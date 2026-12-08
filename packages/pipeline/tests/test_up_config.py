@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 import yaml
 from noka_cli.config import new_secret, resolve
+from noka_pipeline.compile import config_from_values
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -65,6 +66,14 @@ SERVING_CHECKPOINT_URI=s3://noka-artifacts/models/openai/gpt-oss-20b/osft/previo
             tmp_path,
             "SERVING_DEVICE=gpu\nSERVING_CHECKPOINT_URI=s3://noka-artifacts/models/wrong/osft/old\n",
         )
+
+
+def test_dotted_student_name_keeps_model_id_and_uses_dns_label(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nSTUDENT_MODEL=Qwen/Qwen3-1.7B\n")
+    values = config.values
+    assert values["llm-service"]["models"]["qwen3-1-7b"]["id"] == "Qwen/Qwen3-1.7B"
+    assert values["ogx-ai"]["models"]["noka-llm"]["url"] == "http://qwen3-1-7b-vllm:80/v1"
+    assert config_from_values(values).base_model == "Qwen/Qwen3-1.7B"
 
 
 @pytest.mark.parametrize(

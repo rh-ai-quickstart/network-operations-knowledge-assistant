@@ -5,7 +5,7 @@ from collections import Counter
 from urllib.error import URLError
 
 from .cluster import Cluster, UpError, healthy, request, wait_for
-from .config import Config, apply_gpu_taint
+from .config import Config, apply_gpu_taint, model_dns_name
 from .release import service_name
 
 PREDICTOR_TIMEOUT = 30 * 60
@@ -169,7 +169,7 @@ def wait_moderation(cluster: Cluster, values: dict, release: str) -> None:
 
 
 def predictor_name(values: dict) -> str:
-    return values["serving"]["modelId"].rsplit("/", 1)[-1].lower()
+    return model_dns_name(values["serving"]["modelId"])
 
 
 def _target_pods(cluster: Cluster, service: str) -> list[dict]:
