@@ -19,7 +19,7 @@ means nothing was staged or registered).
 | `verify-candidate` | `noka-bootstrap` | Verifies the staged checkpoint artifact (manifest and SHA-256) before any GPU serving leg starts |
 | `serve-base` → `collect base` | `noka-bootstrap` / `noka-evals` | Stands up the run's private base-model predictor (vLLM) and collects the base leg's responses |
 | `serve OSFT` → `collect osft` | `noka-bootstrap` / `noka-evals` | Same for the OSFT candidate, after the base leg's stack is torn down |
-| `serve and seed OSFT+RAG` → `collect osft-rag` | `noka-bootstrap` / `noka-evals` | Stands up the candidate predictor plus a private RAG stack (OGX + pgvector, seeded from the frozen corpus) and collects the RAG leg |
+| `serve and seed OSFT+RAG` → `collect osft-rag` | `noka-bootstrap` / `noka-evals` | Reuses the still-running OSFT candidate predictor and adds a private RAG stack (OGX + pgvector + BFF, seeded from the frozen corpus), then collects the RAG leg |
 | `eval-score` | `noka-evals` | Scores all three legs: LLM-judge correctness/refusal/contrast, telecom MCQ benchmarks (base vs OSFT), RAGAS on the OSFT+RAG leg |
 | `eval-gate` | `noka-evals` | Applies the comparison gate (`evals.gate_publish`) and publishes the run-scoped `gate.json` receipt; the verdict routes the run |
 | `promote` | `noka-bootstrap` | Only on a passed gate: stages the checkpoint from the raw S4 prefix to the gated `models/` prefix and registers it in the platform MLflow registry (with parent-checkpoint lineage) |
@@ -27,10 +27,12 @@ means nothing was staged or registered).
 | `eval-endpoints-down` | `noka-bootstrap` | Exit handler: deletes the per-run endpoints (trainer, predictors, RAG stack) whether the run succeeds, fails, or is killed — a leaked eval InferenceService would hold GPU capacity |
 
 The three evaluation legs run sequentially against private per-run
-serving stacks, not the deployed chatbot: each leg's predictor is torn
-down before the next starts (one GPU's worth of capacity at a time), and
-the scorer asserts the base and candidate legs really hit different
-predictors. Caching is disabled on every step: a cache-hit teardown
+serving stacks, not the deployed chatbot: the base predictor is torn
+down before the candidate starts, and the RAG leg reuses the candidate's
+predictor (adding only the private RAG stack) — two predictors per run,
+one GPU's worth of serving capacity at a time. The scorer asserts the
+base and candidate legs really hit different predictors. Caching is
+disabled on every step: a cache-hit teardown
 would skip the delete, and a cache-hit eval would score a stale
 checkpoint.
 
@@ -53,10 +55,12 @@ corpus manifest pair (`corpus_manifest_uri` / `corpus_manifest_sha256`).
 
 `make up` (the `noka_cli` entry point) resolves the same knobs from
 `.env` — see `.env.example` for the full list (`EVAL_*`, `SDG_*`,
-`OSFT_*`, `TEACHER_*`). The judge leg defaults to self-judging (the
-model under evaluation grades its own answers against the rubric) when
-`EVAL_JUDGE_URL` is unset; an independent judge endpoint is recommended
-for real runs.
+`OSFT_*`, `TEACHER_*`). Pipeline runs **require** an independent judge
+endpoint: `EVAL_JUDGE_URL`, `EVAL_JUDGE_MODEL`, and `EVAL_JUDGE_REVISION`
+must all be set, and the judge model must differ from the student. (The
+self-judging fallback — the model under evaluation grading its own
+answers — exists only in the standalone evals CLI/Job path, not in the
+pipeline.)
 
 **Evaluation quality profile.** `EVAL_QUALITY_PROFILE` selects the
 gate's rubric version: `strict` (default, `noka-three-way-v1`) applies
@@ -80,8 +84,11 @@ make pipeline-run [PIPELINE_PARAMS="--param epochs=5 --param learning_rate=5e-5"
 ```
 
 Deploying the pipeline itself is the chart's job: `pipelines.enabled`
-deploys the DSPA, renders the compiled CRs, and the run-pod RBAC
-(`pipeline-runner-<pipelines.name>-noka-steps` service account). The
+deploys the DSPA, renders the compiled CRs, and the run-pod RBAC. The
+run pods use the DSPO-created `pipeline-runner-<pipelines.name>`
+ServiceAccount; the chart's `pipeline-runner-<pipelines.name>-noka-steps`
+Role/RoleBinding grants that ServiceAccount the extra permissions the
+steps need. The
 CRs land in whatever namespace the release targets (`make deploy
 NAMESPACE=<ns>`, default `noka`) — the manifest is namespace-agnostic
 and needs no per-namespace recompile (see

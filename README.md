@@ -171,7 +171,7 @@ make up
 
 `make preflight` validates the selected deployment profile and the cluster's capabilities; `make up` reconciles the Helm release, waits for verified serving, seeds and verifies the corpus, and prints the chatbot URL (see [Deploy with `make up`](#deploy-with-make-up) for the per-profile details). The first install downloads model weights and seeds the corpus, so allow up to 30 minutes. If you built and pushed your own images in step 2, put the same registry and tag in `.env` (`IMAGE_REGISTRY`, `IMAGE_TAG`) so `make up` deploys them.
 
-The lower-level `make deploy` target (a direct `helm upgrade --install` that creates the namespace if needed, pulls subchart dependencies, and waits for post-install jobs) remains available for scripted or standalone use — with one caveat: on the GPU profile the chart keeps the chatbot UI and BFF scaled to zero until a promoted checkpoint URI is pinned, so `make deploy SERVING_DEVICE=gpu` alone does not bring up the chatbot and `make verify-deploy` fails against it. Use `make up`, which applies the profile (on GPU it pins `SERVING_CHECKPOINT_URI` or runs the training pipeline) before starting the chatbot.
+The lower-level `make deploy` target (a direct `helm upgrade --install` that creates the namespace if needed, pulls subchart dependencies, and waits for post-install jobs) remains available for scripted or standalone use — with one caveat: the chart's `serving.requirePromotedCheckpoint` value defaults to `true` and `make deploy` never overrides it, so on **any** profile a bare `make deploy` keeps the chatbot UI and BFF scaled to zero until a promoted checkpoint URI is pinned (`SERVING_CHECKPOINT_URI`) or the requirement is relaxed (`--set serving.requirePromotedCheckpoint=false`); until then `make verify-deploy` fails against it. Use `make up`, which applies the profile before starting the chatbot (on GPU it pins `SERVING_CHECKPOINT_URI` or runs the training pipeline; on CPU it sets `serving.requirePromotedCheckpoint=false`).
 
 #### Model
 
@@ -207,7 +207,7 @@ Keep the Helm setting in your gitignored `.env` to apply it on subsequent deploy
 
 ### Validating the deployment
 
-`make up` already verifies the deployment it reconciles: it waits for verified serving, sends an end-to-end chat request, and prints the chatbot URL. The standalone smoke test below applies to `make deploy` runs (CPU profiles, or GPU with a pinned `SERVING_CHECKPOINT_URI` — on a bare GPU deploy the chatbot workloads are scaled to zero and the check fails by design):
+`make up` already verifies the deployment it reconciles: it waits for verified serving, sends an end-to-end chat request, and prints the chatbot URL. The standalone smoke test below applies to `make deploy` runs where the chatbot is actually running — a pinned `SERVING_CHECKPOINT_URI` or `serving.requirePromotedCheckpoint=false` (see the `make deploy` caveat above; on a bare deploy the chatbot workloads are scaled to zero and the check fails by design):
 
 1. Run the post-install smoke test:
 
