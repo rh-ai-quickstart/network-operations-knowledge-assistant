@@ -177,6 +177,17 @@ sdg:
   # TEACHER_MODEL the SDG job generates against — one value so they cannot
   # drift.
   teacherModel: openai/gpt-oss-120b
+  # -- Teacher request context and per-SDG-execution token budget. Zero disables each limit.
+  teacherContextTokens: 0
+  teacherTokenBudget: 0
+  # -- Generate all four example types in one request per seed chunk.
+  compactTeacher: false
+  compactTeacherMaxCompletionTokens: 3072
+  # -- Empty uses the model-specific default.
+  compactTeacherReasoningEffort: ""
+  compactTeacherResponseFormat: json_schema
+  # -- Additional instructions. The output schema and evidence rules still apply.
+  compactTeacherInstructions: ""
   # -- How long the job waits for the teacher to pass /models (the teacher
   # downloads weights first); matches the teacher's 60-min startupProbe.
   waitSeconds: "3600"

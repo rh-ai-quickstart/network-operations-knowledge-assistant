@@ -302,6 +302,19 @@ def config_from_values(values: dict) -> PipelineConfig:
         teacher_model=values["sdg"]["teacherModel"],
         teacher_key_secret=values["sdg"].get("teacherSecret", ""),
         sdg_wait_seconds=str(values["sdg"]["waitSeconds"]),
+        teacher_context_tokens=values["sdg"].get("teacherContextTokens", 0),
+        teacher_token_budget=values["sdg"].get("teacherTokenBudget", 0),
+        compact_teacher=values["sdg"].get("compactTeacher", False),
+        compact_teacher_options={
+            name: str(values["sdg"][key])
+            for name, key in (
+                ("SDG_COMPACT_MAX_COMPLETION_TOKENS", "compactTeacherMaxCompletionTokens"),
+                ("SDG_COMPACT_REASONING_EFFORT", "compactTeacherReasoningEffort"),
+                ("SDG_COMPACT_RESPONSE_FORMAT", "compactTeacherResponseFormat"),
+                ("SDG_COMPACT_INSTRUCTIONS", "compactTeacherInstructions"),
+            )
+            if key in values["sdg"]
+        },
         sdg_max_completions=values["pipelines"].get("sdgMaxCompletionsPerPrompt", 0),
         trainer_resources=values["osft"]["resources"],
         vllm_args=_without_download_dir(serving_model.get("args") or []),

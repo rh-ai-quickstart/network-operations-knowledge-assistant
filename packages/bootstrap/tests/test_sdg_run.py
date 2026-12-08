@@ -615,10 +615,11 @@ def test_run_sdg_fails_fast_when_the_probe_gets_a_permanent_4xx(monkeypatch):
 def test_sdg_resumes_completed_batches_after_timeout(monkeypatch):
     from bootstrap import sdg_run
 
+    monkeypatch.setenv(sdg_run.COMPACT_TEACHER_ENV, "false")
     client = make_client(SEED_ROWS)
     processed = []
 
-    def generate(seed_rows, teacher):
+    def generate(seed_rows, teacher, *, budget=None):
         processed.append(seed_rows[0]["domain"])
         if len(processed) == 2:
             raise TimeoutError("teacher timed out")

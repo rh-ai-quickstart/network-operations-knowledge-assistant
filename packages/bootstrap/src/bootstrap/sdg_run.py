@@ -36,6 +36,8 @@ sdg_hub 0.9.x API notes (the version the lockfile pins):
   tutorial, examples/knowledge_tuning/enhanced_summary_knowledge_tuning).
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -44,10 +46,14 @@ import math
 import os
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from common.s4 import S4Settings, s4_client
 
 from bootstrap.docling_parse import FT_DATASET_S3_KEY
+
+if TYPE_CHECKING:
+    from bootstrap.sdg_budget import TeacherBudget
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +92,10 @@ DEFAULT_LITELLM_TIMEOUT = 600
 SEED_BATCH_SIZE = 32
 BATCH_CHECKPOINT_PREFIX = "sdg/batches/v1"
 MAX_COMPLETIONS_PER_PROMPT_ENV = "SDG_MAX_COMPLETIONS_PER_PROMPT"
+TEACHER_CONTEXT_TOKENS_ENV = "SDG_TEACHER_CONTEXT_TOKENS"
+TEACHER_TOKEN_BUDGET_ENV = "SDG_TEACHER_TOKEN_BUDGET"
+COMPACT_TEACHER_ENV = "SDG_COMPACT_TEACHER"
+BOUNDED_TEACHER_CONCURRENCY = 4
 # Completion-token floor: reasoning teachers spend the budget on their
 # hidden reasoning channel before any content.
 MIN_LLM_COMPLETION_TOKENS = 2048
@@ -146,7 +156,7 @@ def run_sdg(
     generated = (
         run_flows(seed_rows, teacher)
         if run_flows is not None
-        else _generate_batches(client, settings.bucket, seed_rows, teacher)
+        else _generate_training_rows(client, settings.bucket, seed_rows, teacher)
     )
 
     counts = {flow_name: len(flow_rows) for flow_name, flow_rows in generated.items()}
@@ -260,6 +270,14 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _generate_training_rows(client, bucket: str, seed_rows: list[dict], teacher) -> dict:
+    if os.environ.get(COMPACT_TEACHER_ENV, "false").lower() == "true":
+        from bootstrap.sdg_compact import generate_compact
+
+        return generate_compact(client, bucket, seed_rows, teacher)
+    return _generate_batches(client, bucket, seed_rows, teacher)
+
+
 def _generate_batches(client, bucket: str, seed_rows: list[dict], teacher) -> dict:
     """Resume completed batches for identical inputs and teacher settings."""
     identity = {
@@ -271,13 +289,16 @@ def _generate_batches(client, bucket: str, seed_rows: list[dict], teacher) -> di
         "seeds": seed_rows,
         "batch_size": SEED_BATCH_SIZE,
     }
+    budget = _teacher_budget()
+    if budget is not None:
+        identity["teacher_limits"] = [budget.context_tokens, budget.total_tokens]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     generated = {name: [] for name in FLOW_NAMES}
     for offset in range(0, len(seed_rows), SEED_BATCH_SIZE):
         key = f"{BATCH_CHECKPOINT_PREFIX}/{digest}/{offset}.json"
         batch = _load_batch(client, bucket, key)
         if batch is None:
-            batch = _run_flows(seed_rows[offset : offset + SEED_BATCH_SIZE], teacher)
+            batch = _run_flows(seed_rows[offset : offset + SEED_BATCH_SIZE], teacher, budget=budget)
             if not any(_degenerate_row_count(rows) for rows in batch.values()):
                 client.put_object(Bucket=bucket, Key=key, Body=json.dumps(batch).encode())
         for name, rows in batch.items():
@@ -487,10 +508,40 @@ def _configure_completion_budget(flow, max_completions: int) -> None:
             block.n = max_completions
 
 
-def _run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
+def _teacher_budget() -> TeacherBudget | None:
+    context_tokens = int(os.environ.get(TEACHER_CONTEXT_TOKENS_ENV, "0"))
+    total_tokens = int(os.environ.get(TEACHER_TOKEN_BUDGET_ENV, "0"))
+    if context_tokens < 0 or total_tokens < 0:
+        raise SdgError("SDG teacher token limits must be zero or positive integers")
+    if not (context_tokens or total_tokens):
+        return None
+    from bootstrap.sdg_budget import TeacherBudget
+
+    return TeacherBudget(context_tokens, total_tokens)
+
+
+def _generate_flow(flow, dataset, budget: TeacherBudget | None):
+    if budget is None:
+        return flow.generate(dataset)
+    from sdg_hub.core.blocks import LLMChatBlock
+
+    from bootstrap.sdg_budget import BudgetedChatBlock
+
+    flow.blocks = [
+        BudgetedChatBlock.from_block(block, budget) if isinstance(block, LLMChatBlock) else block
+        for block in flow.blocks
+    ]
+    return flow.generate(dataset, max_concurrency=BOUNDED_TEACHER_CONCURRENCY)
+
+
+def _run_flows(seed_rows: list[dict], teacher, *, budget: TeacherBudget | None = None) -> dict:
     """Run every knowledge-infusion flow over the seed rows via SDG Hub."""
+    import litellm
     from datasets import Dataset
     from sdg_hub import Flow
+
+    # SDG Hub creates a new event loop per block. Avoid reusing aiohttp sessions across loops.
+    litellm.disable_aiohttp_transport = True
 
     model = _litellm_model_string()
     api_base = str(teacher.base_url)
@@ -508,7 +559,9 @@ def _run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
             api_key=os.environ.get(TEACHER_API_KEY_ENV) or DEFAULT_TEACHER_API_KEY,
             timeout=int(os.environ.get(LITELLM_TIMEOUT_ENV, DEFAULT_LITELLM_TIMEOUT)),
         )
-        result = flow.generate(seed_dataset)
+        result = _generate_flow(flow, seed_dataset, budget)
         generated[flow_name] = result.to_list()
         logger.info("%s: %d rows", flow_name, len(generated[flow_name]))
+    if budget is not None:
+        logger.info("SDG teacher tokens used or reserved so far: %d", budget.used_tokens)
     return generated

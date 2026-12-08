@@ -244,6 +244,29 @@ def test_sdg_step_talks_to_the_teacher(compiled):
     assert variables["S4_BUCKET"] == "noka-artifacts"
 
 
+def test_teacher_token_limits_reach_the_sdg_executor(tmp_path):
+    compiled = compile_config(
+        tmp_path / "pipeline.yaml",
+        teacher_context_tokens=8192,
+        teacher_token_budget=350000,
+        compact_teacher=True,
+        compact_teacher_options={
+            "SDG_COMPACT_MAX_COMPLETION_TOKENS": "2560",
+            "SDG_COMPACT_REASONING_EFFORT": "medium",
+            "SDG_COMPACT_RESPONSE_FORMAT": "json_object",
+            "SDG_COMPACT_INSTRUCTIONS": "Focus on escalation criteria.",
+        },
+    )
+    variables = env_of(container_of(compiled, "sdg"))
+    assert variables["SDG_TEACHER_CONTEXT_TOKENS"] == "8192"
+    assert variables["SDG_TEACHER_TOKEN_BUDGET"] == "350000"
+    assert variables["SDG_COMPACT_TEACHER"] == "true"
+    assert variables["SDG_COMPACT_MAX_COMPLETION_TOKENS"] == "2560"
+    assert variables["SDG_COMPACT_REASONING_EFFORT"] == "medium"
+    assert variables["SDG_COMPACT_RESPONSE_FORMAT"] == "json_object"
+    assert variables["SDG_COMPACT_INSTRUCTIONS"] == "Focus on escalation criteria."
+
+
 def test_secrets_and_volumes(compiled):
     executors = platform_executors(compiled)
     for name in ("sdg", "promote"):

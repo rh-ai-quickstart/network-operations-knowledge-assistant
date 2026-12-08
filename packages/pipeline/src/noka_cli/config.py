@@ -453,6 +453,29 @@ def configure_training(
     sdg["teacher"]["enabled"] = run and not dataset and teacher_mode == "in-cluster"
     sdg["teacherUrl"] = external or sdg["teacherUrl"]
     sdg["teacherModel"] = env.get("TEACHER_MODEL") or sdg["teacherModel"]
+    sdg["teacherContextTokens"] = integer(
+        env, "SDG_TEACHER_CONTEXT_TOKENS", sdg["teacherContextTokens"], minimum=0
+    )
+    sdg["teacherTokenBudget"] = integer(
+        env, "SDG_TEACHER_TOKEN_BUDGET", sdg["teacherTokenBudget"], minimum=0
+    )
+    sdg["compactTeacher"] = boolean(env, "SDG_COMPACT_TEACHER", sdg["compactTeacher"])
+    sdg["compactTeacherMaxCompletionTokens"] = integer(
+        env, "SDG_COMPACT_MAX_COMPLETION_TOKENS", sdg["compactTeacherMaxCompletionTokens"]
+    )
+    sdg["compactTeacherReasoningEffort"] = choice(
+        "SDG_COMPACT_REASONING_EFFORT",
+        env.get("SDG_COMPACT_REASONING_EFFORT", sdg["compactTeacherReasoningEffort"]),
+        ("", "low", "medium", "high"),
+    )
+    sdg["compactTeacherResponseFormat"] = choice(
+        "SDG_COMPACT_RESPONSE_FORMAT",
+        env.get("SDG_COMPACT_RESPONSE_FORMAT", sdg["compactTeacherResponseFormat"]),
+        ("json_schema", "json_object"),
+    )
+    sdg["compactTeacherInstructions"] = env.get(
+        "SDG_COMPACT_INSTRUCTIONS", sdg["compactTeacherInstructions"]
+    )
     sdg["teacherSecret"] = TEACHER_SECRET if env.get("TEACHER_API_KEY") else ""
     osft = values["osft"]
     osft["enabled"] = False

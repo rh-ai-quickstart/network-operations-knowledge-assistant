@@ -107,6 +107,10 @@ class PipelineConfig:
     teacher_key_secret: str = ""
     embedding_model: str = ""
     sdg_max_completions: int = 0
+    teacher_context_tokens: int = 0
+    teacher_token_budget: int = 0
+    compact_teacher: bool = False
+    compact_teacher_options: dict[str, str] = dataclasses.field(default_factory=dict)
     ragas_judge_url: str = ""
     ragas_judge_model: str = ""
     checkpoint_s3_prefix: str = "checkpoints"
@@ -302,6 +306,18 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                     secret_key_to_env={"TEACHER_API_KEY": "TEACHER_API_KEY"},
                 )
             sdg_task.set_env_variable("SDG_WAIT_SECONDS", config.sdg_wait_seconds)
+            if config.teacher_context_tokens:
+                sdg_task.set_env_variable(
+                    "SDG_TEACHER_CONTEXT_TOKENS", str(config.teacher_context_tokens)
+                )
+            if config.teacher_token_budget:
+                sdg_task.set_env_variable(
+                    "SDG_TEACHER_TOKEN_BUDGET", str(config.teacher_token_budget)
+                )
+            if config.compact_teacher:
+                sdg_task.set_env_variable("SDG_COMPACT_TEACHER", "true")
+                for name, value in config.compact_teacher_options.items():
+                    sdg_task.set_env_variable(name, value)
             if config.sdg_max_completions:
                 sdg_task.set_env_variable(
                     "SDG_MAX_COMPLETIONS_PER_PROMPT", str(config.sdg_max_completions)

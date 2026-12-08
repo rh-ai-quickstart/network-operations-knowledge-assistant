@@ -38,6 +38,20 @@ spec:
               value: {{ $teacherUrl | quote }}
             - name: TEACHER_MODEL
               value: {{ .Values.sdg.teacherModel | quote }}
+            - name: SDG_TEACHER_CONTEXT_TOKENS
+              value: {{ .Values.sdg.teacherContextTokens | quote }}
+            - name: SDG_TEACHER_TOKEN_BUDGET
+              value: {{ .Values.sdg.teacherTokenBudget | quote }}
+            - name: SDG_COMPACT_TEACHER
+              value: {{ .Values.sdg.compactTeacher | quote }}
+            - name: SDG_COMPACT_MAX_COMPLETION_TOKENS
+              value: {{ .Values.sdg.compactTeacherMaxCompletionTokens | quote }}
+            - name: SDG_COMPACT_REASONING_EFFORT
+              value: {{ .Values.sdg.compactTeacherReasoningEffort | quote }}
+            - name: SDG_COMPACT_RESPONSE_FORMAT
+              value: {{ .Values.sdg.compactTeacherResponseFormat | quote }}
+            - name: SDG_COMPACT_INSTRUCTIONS
+              value: {{ .Values.sdg.compactTeacherInstructions | quote }}
             - name: SDG_WAIT_SECONDS
               value: {{ .Values.sdg.waitSeconds | quote }}
             # Arbitrary UIDs (restricted-v2 / non-root image user): $HOME
