@@ -999,6 +999,8 @@ spec:
             - name: EVAL_JUDGE_URL
             - name: EVAL_JUDGE_MODEL
             - name: EVAL_JUDGE_REVISION
+            - name: EVAL_QUALITY_PROFILE
+              value: strict
             - name: EVAL_EMBEDDING_API_URL
             - name: EVAL_EMBEDDING_MODEL
               value: sentence-transformers/farbodtavakkoli/OTel-Embedding-109M
@@ -1034,10 +1036,14 @@ spec:
             - name: EVAL_JUDGE_URL
             - name: EVAL_JUDGE_MODEL
             - name: EVAL_JUDGE_REVISION
+            - name: EVAL_QUALITY_PROFILE
+              value: strict
             - name: EVAL_EMBEDDING_API_URL
             - name: EVAL_EMBEDDING_MODEL
               value: sentence-transformers/farbodtavakkoli/OTel-Embedding-109M
             - name: EVAL_EMBEDDING_REVISION
+            - name: EVAL_RAGAS_MAX_WORKERS
+              value: '2'
             image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
             resources:
               cpuLimit: 2.0
@@ -1245,6 +1251,8 @@ spec:
               value: 'false'
             - name: S4_BUCKET
               value: noka-artifacts
+            - name: EVAL_QUALITY_PROFILE
+              value: strict
             - name: NOKA_W04_RECEIPTS_PREFIX
               value: pipeline-receipts
             - name: MLFLOW_TRACKING_URI
@@ -1556,6 +1564,9 @@ spec:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              podMetadata:
+                labels:
+                  noka-eval-role: score
             exec-osft-train:
               activeDeadlineSeconds: '43200'
               fieldPathAsEnv:
