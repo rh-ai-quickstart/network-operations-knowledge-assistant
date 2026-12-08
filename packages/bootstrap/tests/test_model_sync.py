@@ -387,6 +387,9 @@ def test_sync_raises_when_downloader_returns_missing_snapshot(tmp_path, monkeypa
 def test_single_file_stages_uploads_and_registers(tmp_path, monkeypatch):
     """Single-file mode: one GGUF under models/<name>/ + marker, registered
     with the object (not the prefix) as the version source."""
+    # make test exports the repo .env (HF_TOKEN included); the anonymous
+    # download contract must not depend on (or echo) the ambient token.
+    monkeypatch.delenv("HF_TOKEN", raising=False)
     client = FakeS3Client()
     client.buckets.add(BUCKET)
     set_mlflow_env(monkeypatch)
