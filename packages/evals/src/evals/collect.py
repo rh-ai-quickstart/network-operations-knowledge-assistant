@@ -21,6 +21,7 @@ from evals.pipeline_inputs import (
     MCQ_TASKS,
     SCHEMA_VERSION,
     read_object,
+    sanitized_error_message,
     service_url,
     sha256_file,
     verified_fixtures,
@@ -31,12 +32,27 @@ LEG_PHASES = {"base": "base", "osft": "candidate", "osft-rag": "rag"}
 EVAL_REQUEST_HEADER = "X-NOKA-Eval-Request-ID"
 EVENT_EVAL_EVIDENCE = "eval_evidence"
 SSE_DATA_PREFIX = "data: "
-DIRECT_ANSWER_TOKENS = 2048
+DEFAULT_DIRECT_ANSWER_TOKENS = 8192
+DIRECT_ANSWER_TOKENS_ENV = "EVAL_DIRECT_ANSWER_TOKENS"
+LM_EVAL_STDERR_TAIL_LINES = 50
 RAG_REQUEST_ATTEMPTS = 3
 
 
 class RagResponseUnavailable(ValueError):
     """The BFF could not finish a valid RAG response."""
+
+
+def _direct_answer_token_cap() -> int:
+    raw = os.environ.get(DIRECT_ANSWER_TOKENS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_DIRECT_ANSWER_TOKENS
+    try:
+        cap = int(raw)
+    except ValueError as error:
+        raise ValueError(f"{DIRECT_ANSWER_TOKENS_ENV} must be an integer, got {raw!r}") from error
+    if cap < 1:
+        raise ValueError(f"{DIRECT_ANSWER_TOKENS_ENV} must be positive")
+    return cap
 
 
 def _direct_chat(client: httpx.Client, endpoints: dict, prompt: str, question: str) -> dict:
@@ -49,18 +65,28 @@ def _direct_chat(client: httpx.Client, endpoints: dict, prompt: str, question: s
                 {"role": "user", "content": question},
             ],
             "temperature": 0,
-            "max_tokens": DIRECT_ANSWER_TOKENS,
+            "max_tokens": _direct_answer_token_cap(),
         },
     )
     response.raise_for_status()
     completion = response.json()
     [choice] = completion["choices"]
-    if completion["model"] != endpoints["model_name"] or choice["finish_reason"] != "stop":
-        raise ValueError("direct model identity mismatch or incomplete answer")
+    if completion["model"] != endpoints["model_name"]:
+        raise ValueError("direct model identity mismatch")
+    answer = choice["message"]["content"]
+    finish_reason = choice["finish_reason"]
+    if finish_reason == "length":
+        # gpt-oss reasoning traces can exhaust the cap mid-answer; grade the
+        # truncated text instead of failing the whole collection leg.
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("direct answer hit the token cap without producing text")
+        print("Direct answer hit the token cap; grading the truncated text", file=sys.stderr)
+    elif finish_reason != "stop":
+        raise ValueError(f"direct answer finished unexpectedly: {finish_reason!r}")
     return {
         "request_id": completion["id"],
         "status": "ok",
-        "answer": choice["message"]["content"],
+        "answer": answer,
         "retrieved_contexts": None,
     }
 
@@ -184,7 +210,7 @@ def _run_mcq(inputs: dict, endpoints: dict, destination: Path) -> None:
                 f"{pinned_task.rstrip()}\ndataset_kwargs:\n  revision: '{revision}'\n",
                 encoding="utf-8",
             )
-        subprocess.run(
+        result = subprocess.run(
             ["bash", str(DEFAULT_EVAL_DIR / "run_lm_eval.sh")],
             env=dict(
                 os.environ,
@@ -193,10 +219,20 @@ def _run_mcq(inputs: dict, endpoints: dict, destination: Path) -> None:
                 OUTPUT_DIR=str(scratch_path / "results"),
                 LM_EVAL_TASKS_DIR=scratch,
             ),
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
         )
+        if result.returncode != 0:
+            # Keep the benchmark output out of the happy-path logs, but a
+            # failed run must be debuggable from the pod logs alone.
+            tail = result.stderr.strip().splitlines()[-LM_EVAL_STDERR_TAIL_LINES:]
+            print(f"run_lm_eval.sh exited with code {result.returncode}", file=sys.stderr)
+            if tail:
+                print(
+                    f"stderr tail (last {LM_EVAL_STDERR_TAIL_LINES} lines):\n" + "\n".join(tail),
+                    file=sys.stderr,
+                )
+            raise RuntimeError("MCQ benchmark run failed")
         shutil.copyfile(scratch_path / "results" / "results.json", destination)
 
 
@@ -249,7 +285,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _collect(args)
     except Exception as error:
-        print(f"Collection failed for {args.leg} ({type(error).__name__})", file=sys.stderr)
+        print(
+            f"Collection failed for {args.leg} ({type(error).__name__}): "
+            f"{sanitized_error_message(error)}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

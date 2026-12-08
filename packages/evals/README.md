@@ -96,7 +96,9 @@ evals-ragas \
 ```
 
 `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` (see root `.env.example`) are used
-when the flags are omitted.
+when the flags are omitted — but `EVAL_JUDGE_URL` / `EVAL_JUDGE_MODEL`
+take precedence over both when set, so the RAGAS judge follows the
+independent judge configuration instead of self-judging.
 
 Judge leg (against a running BFF and an OpenAI-compatible judge endpoint):
 

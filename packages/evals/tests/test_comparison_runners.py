@@ -6,10 +6,28 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from evals import pipeline_inputs
+from evals import collect, pipeline_inputs
 from evals.collect import EVAL_REQUEST_HEADER, _collect_answers, _parse_rag_events, _rag_chat
 from evals.composite import RAGAS_METRICS
 from evals.score import RAGAS_METRIC_RETRIES, _retry_missing_metric, _score_rag
+
+DIRECT_ENDPOINTS = {"model_url": "http://model", "model_name": "gpt-oss-20b"}
+
+
+def _completion_response(finish_reason: str, content: str, model: str = "gpt-oss-20b"):
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-test",
+            "model": model,
+            "choices": [
+                {
+                    "finish_reason": finish_reason,
+                    "message": {"role": "assistant", "content": content},
+                }
+            ],
+        },
+    )
 
 
 def test_scoring_embedding_uses_address_of_its_private_run_service(monkeypatch):
@@ -45,6 +63,110 @@ def test_direct_legs_use_the_same_frozen_prompt_without_retrieval(tmp_path, monk
     )
 
     assert seen_prompts == [pipeline_inputs.DIRECT_SYSTEM_PROMPT]
+
+
+def test_direct_answer_completing_normally_is_returned():
+    def respond(request):
+        return _completion_response("stop", "Check the peer.")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        answer = collect._direct_chat(client, DIRECT_ENDPOINTS, "prompt", "What failed?")
+
+    assert answer == {
+        "request_id": "chatcmpl-test",
+        "status": "ok",
+        "answer": "Check the peer.",
+        "retrieved_contexts": None,
+    }
+
+
+def test_direct_answer_hitting_the_token_cap_is_graded_not_raised(capsys):
+    seen_requests = []
+
+    def respond(request):
+        seen_requests.append(json.loads(request.content))
+        return _completion_response("length", "Partially formed answer")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        answer = collect._direct_chat(client, DIRECT_ENDPOINTS, "prompt", "What failed?")
+
+    assert answer["answer"] == "Partially formed answer"
+    assert answer["status"] == "ok"
+    assert seen_requests[0]["max_tokens"] == collect.DEFAULT_DIRECT_ANSWER_TOKENS
+    assert "token cap" in capsys.readouterr().err
+
+
+def test_direct_answer_token_cap_is_configurable(monkeypatch):
+    monkeypatch.setenv("EVAL_DIRECT_ANSWER_TOKENS", "4096")
+    seen_requests = []
+
+    def respond(request):
+        seen_requests.append(json.loads(request.content))
+        return _completion_response("stop", "Check the peer.")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        collect._direct_chat(client, DIRECT_ENDPOINTS, "prompt", "What failed?")
+
+    assert seen_requests[0]["max_tokens"] == 4096
+
+
+@pytest.mark.parametrize("raw", ["many", "0", "-1"])
+def test_direct_answer_token_cap_rejects_invalid_values(monkeypatch, raw):
+    monkeypatch.setenv("EVAL_DIRECT_ANSWER_TOKENS", raw)
+    with pytest.raises(ValueError, match="EVAL_DIRECT_ANSWER_TOKENS"):
+        collect._direct_answer_token_cap()
+
+
+def test_direct_answer_empty_at_the_token_cap_still_raises():
+    def respond(request):
+        return _completion_response("length", "   ")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError, match="without producing text"):
+            collect._direct_chat(client, DIRECT_ENDPOINTS, "prompt", "What failed?")
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "model", "message"),
+    [
+        ("content_filter", "gpt-oss-20b", "finished unexpectedly"),
+        ("stop", "other/model", "identity mismatch"),
+    ],
+)
+def test_direct_answer_rejects_bad_completions(finish_reason, model, message):
+    def respond(request):
+        return _completion_response(finish_reason, "Check the peer.", model=model)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError, match=message):
+            collect._direct_chat(client, DIRECT_ENDPOINTS, "prompt", "What failed?")
+
+
+def test_mcq_run_failure_prints_the_stderr_tail(monkeypatch, capsys, tmp_path):
+    inputs = {
+        "mcq": {
+            "revision": "a" * 40,
+            "sample_counts": dict.fromkeys(
+                pipeline_inputs.MCQ_TASKS, pipeline_inputs.MCQ_SAMPLE_COUNT
+            ),
+        }
+    }
+
+    def fail_run(command, **kwargs):
+        # A failed benchmark must not be swallowed: output is captured so the
+        # stderr tail can reach the pod logs.
+        assert kwargs["capture_output"] and kwargs["text"]
+        return SimpleNamespace(
+            returncode=3, stderr="warning: dataset slow\nboom: dataset missing\n", stdout=""
+        )
+
+    monkeypatch.setattr(collect.subprocess, "run", fail_run)
+    with pytest.raises(RuntimeError, match="MCQ benchmark run failed"):
+        collect._run_mcq(inputs, DIRECT_ENDPOINTS, tmp_path / "results.json")
+
+    captured = capsys.readouterr().err
+    assert "exited with code 3" in captured
+    assert "boom: dataset missing" in captured
 
 
 def test_training_only_preflight_omits_comparison_prerequisites(tmp_path):

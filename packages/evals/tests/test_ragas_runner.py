@@ -94,6 +94,10 @@ def set_model_env(monkeypatch, **extra):
     monkeypatch.setenv("EVAL_MODEL_NAME", "gpt-oss-20b")
     monkeypatch.delenv("EVAL_MODEL_API_KEY", raising=False)
     monkeypatch.delenv("EVAL_EMBEDDING_API_URL", raising=False)
+    # Independent-judge variables must not leak in from the outer environment.
+    monkeypatch.delenv("EVAL_JUDGE_URL", raising=False)
+    monkeypatch.delenv("EVAL_JUDGE_MODEL", raising=False)
+    monkeypatch.delenv("EVAL_JUDGE_API_KEY", raising=False)
     for name, value in extra.items():
         monkeypatch.setenv(name, value)
 
@@ -159,6 +163,8 @@ def test_main_passes_judge_flags_and_embeddings(monkeypatch, patched_pipeline, t
         EVAL_EMBEDDING_API_URL="http://vllm:8001/v1",
         EVAL_EMBEDDING_MODEL="otel-109m",
         EVAL_EMBEDDING_API_KEY="sk-embed",
+        EVAL_JUDGE_URL="http://judge:9000/v1",
+        EVAL_JUDGE_MODEL="judge-model",
     )
     seen = install_fake_runners(monkeypatch, {name: [1.0] for name in RAGAS_METRICS})
     output = tmp_path / "ragas.json"
@@ -191,3 +197,52 @@ def test_main_passes_judge_flags_and_embeddings(monkeypatch, patched_pipeline, t
         }
     ]
     assert seen["evaluate"][0]["embeddings"] is not None
+
+
+def test_main_prefers_the_independent_judge_env(monkeypatch, patched_pipeline, tmp_path):
+    # EVAL_JUDGE_URL/EVAL_JUDGE_MODEL override the model-under-test env so
+    # the runner does not self-judge when an independent judge is configured.
+    set_model_env(
+        monkeypatch,
+        EVAL_JUDGE_URL="http://judge:9000/v1",
+        EVAL_JUDGE_MODEL="judge-model",
+    )
+    seen = install_fake_runners(monkeypatch, {name: [1.0] for name in RAGAS_METRICS})
+    output = tmp_path / "ragas.json"
+
+    code = ragas_runner.main(["--bff-url", "http://bff:8000", "--output", str(output)])
+
+    assert code == 0
+    assert seen["chat"] == [
+        {"base_url": "http://judge:9000/v1", "model": "judge-model", "api_key": "EMPTY"}
+    ]
+
+
+def test_main_uses_the_judge_api_key_when_configured(monkeypatch, patched_pipeline, tmp_path):
+    set_model_env(
+        monkeypatch,
+        EVAL_JUDGE_URL="http://judge:9000/v1",
+        EVAL_JUDGE_MODEL="judge-model",
+        EVAL_JUDGE_API_KEY="sk-judge",
+        EVAL_MODEL_API_KEY="sk-model",
+    )
+    seen = install_fake_runners(monkeypatch, {name: [1.0] for name in RAGAS_METRICS})
+    output = tmp_path / "ragas.json"
+
+    code = ragas_runner.main(["--bff-url", "http://bff:8000", "--output", str(output)])
+
+    assert code == 0
+    assert seen["chat"][0]["api_key"] == "sk-judge"
+
+
+def test_main_fails_without_any_judge_endpoint(monkeypatch, patched_pipeline, capsys):
+    for name in ("EVAL_MODEL_API_URL", "EVAL_MODEL_NAME", "EVAL_JUDGE_URL", "EVAL_JUDGE_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    # The runner dependencies must import so the failure comes from the
+    # missing judge configuration, not the missing runners group.
+    install_fake_runners(monkeypatch, {name: [] for name in RAGAS_METRICS})
+
+    code = ragas_runner.main(["--bff-url", "http://bff:8000", "--output", "/tmp/unused.json"])
+
+    assert code == 1
+    assert "EVAL_JUDGE_URL" in capsys.readouterr().err

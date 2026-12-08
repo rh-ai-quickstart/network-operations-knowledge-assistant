@@ -35,10 +35,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--model-api-url",
         default=None,
-        help="OpenAI-compatible LLM endpoint for the RAGAS judge (default: EVAL_MODEL_API_URL)",
+        help="OpenAI-compatible LLM endpoint for the RAGAS judge "
+        "(default: EVAL_JUDGE_URL, else EVAL_MODEL_API_URL)",
     )
     parser.add_argument(
-        "--model-name", default=None, help="Judge model name (default: EVAL_MODEL_NAME)"
+        "--model-name",
+        default=None,
+        help="Judge model name (default: EVAL_JUDGE_MODEL, else EVAL_MODEL_NAME)",
     )
     args = parser.parse_args(argv)
 
@@ -57,11 +60,23 @@ def main(argv: list[str] | None = None) -> int:
     bff = BffClient(args.bff_url)
     records = build_eval_pairs(questions, bff)
 
+    # Prefer the independent judge endpoint over the model under test so the
+    # runner does not self-judge; CLI flags override both env sources.
+    judge_url = args.model_api_url or os.getenv("EVAL_JUDGE_URL") or os.getenv("EVAL_MODEL_API_URL")
+    judge_model = args.model_name or os.getenv("EVAL_JUDGE_MODEL") or os.getenv("EVAL_MODEL_NAME")
+    if not judge_url or not judge_model:
+        print(
+            "judge endpoint requires --model-api-url or EVAL_JUDGE_URL/EVAL_MODEL_API_URL, "
+            "and --model-name or EVAL_JUDGE_MODEL/EVAL_MODEL_NAME",
+            file=sys.stderr,
+        )
+        return 1
     judge = LangchainLLMWrapper(
         ChatOpenAI(
-            base_url=args.model_api_url or os.environ["EVAL_MODEL_API_URL"],
-            model=args.model_name or os.environ["EVAL_MODEL_NAME"],
-            api_key=os.environ.get("EVAL_MODEL_API_KEY", "EMPTY"),
+            base_url=judge_url,
+            model=judge_model,
+            api_key=os.getenv("EVAL_JUDGE_API_KEY")
+            or os.environ.get("EVAL_MODEL_API_KEY", "EMPTY"),
         )
     )
 

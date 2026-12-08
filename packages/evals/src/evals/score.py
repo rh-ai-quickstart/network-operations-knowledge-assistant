@@ -24,6 +24,7 @@ from evals.pipeline_inputs import (
     configured_judge,
     configured_rubric,
     read_object,
+    sanitized_error_message,
     service_url,
     sha256_file,
     verified_fixtures,
@@ -127,17 +128,18 @@ def _ragas_evaluate(records: list[dict], judge: dict, embedding: dict) -> list[d
             evaluate_rows(EvaluationDataset.from_list(subset), metrics=selected_metrics).scores
         )
 
-    # The executor includes raw parser input in exception logs.
+    # The executor logs raw parser input at INFO; WARNING keeps metric
+    # failures visible without the prompt contents.
     executor_log = logging.getLogger("ragas.executor")
-    previously_disabled = executor_log.disabled
-    executor_log.disabled = True
+    previous_level = executor_log.level
+    executor_log.setLevel(logging.WARNING)
     try:
         scores = score_rows(records, metrics)
         for metric in metrics:
             _retry_missing_metric(records, scores, metric, score_rows)
         return scores
     finally:
-        executor_log.disabled = previously_disabled
+        executor_log.setLevel(previous_level)
 
 
 def _retry_missing_metric(records: list[dict], scores: list[dict], metric, score_rows) -> None:
@@ -329,7 +331,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _score(args)
     except Exception as error:
-        print(f"Scoring failed ({type(error).__name__})", file=sys.stderr)
+        print(
+            f"Scoring failed ({type(error).__name__}): {sanitized_error_message(error)}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

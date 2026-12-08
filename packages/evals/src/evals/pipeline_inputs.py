@@ -41,6 +41,11 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 HTTP_RETRIES = 1
 PROBE_TIMEOUT_SECONDS = 30
 IMAGE_DIGEST = re.compile(r"(?:[^\s]+@)?sha256:[0-9a-f]{64}")
+REDACTED_MARKER = "[redacted]"
+ERROR_MESSAGE_LIMIT = 400
+_PROVIDER_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+_BEARER_CREDENTIAL = re.compile(r"(?i)\bbearer\s+\S+")
+_SECRET_ASSIGNMENT = re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\b([\"'\s:=]+)(\S+)")
 WORKSPACE_EVAL_DIR = Path(__file__).resolve().parents[2]
 IMAGE_EVAL_DIR = Path("/app")
 DEFAULT_EVAL_DIR = (
@@ -55,6 +60,20 @@ class PreflightError(ValueError):
 def sha256_file(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def sanitized_error_message(error: BaseException) -> str:
+    """Collapse and redact an exception message for operator-facing logs.
+
+    Providers may embed fixture or credential material in exception text:
+    provider keys, bearer credentials and secret-looking assignments are
+    redacted, whitespace is collapsed, and the result is length-capped.
+    """
+    message = " ".join(str(error).split())
+    message = _PROVIDER_KEY.sub(REDACTED_MARKER, message)
+    message = _BEARER_CREDENTIAL.sub(f"bearer {REDACTED_MARKER}", message)
+    message = _SECRET_ASSIGNMENT.sub(r"\1\2" + REDACTED_MARKER, message)
+    return message[:ERROR_MESSAGE_LIMIT]
 
 
 def read_object(path: Path) -> dict:
@@ -377,8 +396,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Evaluation preflight failed: {error}", file=sys.stderr)
         return 1
     except Exception as error:
-        # Providers may include fixture or credential details in exceptions.
-        print(f"Evaluation preflight failed ({type(error).__name__})", file=sys.stderr)
+        # Providers may include fixture or credential details in exceptions;
+        # print the redacted message so preflight failures are debuggable.
+        print(
+            f"Evaluation preflight failed ({type(error).__name__}): "
+            f"{sanitized_error_message(error)}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
