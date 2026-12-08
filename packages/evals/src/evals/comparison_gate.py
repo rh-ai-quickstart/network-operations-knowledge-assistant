@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from common.checkpoint_manifest import COMMIT_PATTERN, SHA256_PATTERN
+from common.evaluation_policy import COMPOSITE_FLOORS, DEMO_RUBRIC
 
 from evals.composite import (
     JUDGE_CORRECTNESS_THRESHOLD,
@@ -115,7 +116,11 @@ def _identities(inputs: dict, report: dict) -> None:
         raise ValueError("base model revision must be an immutable commit SHA")
     report["base_revision"] = revision
     _sha256(inputs.get("corpus_manifest_sha256"), "corpus manifest digest")
-    _text(inputs.get("rubric_version"), "rubric version")
+    rubric = _text(inputs.get("rubric_version"), "rubric version")
+    if rubric not in COMPOSITE_FLOORS:
+        raise ValueError("unsupported comparison rubric")
+    report["rubric_version"] = rubric
+    report["threshold"] = COMPOSITE_FLOORS[rubric]
     for name in ("judge", "embedding"):
         identity = _object(inputs.get(name), name)
         for field in ("url", "model", "revision"):
@@ -305,7 +310,12 @@ def _check(name: str, observed: float | Fraction, threshold: float | Fraction) -
     }
 
 
-def _policy(judge: dict, mcq: dict, ragas: dict, composite: float) -> list[dict]:
+DEMO_CORRECTNESS_FLOORS = {"osft": 0.05, "osft-rag": 0.30}
+DEMO_REFUSAL_FLOOR = Fraction(15, 100)
+DEMO_FAITHFULNESS_FLOOR = 0.30
+
+
+def _baseline_checks(judge: dict, mcq: dict) -> list[dict]:
     checks = []
     for before, after in zip(LEGS, LEGS[1:], strict=False):
         for metric in JUDGE_SETS:
@@ -314,14 +324,30 @@ def _policy(judge: dict, mcq: dict, ragas: dict, composite: float) -> list[dict]
             checks.append(_check(f"{after}_vs_{before}.{metric}", delta, floor))
     for task in MCQ_TASKS:
         checks.append(_check(f"osft.{task}", mcq["osft"][task], mcq["base"][task]))
+    return checks
+
+
+def _absolute_checks(judge: dict, ragas: dict, composite: float, rubric: str) -> list[dict]:
+    demo = rubric == DEMO_RUBRIC
+    checks = []
     for leg in LEGS[1:]:
         checks.append(
-            _check(f"{leg}.correctness", judge[leg]["correctness"], JUDGE_CORRECTNESS_THRESHOLD)
+            _check(
+                f"{leg}.correctness",
+                judge[leg]["correctness"],
+                DEMO_CORRECTNESS_FLOORS[leg] if demo else JUDGE_CORRECTNESS_THRESHOLD,
+            )
         )
-    refusal_floor = Fraction(str(JUDGE_REFUSAL_THRESHOLD))
+    refusal_floor = DEMO_REFUSAL_FLOOR if demo else Fraction(str(JUDGE_REFUSAL_THRESHOLD))
     checks.append(_check("osft-rag.refusal", judge["osft-rag"]["refusal"], refusal_floor))
-    checks.append(_check("osft-rag.faithfulness", ragas["faithfulness"], FAITHFULNESS_FLOOR))
-    checks.append(_check("composite", composite, PASS_THRESHOLD))
+    checks.append(
+        _check(
+            "osft-rag.faithfulness",
+            ragas["faithfulness"],
+            DEMO_FAITHFULNESS_FLOOR if demo else FAITHFULNESS_FLOOR,
+        )
+    )
+    checks.append(_check("composite", composite, COMPOSITE_FLOORS[rubric]))
     return checks
 
 
@@ -350,7 +376,13 @@ def _evaluate(directory: Path, report: dict, inputs: dict) -> None:
         raise ValueError("base and candidate legs have mismatched predictor identities")
     composite = fmean((fmean(mcq["osft"].values()), fmean(ragas.values())))
     report["composite"] = composite
-    report["checks"] = _policy(judge, mcq, ragas, composite)
+    rubric = report["rubric_version"]
+    report["checks"] = _absolute_checks(judge, ragas, composite, rubric)
+    baseline_checks = _baseline_checks(judge, mcq)
+    if rubric == DEMO_RUBRIC:
+        report["baseline_checks"] = baseline_checks
+    else:
+        report["checks"] = baseline_checks + report["checks"]
     report["passed"] = all(check["pass"] for check in report["checks"])
     report["status"] = "pass" if report["passed"] else "reject"
 

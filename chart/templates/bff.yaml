@@ -25,7 +25,11 @@ spec:
       {{- include "noka.waitForPromotedPredictor" . | nindent 6 }}
       containers:
         - name: bff
-          image: "{{ include "noka.image" (dict "root" . "component" .Values.bff) }}"
+          {{- $image := include "noka.image" (dict "root" . "component" .Values.bff) }}
+          {{- if .Values.serving.promotedCheckpointUri }}
+          {{- $image = .Values.pipelines.evalImages.bff | default $image }}
+          {{- end }}
+          image: {{ $image | quote }}
           imagePullPolicy: Always
           securityContext:
             {{- include "noka.containerSecurityContext" . | nindent 12 }}

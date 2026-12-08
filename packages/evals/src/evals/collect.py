@@ -32,6 +32,11 @@ EVAL_REQUEST_HEADER = "X-NOKA-Eval-Request-ID"
 EVENT_EVAL_EVIDENCE = "eval_evidence"
 SSE_DATA_PREFIX = "data: "
 DIRECT_ANSWER_TOKENS = 2048
+RAG_REQUEST_ATTEMPTS = 3
+
+
+class RagResponseUnavailable(ValueError):
+    """The BFF could not finish a valid RAG response."""
 
 
 def _direct_chat(client: httpx.Client, endpoints: dict, prompt: str, question: str) -> dict:
@@ -60,7 +65,21 @@ def _direct_chat(client: httpx.Client, endpoints: dict, prompt: str, question: s
     }
 
 
-def _rag_chat(client: httpx.Client, endpoints: dict, question: str) -> dict:
+def _rag_chat(client: httpx.Client, endpoints: dict, question: str, fixture_id: str) -> dict:
+    for attempt in range(1, RAG_REQUEST_ATTEMPTS):
+        try:
+            return _rag_request(client, endpoints, question)
+        except (RagResponseUnavailable, httpx.TransportError) as error:
+            reason = (
+                str(error) if isinstance(error, RagResponseUnavailable) else type(error).__name__
+            )
+            print(
+                f"RAG fixture {fixture_id} retry after attempt {attempt}: {reason}", file=sys.stderr
+            )
+    return _rag_request(client, endpoints, question)
+
+
+def _rag_request(client: httpx.Client, endpoints: dict, question: str) -> dict:
     request_id = str(uuid4())
     with client.stream(
         "POST",
@@ -68,8 +87,13 @@ def _rag_chat(client: httpx.Client, endpoints: dict, question: str) -> dict:
         json={"message": question},
         headers={EVAL_REQUEST_HEADER: request_id},
     ) as response:
+        if response.status_code >= 500:
+            raise RagResponseUnavailable(f"BFF returned HTTP {response.status_code}")
         response.raise_for_status()
-        return _parse_rag_events(response.iter_lines(), request_id)
+        answer = _parse_rag_events(response.iter_lines(), request_id)
+        if not answer["answer"].strip():
+            raise RagResponseUnavailable("BFF returned an empty evaluation reply")
+        return answer
 
 
 def _parse_rag_events(lines, request_id: str) -> dict:
@@ -102,11 +126,15 @@ def _parse_rag_events(lines, request_id: str) -> dict:
 
 
 def _validate_rag_terminal(terminal: dict | None, contexts: list | None, request_id: str) -> tuple:
-    if terminal is None or terminal.get("request_id") != request_id:
-        raise ValueError("BFF did not complete the evaluation request")
+    if terminal is None:
+        raise RagResponseUnavailable("BFF did not complete the evaluation request")
+    if terminal.get("request_id") != request_id:
+        raise ValueError("BFF evaluation completion identity mismatch")
     if terminal.get("deps") != {"status": "ok"}:
-        raise ValueError("BFF evaluation dependencies degraded")
+        raise RagResponseUnavailable("BFF evaluation dependencies degraded")
     status = terminal.get("eval_status")
+    if status == "error":
+        raise RagResponseUnavailable("BFF reported a failed generation")
     if status == "policy_refusal" and contexts is None:
         return status, []
     if status == "ok" and contexts is not None:
@@ -116,6 +144,7 @@ def _validate_rag_terminal(terminal: dict | None, contexts: list | None, request
 
 def _collect_answers(inputs: dict, endpoints: dict, fixtures: dict, destination: Path) -> None:
     timeout = float(os.environ.get("REQUEST_TIMEOUT_SECONDS", DEFAULT_REQUEST_TIMEOUT_SECONDS))
+    direct_prompt = inputs.get("direct_system_prompt", inputs["system_prompt"])
     with (
         httpx.Client(
             timeout=timeout, transport=httpx.HTTPTransport(retries=HTTP_RETRIES)
@@ -126,9 +155,9 @@ def _collect_answers(inputs: dict, endpoints: dict, fixtures: dict, destination:
             for fixture in rows:
                 question = fixture["question"]
                 answer = (
-                    _rag_chat(client, endpoints, question)
+                    _rag_chat(client, endpoints, question, fixture["id"])
                     if endpoints["phase"] == "rag"
-                    else _direct_chat(client, endpoints, inputs["system_prompt"], question)
+                    else _direct_chat(client, endpoints, direct_prompt, question)
                 )
                 if not all(
                     isinstance(answer[field], str) and answer[field].strip()

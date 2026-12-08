@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from common.checkpoint_manifest import COMMIT_PATTERN, SHA256_PATTERN
+from common.evaluation_policy import COMPOSITE_FLOORS, DEMO_RUBRIC, RUBRICS, STRICT_RUBRIC
 from common.mlflow import MlflowRegistryError, find_model_version
 from common.s4 import S4Settings, mirror_pipeline_receipt, s4_client
 
@@ -21,7 +22,7 @@ from bootstrap.eval_checkpoint import verified_manifest
 
 POLICY = "noka-three-way-v1"
 LEGS = {"base", "osft", "osft-rag"}
-REQUIRED_CHECKS = {
+BASELINE_CHECKS = {
     "osft_vs_base.correctness",
     "osft_vs_base.refusal",
     "osft_vs_base.contrast",
@@ -30,12 +31,15 @@ REQUIRED_CHECKS = {
     "osft-rag_vs_osft.contrast",
     "osft.telecom_qa",
     "osft.oranbench_qa",
+}
+ABSOLUTE_CHECKS = {
     "osft.correctness",
     "osft-rag.correctness",
     "osft-rag.refusal",
     "osft-rag.faithfulness",
     "composite",
 }
+REQUIRED_CHECKS = BASELINE_CHECKS | ABSOLUTE_CHECKS
 
 
 def validate_comparison(report, candidate, run_id: str, uri: str, base_model: str) -> str:
@@ -77,8 +81,26 @@ def _require_pass(report: dict, candidate: dict) -> None:
     legs = report.get("legs")
     if not isinstance(legs, dict) or set(legs) != LEGS:
         raise CheckpointGateError("comparison missing leg scores")
+    rubric = RUBRICS.get(os.getenv("EVAL_QUALITY_PROFILE", "strict"))
+    if rubric is None or report.get("rubric_version", STRICT_RUBRIC) != rubric:
+        raise CheckpointGateError("comparison gate rubric differs from the configured profile")
+    _require_checks(report, rubric)
+    composite = report.get("composite")
+    if (
+        type(composite) not in (int, float)
+        or not math.isfinite(composite)
+        or not COMPOSITE_FLOORS[rubric] <= composite <= 1
+    ):
+        raise CheckpointGateError("comparison report has invalid composite")
+    inputs_digest = report.get("inputs_sha256")
+    if not isinstance(inputs_digest, str) or not SHA256_PATTERN.fullmatch(inputs_digest):
+        raise CheckpointGateError("comparison report has invalid input identity")
+
+
+def _require_checks(report: dict, rubric: str) -> None:
+    required = ABSOLUTE_CHECKS if rubric == DEMO_RUBRIC else REQUIRED_CHECKS
     checks = report.get("checks")
-    if not isinstance(checks, list) or len(checks) != len(REQUIRED_CHECKS):
+    if not isinstance(checks, list) or len(checks) != len(required):
         raise CheckpointGateError("comparison report has missing or failing checks")
     actual_checks = {
         check.get("name")
@@ -87,18 +109,8 @@ def _require_pass(report: dict, candidate: dict) -> None:
         and isinstance(check.get("name"), str)
         and check.get("pass") is True
     }
-    if actual_checks != REQUIRED_CHECKS:
+    if actual_checks != required:
         raise CheckpointGateError("comparison report has missing or failing checks")
-    composite = report.get("composite")
-    if (
-        type(composite) not in (int, float)
-        or not math.isfinite(composite)
-        or not 0.70 <= composite <= 1
-    ):
-        raise CheckpointGateError("comparison report has invalid composite")
-    inputs_digest = report.get("inputs_sha256")
-    if not isinstance(inputs_digest, str) or not SHA256_PATTERN.fullmatch(inputs_digest):
-        raise CheckpointGateError("comparison report has invalid input identity")
 
 
 def promote_comparison(args) -> str:

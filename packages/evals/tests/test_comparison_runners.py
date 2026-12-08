@@ -1,13 +1,50 @@
 """Regression coverage for artifact preflight and comparison evidence."""
 
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
 from evals import pipeline_inputs
-from evals.collect import _parse_rag_events
+from evals.collect import EVAL_REQUEST_HEADER, _collect_answers, _parse_rag_events, _rag_chat
 from evals.composite import RAGAS_METRICS
-from evals.score import _score_rag
+from evals.score import RAGAS_METRIC_RETRIES, _retry_missing_metric, _score_rag
+
+
+def test_scoring_embedding_uses_address_of_its_private_run_service(monkeypatch):
+    run_id = "8da24666-feb3-411a-b354-fa9333a78670"
+    monkeypatch.setenv("EVAL_EMBEDDING_API_URL", "run-local")
+    monkeypatch.setenv("EVAL_EMBEDDING_MODEL", "test-embedding")
+    monkeypatch.setenv("EVAL_EMBEDDING_REVISION", "test-revision")
+
+    assert pipeline_inputs.configured_embedding(run_id) == {
+        "url": "http://noka-eval-ogx-8da24666feb3411ab354fa9333a78670:8321/v1",
+        "model": "test-embedding",
+        "revision": "test-revision",
+    }
+
+
+@pytest.mark.parametrize("phase", ["base", "candidate"])
+def test_direct_legs_use_the_same_frozen_prompt_without_retrieval(tmp_path, monkeypatch, phase):
+    seen_prompts = []
+
+    def direct_chat(client, endpoints, prompt, question):
+        seen_prompts.append(prompt)
+        return {"request_id": "synthetic", "answer": "Check whether the peer is reachable."}
+
+    monkeypatch.setattr("evals.collect._direct_chat", direct_chat)
+    _collect_answers(
+        {
+            "system_prompt": pipeline_inputs.DEFAULT_SYSTEM_PROMPT,
+            "direct_system_prompt": pipeline_inputs.DIRECT_SYSTEM_PROMPT,
+        },
+        {"phase": phase},
+        {"noc": [{"id": "synthetic", "question": "What should I check for a down peer?"}]},
+        tmp_path / "responses.jsonl",
+    )
+
+    assert seen_prompts == [pipeline_inputs.DIRECT_SYSTEM_PROMPT]
 
 
 def test_training_only_preflight_omits_comparison_prerequisites(tmp_path):
@@ -75,6 +112,52 @@ def test_rag_requires_matching_completed_retrieval_evidence(evidence_id):
         _parse_rag_events((f"data: {json.dumps(event)}" for event in events), request_id)
 
 
+def test_rag_retries_degraded_response_without_mixing_evidence():
+    request_ids = []
+
+    def respond(request):
+        request_id = request.headers[EVAL_REQUEST_HEADER]
+        request_ids.append(request_id)
+        if len(request_ids) == 1:
+            events = [
+                {"type": "delta", "text": "Discard this draft"},
+                {
+                    "type": "done",
+                    "request_id": request_id,
+                    "deps": {"status": "degraded"},
+                    "eval_status": "error",
+                },
+            ]
+        else:
+            events = [
+                {"type": "delta", "text": "Check the peer"},
+                {
+                    "type": "eval_evidence",
+                    "request_id": request_id,
+                    "retrieved_contexts": ["Monitor BGP stability"],
+                },
+                {
+                    "type": "done",
+                    "request_id": request_id,
+                    "deps": {"status": "ok"},
+                    "eval_status": "ok",
+                },
+            ]
+        return httpx.Response(
+            200, text="".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        answer = _rag_chat(client, {"bff_url": "http://private-bff"}, "What failed?", "noc-001")
+    assert len(set(request_ids)) == 2
+    assert answer == {
+        "request_id": request_ids[-1],
+        "status": "ok",
+        "answer": "Check the peer",
+        "retrieved_contexts": ["Monitor BGP stability"],
+    }
+
+
 def test_ragas_preserves_empty_contexts_in_denominator(monkeypatch):
     monkeypatch.setattr(
         "evals.score._ragas_evaluate",
@@ -91,6 +174,29 @@ def test_ragas_preserves_empty_contexts_in_denominator(monkeypatch):
     evidence = _score_rag(fixtures, answers, {}, {})
     assert evidence["means"] == dict.fromkeys(RAGAS_METRICS, 0.5)
     assert evidence["scored_counts"] == dict.fromkeys(RAGAS_METRICS, 2)
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_ragas_retries_only_missing_metric_values(recovers):
+    metric = SimpleNamespace(name="faithfulness")
+    records = [{"question": "completed"}, {"question": "retry"}]
+    scores = [{"faithfulness": 0.6}, {"faithfulness": float("nan")}]
+    calls = []
+
+    def score_rows(subset, selected_metrics):
+        assert subset == records[1:] and selected_metrics == [metric]
+        calls.append(subset)
+        return [{"faithfulness": 0.8 if recovers else float("nan")}]
+
+    if recovers:
+        _retry_missing_metric(records, scores, metric, score_rows)
+        assert scores == [{"faithfulness": 0.6}, {"faithfulness": 0.8}]
+        assert len(calls) == 1
+    else:
+        with pytest.raises(ValueError, match="faithfulness is incomplete"):
+            _retry_missing_metric(records, scores, metric, score_rows)
+        assert scores[0] == {"faithfulness": 0.6}
+        assert len(calls) == RAGAS_METRIC_RETRIES
 
 
 def test_judge_cannot_resolve_to_candidate_service():

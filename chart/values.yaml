@@ -264,6 +264,7 @@ pipelines:
   ragasJudge:
     url: ""
     model: ""
+    maxWorkers: 2
   # -- Digest-pinned overrides for bootstrap, trainer, evals, bff and vllm.
   # Required by the three-way preflight. Training-only runs may use tags.
   evalImages: {}
@@ -279,6 +280,7 @@ pipelines:
     url: ""
     revision: ""
     keySecret: ""
+    allowSharedIngress: false
   # -- Qualified, digest-pinned private OGX and arbitrary-UID pgvector
   # images for the disposable RAG stack. Set storage for the frozen corpus.
   evalRag:

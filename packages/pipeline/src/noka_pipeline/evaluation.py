@@ -4,9 +4,11 @@ import dataclasses
 import json
 from types import SimpleNamespace
 
+from common.k8s import RUN_LOCAL_EMBEDDING
 from common.s4 import PIPELINE_RECEIPT_PREFIX, PIPELINE_RECEIPT_PREFIX_ENV
 from kfp import dsl
 from kfp.kubernetes import (
+    add_pod_label,
     set_image_pull_policy,
     set_timeout,
     use_field_path_as_env,
@@ -49,6 +51,7 @@ def _judge_env(task: dsl.PipelineTask, config: PipelineConfig) -> None:
         "EVAL_JUDGE_URL": config.ragas_judge_url,
         "EVAL_JUDGE_MODEL": config.ragas_judge_model,
         "EVAL_JUDGE_REVISION": config.judge_revision,
+        "EVAL_QUALITY_PROFILE": config.eval_quality_profile,
         "EVAL_EMBEDDING_API_URL": config.embedding_url,
         "EVAL_EMBEDDING_MODEL": config.embedding_model,
         "EVAL_EMBEDDING_REVISION": config.embedding_revision,
@@ -399,14 +402,19 @@ def collect_comparison(components, config, inputs, train):
     )
     _bring_up(rag_up.after(osft.task), config, "Serve and seed OSFT+RAG")
     osft_rag = _collect(components, config, "osft-rag", inputs, rag_up)
-    candidate_down = components.down(phase="candidate").after(osft_rag.task)
+    down_phase = (
+        "candidate-predictor" if config.embedding_url == RUN_LOCAL_EMBEDDING else "candidate"
+    )
+    candidate_down = components.down(phase=down_phase).after(osft_rag.task)
     configure_task(candidate_down, config.step_timeouts.endpoints)
     score = components.score(
         inputs=inputs, candidate=candidate, base=base, osft=osft, osft_rag=osft_rag
     ).after(candidate_down)
     configure_task(score, config.step_timeouts.evals)
     configure_eval(score, config)
+    add_pod_label(score, "noka-eval-role", "score")
     _judge_env(score, config)
+    score.set_env_variable("EVAL_RAGAS_MAX_WORKERS", str(config.ragas_max_workers))
     return candidate, score.outputs["comparison"]
 
 
@@ -424,6 +432,7 @@ def run_evaluation(components, config, inputs, train) -> None:
         promotion = components.promote(gate_report=gate.outputs["gate_report"], candidate=candidate)
         configure_task(promotion, config.step_timeouts.promote)
         _s4_env(promotion, config.bucket)
+        promotion.set_env_variable("EVAL_QUALITY_PROFILE", config.eval_quality_profile)
         promotion.set_env_variable(PIPELINE_RECEIPT_PREFIX_ENV, PIPELINE_RECEIPT_PREFIX)
         if config.registry_required:
             _mlflow_env(promotion, config)

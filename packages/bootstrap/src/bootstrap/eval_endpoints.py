@@ -47,8 +47,10 @@ DEFAULT_WAIT_SECONDS = 1800
 POLL_SECONDS = 5
 HTTP_TIMEOUT_SECONDS = 10
 PROBE_READ_TIMEOUT_SECONDS = 30
+RAG_PROBE_WINDOW_SECONDS = 120
 RAG_STORE_DEFAULT = "noc-corpus"
 RAG_ROLES = {"bff": BFF_PORT, "ogx": OGX_PORT, "db": POSTGRES_PORT}
+CANDIDATE_PREDICTOR_PHASE = "candidate-predictor"
 MANIFEST_ANNOTATION = "noka.io/eval-manifest-sha256"
 JOBSET_LABEL = "jobset.sigs.k8s.io/jobset-name"
 RUN_CONFIG_DEFAULT = "ogx-run-config"
@@ -194,7 +196,7 @@ def _ready_service_pods(client: K8sClient, service_name: str) -> list[dict]:
     )
     ready_pods = []
     for endpoint_slice in slices:
-        for endpoint in endpoint_slice.get("endpoints", []):
+        for endpoint in endpoint_slice.get("endpoints") or []:
             conditions = endpoint.get("conditions", {})
             if conditions.get("ready") is not True or conditions.get("terminating"):
                 continue
@@ -314,33 +316,59 @@ def _rag_network(run: EvalRun, role: str, port: int) -> list[dict]:
 
 
 def _probe_rag(url: str, query: str, deadline: float) -> bool:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
     request_id = str(uuid.uuid4())
     headers = {"X-NOKA-Eval-Request-ID": request_id}
-    with requests.post(
-        url + "/api/chat",
-        json={"message": query},
-        headers=headers,
-        stream=True,
-        timeout=(HTTP_TIMEOUT_SECONDS, PROBE_READ_TIMEOUT_SECONDS),
-        allow_redirects=False,
-    ) as response:
-        response.raise_for_status()
-        evidence = False
-        for line in response.iter_lines():
-            if time.monotonic() >= deadline:
+    try:
+        with requests.post(
+            url + "/api/chat",
+            json={"message": query},
+            headers=headers,
+            stream=True,
+            timeout=(
+                min(HTTP_TIMEOUT_SECONDS, remaining),
+                min(PROBE_READ_TIMEOUT_SECONDS, remaining),
+            ),
+            allow_redirects=False,
+        ) as response:
+            if response.status_code >= 500:
+                logger.info("RAG readiness probe received HTTP %s", response.status_code)
                 return False
-            if not line.startswith(b"data: {"):
-                continue
-            event = json.loads(line[len(b"data: ") :])
-            if event.get("type") == "eval_evidence" and event.get("request_id") == request_id:
-                evidence = bool(event.get("retrieved_contexts"))
-            if event.get("type") == "done":
-                return (
-                    evidence
-                    and event.get("request_id") == request_id
-                    and event.get("eval_status") == "ok"
-                    and event.get("deps", {}).get("status") == "ok"
-                )
+            response.raise_for_status()
+            return _probe_evidence(response.iter_lines(), request_id, deadline)
+    except (
+        requests.ConnectionError,
+        requests.Timeout,
+        requests.exceptions.ChunkedEncodingError,
+    ) as error:
+        logger.info("RAG readiness probe transport failure: %s", type(error).__name__)
+        return False
+
+
+def _probe_evidence(lines, request_id: str, deadline: float) -> bool:
+    evidence = False
+    for line in lines:
+        if time.monotonic() >= deadline:
+            return False
+        if not line.startswith(b"data: {"):
+            continue
+        event = json.loads(line[len(b"data: ") :])
+        if event.get("type") == "eval_evidence" and event.get("request_id") == request_id:
+            evidence = bool(event.get("retrieved_contexts"))
+        if event.get("type") == "done":
+            matched = event.get("request_id") == request_id
+            status = event.get("eval_status")
+            dependencies = event.get("deps", {}).get("status")
+            logger.info(
+                "RAG readiness probe: evidence=%s matched=%s status=%s dependencies=%s",
+                evidence,
+                matched,
+                status,
+                dependencies,
+            )
+            return evidence and matched and status == dependencies == "ok"
     return False
 
 
@@ -433,16 +461,20 @@ def _up_rag(
     bff = bff_deployment(run, args.bff_image, inputs["base_model"], args.vector_store_name, profile)
     _create_all(client, [bff], run, "candidate")
     _wait(lambda: _owned_deployment_ready(client, run, "bff"), deadline, "eval BFF")
-    if not _probe_rag(run.bff_url, profile["retrieval_probe_query"], deadline):
-        raise EvalEndpointError("eval BFF probe failed to return same-request retrieval evidence")
+    probe_deadline = min(deadline, time.monotonic() + RAG_PROBE_WINDOW_SECONDS)
+    _wait(
+        lambda: _probe_rag(run.bff_url, profile["retrieval_probe_query"], probe_deadline),
+        probe_deadline,
+        "eval BFF same-request retrieval evidence",
+    )
 
 
-def _phase_resources(run: EvalRun, phase: str) -> list[tuple[str, str]]:
+def _phase_resources(run: EvalRun, phase: str, include_rag: bool) -> list[tuple[str, str]]:
     if phase == "trainer":
         return [("TrainJob", f"osft-train-{run.run_id}")]
     predictor_service = run.name(PREDICTOR_ROLES[phase] + "-svc")
     resources = [("Service", predictor_service), ("InferenceService", run.predictor(phase))]
-    if phase == "candidate":
+    if include_rag:
         for role in RAG_ROLES:
             name = run.name(role)
             resources.extend([("Service", name), ("Deployment", name)])
@@ -450,13 +482,13 @@ def _phase_resources(run: EvalRun, phase: str) -> list[tuple[str, str]]:
     return resources
 
 
-def _phase_pods(client: K8sClient, run: EvalRun, phase: str) -> bool:
+def _phase_pods(client: K8sClient, run: EvalRun, phase: str, include_rag: bool) -> bool:
     if phase == "trainer":
         return bool(client.list("Pod", label_selector=f"{JOBSET_LABEL}=osft-train-{run.run_id}"))
     selector = run.predictor_selector(phase)["app"]
     if client.list("Pod", label_selector=f"app={selector}"):
         return True
-    if phase == "candidate":
+    if include_rag:
         return bool(
             client.list("Pod", label_selector=f"{RUN_LABEL}={run.run_id},{PHASE_LABEL}=candidate")
         )
@@ -478,18 +510,21 @@ def _delete_owned(client: K8sClient, run: EvalRun, phase: str, resources: list[t
 
 
 def _down_phase(client: K8sClient, run: EvalRun, phase: str, deadline: float) -> None:
-    resources = _phase_resources(run, phase)
+    include_rag = phase == "candidate"
+    if phase == CANDIDATE_PREDICTOR_PHASE:
+        phase = "candidate"
+    resources = _phase_resources(run, phase, include_rag)
     policies = []
     if phase != "trainer":
         svc_name = run.name(PREDICTOR_ROLES[phase] + "-svc")
         policies.append(("NetworkPolicy", svc_name))
-    if phase == "candidate":
+    if include_rag:
         policies.extend(("NetworkPolicy", run.name(role)) for role in RAG_ROLES)
     _delete_owned(client, run, phase, resources)
     _wait(
         lambda: (
             not any(client.get(kind, name) for kind, name in resources)
-            and not _phase_pods(client, run, phase)
+            and not _phase_pods(client, run, phase, include_rag)
         ),
         deadline,
         f"{phase} workloads and pods to terminate",
@@ -522,7 +557,11 @@ def _parser() -> argparse.ArgumentParser:
     for action in (up, down):
         action.add_argument("--run-id", required=True)
         action.add_argument("--wait-seconds", type=float, default=DEFAULT_WAIT_SECONDS)
-    down.add_argument("--phase", required=True, choices=(*PREDICTOR_ROLES, "trainer", "all"))
+    down.add_argument(
+        "--phase",
+        required=True,
+        choices=(*PREDICTOR_ROLES, CANDIDATE_PREDICTOR_PHASE, "trainer", "all"),
+    )
     up.add_argument("--phase", required=True, choices=(*PREDICTOR_ROLES, "rag"))
     up.add_argument("--inputs", required=True)
     up.add_argument("--output", required=True)

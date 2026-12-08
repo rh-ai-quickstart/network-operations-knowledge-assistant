@@ -10,6 +10,8 @@ from pathlib import Path
 from secrets import token_hex
 from urllib.parse import urlsplit
 
+from common.evaluation_policy import RUBRICS
+from common.k8s import RUN_LOCAL_EMBEDDING
 from dotenv.parser import parse_stream
 from noka_pipeline.compile import deep_merge, load_values
 
@@ -534,6 +536,13 @@ def _typed(env: dict[str, str], option: str, pattern: re.Pattern) -> str:
 
 def configure_comparison_profile(values: dict, env: dict[str, str]) -> None:
     pipelines = values["pipelines"]
+    pipelines["evalQualityProfile"] = choice(
+        "EVAL_QUALITY_PROFILE", env.get("EVAL_QUALITY_PROFILE", "strict"), tuple(RUBRICS)
+    )
+    ragas_judge = pipelines.setdefault("ragasJudge", {})
+    ragas_judge["maxWorkers"] = integer(
+        env, "EVAL_RAGAS_MAX_WORKERS", ragas_judge.get("maxWorkers", 2)
+    )
     values["osft"]["baseRevision"] = _typed(env, "OSFT_BASE_REVISION", COMMIT_SHA)
     pipelines["evalMcqRevision"] = _typed(env, "EVAL_MCQ_REVISION", COMMIT_SHA)
     pipelines["evalImages"] = {
@@ -543,10 +552,20 @@ def configure_comparison_profile(values: dict, env: dict[str, str]) -> None:
     }
     if vllm := pipelines["evalImages"].get("vllm"):
         pipelines["evalVllmImage"] = vllm
+    embedding_url = env.get("EVAL_EMBEDDING_URL")
     pipelines.setdefault("evalEmbedding", {}).update(
-        url=public_url(env, "EVAL_EMBEDDING_URL"),
+        url=(
+            RUN_LOCAL_EMBEDDING
+            if embedding_url == RUN_LOCAL_EMBEDDING
+            else public_url(env, "EVAL_EMBEDDING_URL")
+        ),
         revision=env.get("EVAL_EMBEDDING_REVISION", ""),
         keySecret=env.get("EVAL_EMBEDDING_SECRET_NAME", ""),
+        allowSharedIngress=boolean(
+            env,
+            "EVAL_ALLOW_SHARED_EMBEDDING_INGRESS",
+            (pipelines.get("evalEmbedding") or {}).get("allowSharedIngress", False),
+        ),
     )
     pipelines.setdefault("evalRag", {}).update(
         ogxImage=_typed(env, "EVAL_OGX_IMAGE", PINNED_IMAGE),

@@ -12,11 +12,21 @@ from uuid import UUID
 
 import httpx
 from common.chat_prompt import DEFAULT_SYSTEM_PROMPT
+from common.evaluation_policy import DEMO_RUBRIC, RUBRICS, STRICT_RUBRIC
+from common.k8s import RUN_LOCAL_EMBEDDING, evaluation_ogx_url
 
 from evals.fixtures import load_contrast_questions, load_off_topic_questions, load_questions
 
 SCHEMA_VERSION = 1
-RUBRIC_VERSION = "noka-three-way-v1"
+RUBRIC_VERSION = STRICT_RUBRIC
+DIRECT_SYSTEM_PROMPT = (
+    "You are a network operations knowledge assistant for mobile-operator NOC engineers. "
+    "Answer questions about alarm triage, IP and transport troubleshooting, RAN operations, "
+    "5G and EPC core networks, and escalation and vendor coordination. Use your operational "
+    "knowledge because this request does not use document retrieval. State when you do not "
+    "know a site-specific procedure or value instead of guessing. Politely decline questions "
+    "outside network operations and ask the user to rephrase around those topics."
+)
 FIXTURE_LOADERS = {
     "noc": ("noc_questions.jsonl", load_questions),
     "off_topic": ("off_topic_questions.jsonl", load_off_topic_questions),
@@ -136,10 +146,15 @@ def configured_judge() -> dict:
     return _configured_identity("EVAL_JUDGE_URL", "EVAL_JUDGE_MODEL", "EVAL_JUDGE_REVISION")
 
 
-def configured_embedding() -> dict:
-    return _configured_identity(
-        "EVAL_EMBEDDING_API_URL", "EVAL_EMBEDDING_MODEL", "EVAL_EMBEDDING_REVISION"
-    )
+def configured_embedding(run_id: str) -> dict:
+    url = _required_env("EVAL_EMBEDDING_API_URL")
+    if url == RUN_LOCAL_EMBEDDING:
+        url = f"{evaluation_ogx_url(run_id)}/v1"
+    return {
+        "url": service_url(url, openai_base=True),
+        "model": _required_env("EVAL_EMBEDDING_MODEL"),
+        "revision": _required_env("EVAL_EMBEDDING_REVISION"),
+    }
 
 
 def verify_judge_endpoint(judge: dict) -> None:
@@ -155,7 +170,14 @@ def verify_judge_endpoint(judge: dict) -> None:
         raise ValueError("independent judge does not advertise the configured model")
 
 
-def build_judge(judge: dict) -> tuple:
+def configured_rubric() -> str:
+    profile = os.getenv("EVAL_QUALITY_PROFILE", "strict")
+    if profile not in RUBRICS:
+        raise PreflightError("unknown evaluation quality profile")
+    return RUBRICS[profile]
+
+
+def build_judge(judge: dict, rubric: str = STRICT_RUBRIC) -> tuple:
     from evals.judge import (
         KNOWLEDGE_GAP_GUIDELINE,
         REFUSAL_GUIDELINE,
@@ -167,8 +189,21 @@ def build_judge(judge: dict) -> tuple:
     # The legacy CLI accepts a student fallback when URL/model are absent. Pass
     # the validated independent settings explicitly in the W-03 path.
     model = _configure_model(judge["url"], judge["model"])
+    correctness = Correctness(model=model)
+    if rubric == DEMO_RUBRIC:
+        correctness = Guidelines(
+            model=model,
+            name="practical_correctness",
+            guidelines=(
+                "Pass a response that answers the main operational question and gives a usable "
+                "answer consistent with the supplied reference. Accept paraphrases, equivalent "
+                "procedures and omissions of secondary details. Require a threshold, duration "
+                "or prerequisite when it is central to the question. Reject material errors, "
+                "unsafe operational advice and answers that miss the main point."
+            ),
+        )
     return (
-        Correctness(model=model),
+        correctness,
         Guidelines(model=model, name="refusal", guidelines=REFUSAL_GUIDELINE),
         Guidelines(model=model, name="knowledge_gap", guidelines=KNOWLEDGE_GAP_GUIDELINE),
     )
@@ -257,16 +292,18 @@ def _full_inputs(args: argparse.Namespace) -> dict:
     _qualified_rag(args.rag_profile_json)
     frozen_sources = _immutable_inputs(args)
     fixture_metadata, _ = _load_fixture_bundle(args.fixtures_dir)
-    judge, embedding = configured_judge(), configured_embedding()
+    judge, embedding = configured_judge(), configured_embedding(args.run_id)
     verify_independent_judge(judge, args.base_model, [], [])
     _probe_judge(judge)
+    custom_prompt = os.getenv("EVAL_CHAT_SYSTEM_PROMPT")
     return {
         **frozen_sources,
         "fixtures": fixture_metadata,
         "judge": judge,
         "embedding": embedding,
-        "rubric_version": RUBRIC_VERSION,
-        "system_prompt": os.getenv("EVAL_CHAT_SYSTEM_PROMPT") or DEFAULT_SYSTEM_PROMPT,
+        "rubric_version": configured_rubric(),
+        "system_prompt": custom_prompt or DEFAULT_SYSTEM_PROMPT,
+        "direct_system_prompt": custom_prompt or DIRECT_SYSTEM_PROMPT,
     }
 
 

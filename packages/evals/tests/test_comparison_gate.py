@@ -45,7 +45,7 @@ def write_inputs(directory):
             "base_revision": BASE_REVISION,
             "corpus_manifest_sha256": CHECKPOINT_DIGEST,
             "image_digests": {"evals": "sha256:" + CHECKPOINT_DIGEST},
-            "rubric_version": "rubric-v1",
+            "rubric_version": "noka-three-way-v1",
             "judge": {"url": "http://judge/v1", "model": "judge", "revision": "pinned"},
             "embedding": {"url": "http://embed/v1", "model": "embed", "revision": "pinned"},
             "fixtures": fixtures,
@@ -193,6 +193,30 @@ def test_tied_correctness_rejects_with_computed_report(bundle):
     assert [check["name"] for check in report["checks"] if not check["pass"]] == [
         "osft-rag_vs_osft.correctness"
     ]
+
+
+def test_demo_profile_uses_frozen_lower_floors_and_still_validates_evidence(bundle):
+    inputs_path = bundle / "inputs.json"
+    inputs = json.loads(inputs_path.read_text())
+    inputs["rubric_version"] = "noka-three-way-demo-v2"
+    write_json(inputs_path, inputs)
+    for leg in ("base", "osft", "osft-rag"):
+        manifest_path = bundle / leg / "leg.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["inputs_sha256"] = digest(inputs_path)
+        write_json(manifest_path, manifest)
+    for leg, correct in (("base", 27), ("osft", 8), ("osft-rag", 25)):
+        write_judge(bundle / leg, correct)
+        refresh_file_digest(bundle / leg, "judge.json")
+
+    exit_code, report = compare(bundle)
+    assert exit_code == 0 and report["status"] == "pass"
+    assert report["rubric_version"] == inputs["rubric_version"]
+    assert report["threshold"] == 0.45
+    baseline = {check["name"]: check["pass"] for check in report["baseline_checks"]}
+    assert baseline["osft_vs_base.correctness"] is False
+    (bundle / "osft-rag" / "responses.jsonl").write_text("unbound data")
+    assert compare(bundle)[1]["status"] == "error"
 
 
 def test_digest_mismatch_is_an_error_before_scores_are_read(bundle):

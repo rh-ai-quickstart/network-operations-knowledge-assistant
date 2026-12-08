@@ -76,11 +76,18 @@ def _grade_rows(
 
 
 def grade_answer(
-    scorer: Correctness | Guidelines, fixture: dict, answer: str, metric: str
+    scorer: Correctness | Guidelines,
+    fixture: dict,
+    answer: str,
+    metric: str,
+    *,
+    flexible_correctness: bool = False,
 ) -> tuple[bool, str | None]:
     """Apply the fixture's correctness or refusal rubric to an existing answer."""
     request = {"inputs": {"request": fixture["question"]}, "outputs": answer}
-    if metric not in {"refusal", "knowledge_gap"}:
+    if flexible_correctness and metric in {"correctness", "contrast"}:
+        request["inputs"]["reference"] = fixture["ground_truth"]
+    elif metric not in {"refusal", "knowledge_gap"}:
         request["expectations"] = {"expected_response": fixture["ground_truth"]}
     feedback = scorer(**request)
     return _passed(feedback, fixture["id"]), feedback.rationale

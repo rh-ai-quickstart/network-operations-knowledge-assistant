@@ -335,6 +335,8 @@ def config_from_values(values: dict) -> PipelineConfig:
         reuse_checkpoint_run_id=values["osft"].get("reuseCheckpointRunId", ""),
         judge_revision=judge.get("revision", ""),
         judge_key_secret=judge.get("secretName") or judge.get("keySecret", ""),
+        ragas_max_workers=(pipelines_values.get("ragasJudge") or {}).get("maxWorkers", 2),
+        eval_quality_profile=pipelines_values.get("evalQualityProfile", "strict"),
         embedding_url=embedding.get("url", ""),
         embedding_revision=embedding.get("revision", ""),
         embedding_key_secret=embedding.get("keySecret", ""),

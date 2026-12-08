@@ -9,6 +9,7 @@ from urllib.error import URLError
 from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
+from common.evaluation_policy import RUBRICS, STRICT_RUBRIC
 from common.k8s import evaluation_predictor_name
 from noka_pipeline.up_pipeline import (
     CompiledPipeline,
@@ -478,7 +479,11 @@ class Orchestrator:
             raise RunFailed(_failure_message(pipeline, run_id, stop))
         try:
             uri, sha = _promotion(
-                pipeline, storage, run_id, self.config.values["serving"]["modelId"]
+                pipeline,
+                storage,
+                run_id,
+                self.config.values["serving"]["modelId"],
+                rubric=RUBRICS[self.config.values["pipelines"].get("evalQualityProfile", "strict")],
             )
         except (UpError, PipelineError, BotoCoreError, ClientError) as error:
             raise RunFailed(
@@ -738,23 +743,33 @@ def _failure_message(pipeline: Pipeline, run_id: str, state: str) -> str:
     return f"KFP run {run_id} ended in {state}. Gate status: {verdict if verdict in ('reject', 'error') else 'unavailable'}."
 
 
-def _promotion(pipeline: Pipeline, storage: Storage, run_id: str, model: str) -> tuple[str, str]:
+def _promotion(
+    pipeline: Pipeline, storage: Storage, run_id: str, model: str, *, rubric: str = STRICT_RUBRIC
+) -> tuple[str, str]:
     receipt = pipeline.read_record(run_id, "promotion.json")
     gate_bytes = pipeline.read_record_bytes(run_id, "gate.json")
     if not receipt or not gate_bytes:
         raise UpError(f"KFP run {run_id} did not publish its promotion evidence.")
     gate = parse_record(run_id, gate_bytes)
-    return _validate_promotion(storage, run_id, model, receipt, gate, gate_bytes)
+    return _validate_promotion(storage, run_id, model, receipt, gate, gate_bytes, rubric=rubric)
 
 
 def _validate_promotion(
-    storage: Storage, run_id: str, model: str, receipt: dict, gate: dict, gate_bytes: bytes
+    storage: Storage,
+    run_id: str,
+    model: str,
+    receipt: dict,
+    gate: dict,
+    gate_bytes: bytes,
+    *,
+    rubric: str = STRICT_RUBRIC,
 ) -> tuple[str, str]:
     registry = receipt.get("registry") or {}
     uri = receipt.get("promoted_checkpoint_uri")
     candidate = receipt.get("candidate_manifest_sha256")
     if not (
         gate.get("policy") == RECEIPT_POLICY
+        and gate.get("rubric_version", STRICT_RUBRIC) == rubric
         and gate.get("status") == "pass"
         and gate.get("passed") is True
         and candidate

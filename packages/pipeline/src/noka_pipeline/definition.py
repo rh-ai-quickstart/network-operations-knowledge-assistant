@@ -128,6 +128,8 @@ class PipelineConfig:
     reuse_checkpoint_run_id: str = ""
     judge_revision: str = ""
     judge_key_secret: str = ""
+    ragas_max_workers: int = 2
+    eval_quality_profile: str = "strict"
     embedding_url: str = ""
     embedding_revision: str = ""
     embedding_key_secret: str = ""
@@ -345,7 +347,6 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             set_image_pull_policy(train_task, "Always")
             set_timeout(train_task, config.step_timeouts.train)
             train_task.after(sdg_task)
-
             if config.reuse_checkpoint_run_id:
                 _s4_env(train_task, config.bucket)
 

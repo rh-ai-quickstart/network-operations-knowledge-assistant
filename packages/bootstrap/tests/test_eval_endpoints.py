@@ -226,6 +226,22 @@ def test_teardown_rejects_service_owned_by_other_run():
     assert cluster.get("Service", svc_name)
 
 
+def test_predictor_only_teardown_keeps_rag_until_final_cleanup():
+    cluster = Cluster()
+    cluster.create(predictor_manifest(RUN, "candidate", INPUTS, CANDIDATE, PROFILE))
+    for manifest in endpoints._rag_network(RUN, "ogx", endpoints.OGX_PORT):
+        cluster.create(manifest)
+
+    endpoints._down(cluster, RUN, "candidate-predictor", endpoints.time.monotonic() + 5)
+
+    assert not cluster.get("InferenceService", RUN.predictor("candidate"))
+    assert cluster.get("Service", RUN.name("ogx"))
+    assert cluster.get("NetworkPolicy", RUN.name("ogx"))
+    endpoints._down(cluster, RUN, "all", endpoints.time.monotonic() + 5)
+    assert not cluster.get("Service", RUN.name("ogx"))
+    assert not cluster.get("NetworkPolicy", RUN.name("ogx"))
+
+
 def test_cli_rag_verifies_source_and_publishes_endpoint_identity(tmp_path, monkeypatch):
     def artifact(name, payload):
         path = tmp_path / name
@@ -237,7 +253,9 @@ def test_cli_rag_verifies_source_and_publishes_endpoint_identity(tmp_path, monke
     monkeypatch.setattr(endpoints, "_predictor_ready", lambda *_args: True)
     monkeypatch.setattr(endpoints, "_owned_deployment_ready", lambda *_args: True)
     monkeypatch.setattr(endpoints, "_seed_rag", lambda *_args: None)
-    monkeypatch.setattr(endpoints, "_probe_rag", lambda *_args: True)
+    probe_results = iter((False, True))
+    monkeypatch.setattr(endpoints, "_probe_rag", lambda *_args: next(probe_results))
+    monkeypatch.setattr(endpoints.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(endpoints, "_rag_config", lambda *_args: [])
     rc = endpoints.main(
         [
@@ -300,12 +318,24 @@ def test_only_current_predictor_pod_can_make_service_ready(monkeypatch):
             "metadata": {"name": "ready-pod", "ownerReferences": [_owner(replica)]},
         }
     )
+    service_name = RUN.name("base-svc")
+    cluster.create(
+        {
+            "kind": "EndpointSlice",
+            "metadata": {
+                "name": "base-service-initial",
+                "labels": {"kubernetes.io/service-name": service_name},
+            },
+            "endpoints": None,
+        }
+    )
+    assert not endpoints._ready_service_pods(cluster, service_name)
     cluster.create(
         {
             "kind": "EndpointSlice",
             "metadata": {
                 "name": "base-service-ready",
-                "labels": {"kubernetes.io/service-name": RUN.name("base-svc")},
+                "labels": {"kubernetes.io/service-name": service_name},
             },
             "endpoints": [
                 {

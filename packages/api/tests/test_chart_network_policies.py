@@ -95,6 +95,23 @@ def test_guarded_promoted_serving_allows_init_and_eval_paths():
     assert ("NetworkPolicy", "gpt-oss-20b-vllm-ingress") not in resources
 
 
+def test_guarded_pipeline_can_reach_shared_ogx_embeddings():
+    restricted = render("--set", "guardrails.enabled=true,pipelines.enabled=true")
+    assert all(
+        "noka-eval-role" not in peer.get("matchLabels", {})
+        for peer in ingress(restricted, "ogx", "ogx-ai", 8321)
+    )
+    resources = render(
+        "--set",
+        "guardrails.enabled=true,pipelines.enabled=true,pipelines.evalEmbedding.allowSharedIngress=true",
+    )
+    peers = ingress(resources, "ogx", "ogx-ai", 8321)
+    assert peers[-1] == {
+        "matchLabels": {"noka-eval-role": "score"},
+        "matchExpressions": [{"key": "pipeline/runid", "operator": "Exists"}],
+    }
+
+
 def test_guarded_cpu_dev_limits_llama_server():
     resources = render("-f", str(CHART / "values-dev.yaml"), "--set", "guardrails.enabled=true")
     ogx = {"matchLabels": resources["Service", "ogx-ai"]["selector"]}

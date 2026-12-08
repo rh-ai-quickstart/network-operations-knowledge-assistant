@@ -10,6 +10,7 @@ from bootstrap.eval_checkpoint import fetch_verified, write_candidate
 from bootstrap.model_sync import ModelSyncError
 from bootstrap.promote import main
 from common.checkpoint_manifest import MANIFEST_NAME, write_manifest
+from common.evaluation_policy import DEMO_RUBRIC
 from common.mlflow import MlflowRegistryError
 
 from tests.fake_s3 import FakeS3Client
@@ -104,6 +105,22 @@ def test_strict_promotion_binds_report_and_served_manifest(comparison, tmp_path)
         client.objects[(BUCKET, f"{DESTINATION_PREFIX}/{MANIFEST_NAME}")]
         == (client.objects[(BUCKET, f"{RAW_PREFIX}/{MANIFEST_NAME}")])
     )
+
+
+def test_demo_promotion_requires_explicit_profile_and_absolute_checks(comparison, monkeypatch):
+    _, report, gate, receipt, args = comparison
+    report["rubric_version"] = DEMO_RUBRIC
+    report["composite"] = 0.5
+    report["checks"] = [
+        check for check in report["checks"] if check["name"] in comparison_promotion.ABSOLUTE_CHECKS
+    ]
+    report["baseline_checks"] = [{"name": "osft_vs_base.correctness", "pass": False}]
+    gate.write_text(json.dumps(report))
+    assert main(args) == 1
+    assert not receipt.exists()
+    monkeypatch.setenv("EVAL_QUALITY_PROFILE", "demo")
+    assert main(args) == 0
+    assert receipt.exists()
 
 
 def test_strict_promotion_blocks_post_eval_checkpoint_mutation(comparison, tmp_path):

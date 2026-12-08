@@ -6,8 +6,14 @@ dataset_path: GSMA/ot-lite
 dataset_name: oranbench
 test_split: test
 output_type: multiple_choice
-doc_to_text: "Question: {{question}}\nAnswer:"
-doc_to_choice: choices
+doc_to_text: |-
+  {% set labels = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' -%}
+  Question: {{ question.strip() }}
+  {% for choice in choices -%}
+  {{ labels[loop.index0] }}. {{ choice }}
+  {% endfor -%}
+  Answer:
+doc_to_choice: "{{ 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'[:choices|length] | list }}"
 doc_to_target: answer
 doc_to_decontamination_query: question
 metric_list:
@@ -15,4 +21,4 @@ metric_list:
     aggregation: mean
     higher_is_better: true
 metadata:
-  version: 1.0
+  version: 2.0

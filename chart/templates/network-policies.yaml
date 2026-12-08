@@ -44,7 +44,12 @@ spec:
 {{- $ogxPeers = list $ogx }}
 {{- $bffPeers = append $bffPeers $ogx }}
 {{- $modelPeers = append $modelPeers $ogx }}
-{{- include "noka.ingressPolicy" (dict "name" "ogx" "labels" $ogxLabels "port" (index .Values "ogx-ai" "service" "port") "peers" (list $bff $seed $smokeTest)) }}
+{{- $ogxClients := list $bff $seed $smokeTest }}
+{{- if and .Values.pipelines.enabled .Values.pipelines.evalEmbedding.allowSharedIngress }}
+{{- $score := dict "matchLabels" (dict "noka-eval-role" "score") "matchExpressions" $pipelineRun.matchExpressions }}
+{{- $ogxClients = append $ogxClients $score }}
+{{- end }}
+{{- include "noka.ingressPolicy" (dict "name" "ogx" "labels" $ogxLabels "port" (index .Values "ogx-ai" "service" "port") "peers" $ogxClients) }}
 {{- if eq .Values.embedding.provider "vllm" }}
 {{- include "noka.ingressPolicy" (dict "name" "embedding-vllm" "labels" (dict $app "embedding-vllm") "port" 8080 "peers" $ogxPeers) }}
 {{- end }}

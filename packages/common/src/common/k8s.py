@@ -22,14 +22,15 @@ from uuid import UUID
 
 import requests
 
+EVALUATION_PREDICTOR_SUFFIX_LENGTH = 20
+EVALUATION_OGX_PORT = 8321
+RUN_LOCAL_EMBEDDING = "run-local"
+
 SA_TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 SA_CA_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
 SA_NAMESPACE_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 FIELD_MANAGER = "noka-bootstrap"
 REQUEST_TIMEOUT_SECONDS = 30.0
-
-EVALUATION_PREDICTOR_SUFFIX_LENGTH = 20
-EVALUATION_OGX_PORT = 8321
 
 # (group, version, plural) per managed kind; group "" is core v1.
 KIND_API = {

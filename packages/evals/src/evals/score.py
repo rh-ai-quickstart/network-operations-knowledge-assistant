@@ -2,11 +2,16 @@
 
 import argparse
 import json
+import logging
+import math
 import os
 import shutil
 import sys
+from functools import partial
 from pathlib import Path
 from statistics import fmean
+
+from common.evaluation_policy import DEMO_RUBRIC
 
 from evals.collect import LEG_PHASES
 from evals.composite import RAGAS_METRICS, as_finite_score
@@ -17,6 +22,7 @@ from evals.pipeline_inputs import (
     build_judge,
     configured_embedding,
     configured_judge,
+    configured_rubric,
     read_object,
     service_url,
     sha256_file,
@@ -27,9 +33,14 @@ from evals.pipeline_inputs import (
 )
 
 RESULT_SET_MAPPING = {"noc": "correctness", "off_topic": "refusal", "contrast": "contrast"}
+DEFAULT_RAGAS_MAX_WORKERS = 2
+RAGAS_RATE_LIMIT_ATTEMPTS = 9
+RAGAS_METRIC_RETRIES = 2
 
 
-def _grade_answers(fixtures: dict, answers: dict, scorers: tuple) -> dict:
+def _grade_answers(
+    fixtures: dict, answers: dict, scorers: tuple, *, flexible: bool = False
+) -> dict:
     from evals.judge import grade_answer
 
     correctness, refusal, knowledge_gap = scorers
@@ -44,7 +55,9 @@ def _grade_answers(fixtures: dict, answers: dict, scorers: tuple) -> dict:
                 passed, _ = grade_answer(knowledge_gap, fixture, answer, "knowledge_gap")
             else:
                 scorer = refusal if metric == "refusal" else correctness
-                passed, _ = grade_answer(scorer, fixture, answer, metric)
+                passed, _ = grade_answer(
+                    scorer, fixture, answer, metric, flexible_correctness=flexible
+                )
             details[metric].append({"id": fixture_id, "passed": passed})
     return {
         **{metric: fmean(row["passed"] for row in rows) for metric, rows in details.items()},
@@ -68,6 +81,9 @@ def _ragas_evaluate(records: list[dict], judge: dict, embedding: dict) -> list[d
     from ragas.run_config import RunConfig
 
     timeout = float(os.environ.get("REQUEST_TIMEOUT_SECONDS", DEFAULT_REQUEST_TIMEOUT_SECONDS))
+    workers = int(os.environ.get("EVAL_RAGAS_MAX_WORKERS", DEFAULT_RAGAS_MAX_WORKERS))
+    if workers < 1:
+        raise ValueError("EVAL_RAGAS_MAX_WORKERS must be positive")
     scoring_model = ChatOpenAI(
         base_url=judge["url"],
         model=judge["model"],
@@ -75,6 +91,11 @@ def _ragas_evaluate(records: list[dict], judge: dict, embedding: dict) -> list[d
         timeout=timeout,
         api_key=os.getenv("EVAL_JUDGE_API_KEY") or "EMPTY",
         max_retries=0,
+        model_kwargs=(
+            {"response_format": {"type": "json_object"}}
+            if configured_rubric() == DEMO_RUBRIC
+            else {}
+        ),
     )
     scoring_embeddings = OpenAIEmbeddings(
         base_url=embedding["url"],
@@ -84,21 +105,53 @@ def _ragas_evaluate(records: list[dict], judge: dict, embedding: dict) -> list[d
         max_retries=0,
         check_embedding_ctx_length=False,
     )
-    evaluation = evaluate(
-        EvaluationDataset.from_list(records),
-        metrics=[
-            Faithfulness(),
-            ResponseRelevancy(),
-            LLMContextPrecisionWithReference(name="context_precision"),
-            LLMContextRecall(),
-        ],
+    evaluate_rows = partial(
+        evaluate,
         llm=LangchainLLMWrapper(scoring_model),
         embeddings=LangchainEmbeddingsWrapper(scoring_embeddings),
-        run_config=RunConfig(timeout=timeout, max_retries=2),
-        raise_exceptions=True,
-        show_progress=False,
+        run_config=RunConfig(
+            timeout=timeout, max_workers=workers, max_retries=RAGAS_RATE_LIMIT_ATTEMPTS
+        ),
+        raise_exceptions=False,
+        show_progress=True,
     )
-    return list(evaluation.scores)
+    metrics = [
+        Faithfulness(),
+        ResponseRelevancy(),
+        LLMContextPrecisionWithReference(name="context_precision"),
+        LLMContextRecall(),
+    ]
+
+    def score_rows(subset, selected_metrics):
+        return list(
+            evaluate_rows(EvaluationDataset.from_list(subset), metrics=selected_metrics).scores
+        )
+
+    # The executor includes raw parser input in exception logs.
+    executor_log = logging.getLogger("ragas.executor")
+    previously_disabled = executor_log.disabled
+    executor_log.disabled = True
+    try:
+        scores = score_rows(records, metrics)
+        for metric in metrics:
+            _retry_missing_metric(records, scores, metric, score_rows)
+        return scores
+    finally:
+        executor_log.disabled = previously_disabled
+
+
+def _retry_missing_metric(records: list[dict], scores: list[dict], metric, score_rows) -> None:
+    for _ in range(RAGAS_METRIC_RETRIES):
+        pending = [index for index, row in enumerate(scores) if not math.isfinite(row[metric.name])]
+        if not pending:
+            return
+        print(f"Retrying {metric.name} for {len(pending)} fixtures", flush=True)
+        retried = score_rows([records[index] for index in pending], [metric])
+        for index, row in zip(pending, retried, strict=True):
+            scores[index][metric.name] = row[metric.name]
+    if any(not math.isfinite(row[metric.name]) for row in scores):
+        print(f"RAGAS {metric.name} is incomplete after retries", file=sys.stderr)
+        raise ValueError(f"RAGAS {metric.name} is incomplete after retries")
 
 
 def _score_rag(fixtures: list[dict], answers: dict, judge: dict, embedding: dict) -> dict:
@@ -211,7 +264,7 @@ def _write_leg(
 
 
 def _verify_scoring_identity(inputs: dict, legs: dict) -> None:
-    judge, embedding = configured_judge(), configured_embedding()
+    judge, embedding = configured_judge(), configured_embedding(inputs["run_id"])
     if judge != inputs["judge"] or embedding != inputs["embedding"]:
         raise ValueError("scoring service identity disagrees with the frozen manifest")
     predictors = {leg: metadata["predictor"] for leg, metadata in legs.items()}
@@ -243,19 +296,26 @@ def _score(args: argparse.Namespace) -> None:
     }
     fixtures = verified_fixtures(inputs, args.fixtures_dir)
     _verify_scoring_identity(inputs, legs)
-    scorers = build_judge(inputs["judge"])
+    rubric = configured_rubric()
+    if rubric != inputs["rubric_version"]:
+        raise ValueError("scoring rubric disagrees with the frozen manifest")
+    scorers = build_judge(inputs["judge"], rubric)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if any(args.output_dir.iterdir()):
         raise ValueError("scoring output directory must be empty")
     for leg, source in sources.items():
         answers = _read_answers(source / "responses.jsonl", fixtures, leg)
-        grades = _grade_answers(fixtures, answers, scorers)
+        print(f"Grading {leg} with the independent judge", flush=True)
+        grades = _grade_answers(fixtures, answers, scorers, flexible=rubric == DEMO_RUBRIC)
+        if leg == "osft-rag":
+            print("Starting RAGAS metrics", flush=True)
         ragas = (
             _score_rag(fixtures["noc"], answers, inputs["judge"], inputs["embedding"])
             if leg == "osft-rag"
             else None
         )
         _write_leg(args.output_dir / leg, source, legs[leg], grades, ragas)
+        print(f"Finished scoring {leg}", flush=True)
     shutil.copyfile(args.inputs, args.output_dir / "inputs.json")
     shutil.copyfile(args.candidate, args.output_dir / "candidate.json")
 

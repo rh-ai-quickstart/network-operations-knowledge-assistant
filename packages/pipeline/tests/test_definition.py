@@ -324,6 +324,32 @@ def test_step_timeouts(compiled):
     assert executors["exec-eval-score"]["activeDeadlineSeconds"] == "14400"
 
 
+def test_eval_role_labels_only_the_scoring_executor(compiled):
+    executors = platform_executors(compiled)
+    labeled = {
+        name
+        for name, options in executors.items()
+        if options.get("podMetadata", {}).get("labels", {}).get("noka-eval-role") == "score"
+    }
+    assert labeled == {"exec-eval-score"}
+
+
+def test_private_embedding_profile_releases_predictor_before_scoring(tmp_path):
+    compiled = compile_config(
+        tmp_path / "pipeline.yaml", embedding_url="run-local", ragas_max_workers=1
+    )
+    tasks = evaluation_dag(compiled["ir"])
+    score_dependencies = tasks["eval-score"]["dependentTasks"]
+    release = next(
+        tasks[name] for name in score_dependencies if name.startswith("eval-endpoints-down")
+    )
+    phase = release["inputs"]["parameters"]["phase"]["runtimeValue"]["constant"]
+    assert phase == "candidate-predictor"
+    score_environment = env_of(container_of(compiled, "eval-score"))
+    assert score_environment["EVAL_EMBEDDING_API_URL"] == "run-local"
+    assert score_environment["EVAL_RAGAS_MAX_WORKERS"] == "1"
+
+
 def test_step_timeouts_follow_the_config(tmp_path):
     compiled = compile_config(
         tmp_path / "pipeline.yaml",
