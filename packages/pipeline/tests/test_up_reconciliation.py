@@ -87,7 +87,40 @@ def test_migration_restores_the_saved_secret_before_helm(tmp_path):
 
     recovered = deploy._prepare_secret(cluster, config, "s4-credentials", None, True)
     assert recovered["data"] == keys
-    assert cluster.apply.call_args.args[0]["metadata"]["name"] == "s4-credentials"
+    applies = [call.args[0]["metadata"]["name"] for call in cluster.apply.call_args_list]
+    # The primary is restored from the migration copy first, then the
+    # migration copy is refreshed from the restored secret.
+    assert applies == ["s4-credentials", "noka-up-migration-s4-credentials"]
+
+
+def test_backing_secrets_keep_a_migration_copy_after_every_run(tmp_path):
+    config = _gpu_config(tmp_path)
+    cluster = Mock(namespace=config.namespace)
+    data = {
+        "user": "cG9zdGdyZXM=",
+        "password": "cGFzcw==",
+        "host": "cGd2ZWN0b3I=",
+        "port": "NTQzMg==",
+        "dbname": "cmFn",
+    }
+    existing = {"metadata": {"name": "pgvector"}, "data": data}
+    cluster.get.side_effect = [existing, {}]
+
+    recovered = deploy._prepare_secret(cluster, config, "pgvector", None, True)
+
+    assert recovered["data"] == data
+    backup = cluster.apply.call_args.args[0]
+    assert backup["metadata"]["name"] == "noka-up-migration-pgvector"
+    assert backup["data"] == data
+
+
+def test_fresh_pgvector_credentials_fail_fast_against_a_surviving_database(tmp_path):
+    config = _gpu_config(tmp_path)
+    cluster = Mock(namespace=config.namespace)
+    cluster.get.side_effect = [{}, {}, {"metadata": {"name": "pg-data-pgvector-0"}}]
+
+    with pytest.raises(UpError, match="pg-data-pgvector-0"):
+        deploy._prepare_secret(cluster, config, "pgvector", None, False)
 
 
 def test_promotion_receipt_is_checked_against_the_staged_manifest():

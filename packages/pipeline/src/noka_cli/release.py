@@ -14,6 +14,127 @@ SEED_TIMEOUT = 60 * 60
 JOB_TEMPLATES = {"bootstrap": "bootstrap", "seed": "seed", "modelSync": "model-sync"}
 JOB_HASH_LENGTH = 12
 
+# The ownership keys Helm validates before adopting an existing object.
+HELM_MANAGED_BY = "app.kubernetes.io/managed-by"
+HELM_RELEASE_NAME = "meta.helm.sh/release-name"
+HELM_RELEASE_NAMESPACE = "meta.helm.sh/release-namespace"
+
+# Chart-rendered claims whose request must never fall below the live
+# claim: the API rejects decrease patches, failing the whole upgrade
+# after the durable storage was once grown. Maps the rendered claim name
+# to the values path its size comes from; a grown claim without an entry
+# fails loudly instead of surfacing as a cryptic mid-upgrade API error.
+PVC_VALUES_PATHS = {
+    "model-cache": ("llm-service", "modelCache", "size"),
+    "s4-data": ("aws-compatible-storage", "storage", "data", "size"),
+    "sdg-teacher-cache": ("sdg", "teacher", "cacheSize"),
+}
+STORAGE_UNITS = {
+    "Ki": 1024,
+    "Mi": 1024**2,
+    "Gi": 1024**3,
+    "Ti": 1024**4,
+    "Pi": 1024**5,
+    "Ei": 1024**6,
+}
+
+
+def storage_bytes(quantity: str) -> int:
+    """Kubernetes storage quantity to bytes (binary suffixes, as here)."""
+    text = str(quantity).strip()
+    for suffix, unit in STORAGE_UNITS.items():
+        if text.endswith(suffix):
+            return int(text[: -len(suffix)]) * unit
+    return int(text)
+
+
+def _live_items(cluster: Cluster, kind: str) -> dict[str, dict]:
+    """Existing objects of a kind in the namespace, by name."""
+    try:
+        listing = cluster.get(kind)
+    except UpError:
+        # An unreadable kind (missing CRD) is Helm's error to raise.
+        return {}
+    return {item["metadata"]["name"]: item for item in listing.get("items", [])}
+
+
+def reconcile_storage(values: dict, manifests: list[dict], live: dict[str, dict]) -> bool:
+    """Raise chart PVC values to the size of grown durable claims.
+
+    Claims only grow, so a rendered request below the live claim is a
+    shrink patch the API rejects. Returns True when values changed.
+    """
+    changed = False
+    for manifest in manifests:
+        if manifest.get("kind") != "PersistentVolumeClaim":
+            continue
+        name = manifest["metadata"]["name"]
+        claim = live.get(name)
+        if not claim:
+            continue
+        rendered = manifest["spec"]["resources"]["requests"]["storage"]
+        existing = claim["spec"]["resources"]["requests"]["storage"]
+        if storage_bytes(existing) <= storage_bytes(rendered):
+            continue
+        path = PVC_VALUES_PATHS.get(name)
+        if not path:
+            raise UpError(
+                f"Claim {name} requests {existing}, larger than the chart's "
+                f"{rendered}, and no values path is known to raise it. Grow the "
+                "chart value or delete the claim."
+            )
+        node = values
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] = existing
+        print(f"Raised {name} to {existing} to match the durable claim", flush=True)
+        changed = True
+    return changed
+
+
+def adopt_orphans(cluster: Cluster, release: str, manifests: list[dict]) -> None:
+    """Give Helm ownership metadata to chart-rendered objects that already
+    exist without it, so install adopts them instead of failing with
+    "invalid ownership metadata" (leftovers from manual applies or
+    pre-upgrade releases). Objects owned by a different release are a
+    real conflict and fail loudly instead of being stolen."""
+    by_kind: dict[str, list[dict]] = {}
+    for manifest in manifests:
+        if manifest.get("kind"):
+            by_kind.setdefault(manifest["kind"], []).append(manifest)
+    for kind, group in by_kind.items():
+        existing = _live_items(cluster, kind)
+        for manifest in group:
+            name = manifest["metadata"]["name"]
+            claim = existing.get(name)
+            if not claim:
+                continue
+            metadata = claim.get("metadata", {})
+            annotations = metadata.get("annotations") or {}
+            owner = annotations.get(HELM_RELEASE_NAME)
+            if owner not in (None, "", release):
+                raise UpError(
+                    f"{kind} {name} belongs to Helm release {owner}; resolve the conflict manually."
+                )
+            labels = metadata.get("labels") or {}
+            if (
+                owner == release
+                and annotations.get(HELM_RELEASE_NAMESPACE) == cluster.namespace
+                and labels.get(HELM_MANAGED_BY) == "Helm"
+            ):
+                continue
+            cluster.check_write()
+            cluster.oc(
+                "annotate",
+                kind,
+                name,
+                f"{HELM_RELEASE_NAME}={release}",
+                f"{HELM_RELEASE_NAMESPACE}={cluster.namespace}",
+                "--overwrite",
+            )
+            cluster.oc("label", kind, name, f"{HELM_MANAGED_BY}=Helm", "--overwrite")
+            print(f"Adopted existing {kind} {name} into release {release}", flush=True)
+
 
 def digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -50,16 +171,25 @@ class Release:
         )
         return [manifest for manifest in yaml.safe_load_all(output) if manifest]
 
+    def _reconcile_apply(self, values: dict) -> None:
+        """Before Helm touches the cluster: grow PVC values to durable
+        claims and adopt chart-rendered objects left without ownership."""
+        manifests = self.render(values)
+        if reconcile_storage(values, manifests, _live_items(self.cluster, "PersistentVolumeClaim")):
+            manifests = self.render(values)
+        adopt_orphans(self.cluster, self.name, manifests)
+
     def apply(self, values: dict) -> int:
+        deployment = deepcopy(values)
+        self._reconcile_apply(deployment)
         checksum = command(
             "sh",
             str(self.root / "scripts/ogx-run-config-checksum.sh"),
             self.name,
             str(self.chart),
             self.cluster.namespace,
-            *self._write_values(values),
+            *self._write_values(deployment),
         ).strip()
-        deployment = deepcopy(values)
         if checksum:
             annotations = deployment["ogx-ai"].setdefault("podAnnotations", {})
             annotations["noka.io/ogx-run-config-checksum"] = checksum

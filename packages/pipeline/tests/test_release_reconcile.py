@@ -1,0 +1,105 @@
+"""Pre-apply reconciliation: PVC growth and Helm orphan adoption."""
+
+from unittest.mock import Mock
+
+import pytest
+from noka_cli.cluster import UpError
+from noka_cli.release import adopt_orphans, reconcile_storage, storage_bytes
+
+
+def test_storage_bytes_parses_binary_suffixes_and_plain_bytes():
+    assert storage_bytes("1Ki") == 1024
+    assert storage_bytes("2Gi") == 2 * 1024**3
+    assert storage_bytes("1024") == 1024
+
+
+def _claim(name: str, size: str) -> dict:
+    return {
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": name},
+        "spec": {"resources": {"requests": {"storage": size}}},
+    }
+
+
+def test_reconcile_storage_raises_the_chart_value_to_a_grown_claim():
+    values = {"llm-service": {"modelCache": {"size": "30Gi"}}}
+    manifests = [_claim("model-cache", "30Gi")]
+
+    assert reconcile_storage(values, manifests, {"model-cache": _claim("model-cache", "60Gi")})
+    assert values["llm-service"]["modelCache"]["size"] == "60Gi"
+
+
+def test_reconcile_storage_leaves_matching_claims_alone():
+    values = {"llm-service": {"modelCache": {"size": "60Gi"}}}
+    manifests = [_claim("model-cache", "60Gi")]
+
+    assert not reconcile_storage(values, manifests, {"model-cache": _claim("model-cache", "60Gi")})
+    assert values["llm-service"]["modelCache"]["size"] == "60Gi"
+
+
+def test_reconcile_storage_fails_loudly_for_unmappable_claims():
+    with pytest.raises(UpError, match="pg-data-pgvector-0"):
+        reconcile_storage(
+            {},
+            [_claim("pg-data-pgvector-0", "5Gi")],
+            {"pg-data-pgvector-0": _claim("pg-data-pgvector-0", "20Gi")},
+        )
+
+
+def _existing(name: str, owner: str = "", namespace: str = "", managed_by: str = "") -> dict:
+    metadata: dict = {"name": name, "annotations": {}, "labels": {}}
+    if owner:
+        metadata["annotations"]["meta.helm.sh/release-name"] = owner
+    if namespace:
+        metadata["annotations"]["meta.helm.sh/release-namespace"] = namespace
+    if managed_by:
+        metadata["labels"]["app.kubernetes.io/managed-by"] = managed_by
+    return {"metadata": metadata}
+
+
+def _manifest(name: str) -> dict:
+    return {"kind": "Pipeline", "metadata": {"name": name}}
+
+
+def test_adopt_orphans_patches_missing_ownership():
+    cluster = Mock(namespace="noka")
+    cluster.get.return_value = {"items": [_existing("noka-fine-tuning")]}
+
+    adopt_orphans(cluster, "noka", [_manifest("noka-fine-tuning")])
+
+    annotate = cluster.oc.call_args_list[0].args
+    label = cluster.oc.call_args_list[1].args
+    assert annotate == (
+        "annotate",
+        "Pipeline",
+        "noka-fine-tuning",
+        "meta.helm.sh/release-name=noka",
+        "meta.helm.sh/release-namespace=noka",
+        "--overwrite",
+    )
+    assert label == (
+        "label",
+        "Pipeline",
+        "noka-fine-tuning",
+        "app.kubernetes.io/managed-by=Helm",
+        "--overwrite",
+    )
+
+
+def test_adopt_orphans_skips_settled_and_absent_objects():
+    cluster = Mock(namespace="noka")
+    settled = _existing("owned", owner="noka", namespace="noka", managed_by="Helm")
+    cluster.get.return_value = {"items": [settled]}
+
+    adopt_orphans(cluster, "noka", [_manifest("owned"), _manifest("absent")])
+
+    cluster.oc.assert_not_called()
+    cluster.check_write.assert_not_called()
+
+
+def test_adopt_orphans_refuses_to_steal_from_another_release():
+    cluster = Mock(namespace="noka")
+    cluster.get.return_value = {"items": [_existing("shared", owner="other")]}
+
+    with pytest.raises(UpError, match="belongs to Helm release other"):
+        adopt_orphans(cluster, "noka", [_manifest("shared")])

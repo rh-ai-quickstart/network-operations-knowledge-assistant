@@ -622,7 +622,11 @@ aws-compatible-storage:
     secretAccessKey: s4secret
   storage:
     data:
-      size: 20Gi
+      # Durable default: the API rejects shrink patches, so this must stay
+      # >= any claim this release ever grew (model mirrors in the bucket
+      # accumulate; gp3-csi supports online expansion). `noka_cli up`
+      # additionally raises rendered sizes to grown claims automatically.
+      size: 60Gi
 
 # ─── Subchart: llm-service (vLLM + KServe) ──────────────────────
 # All real serving runs here (CPU default; values-gpu.yaml flips to gpu).
@@ -637,7 +641,11 @@ llm-service:
   # Persistent HF download cache (templates/model-cache.yaml) — the
   # subchart's vllm-home volume is an emptyDir.
   modelCache:
-    size: 30Gi
+    # Durable default: the API rejects shrink patches, so this must stay
+    # >= any claim this release ever grew (model snapshots accumulate;
+    # gp3-csi supports online expansion). `noka_cli up` additionally
+    # raises rendered sizes to grown claims automatically.
+    size: 60Gi
   # Full override of the subchart's env list (Helm replaces lists
   # wholesale, so HOME/HF_HUB_OFFLINE/VLLM_SKIP_WARMUP are re-declared):
   # HF_TOKEN moves off the subchart's huggingface-secret (which this chart

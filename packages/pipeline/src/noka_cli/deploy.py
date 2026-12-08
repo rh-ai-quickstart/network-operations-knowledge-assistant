@@ -32,7 +32,7 @@ from .checks import (
     wait_predictor,
 )
 from .cluster import Cluster, UpError, healthy, request, wait_for
-from .config import Config, new_secret, validate_comparison_profile
+from .config import PGVECTOR_SECRET, Config, new_secret, validate_comparison_profile
 from .release import Release, digest, job_name
 from .state import ReleaseState, release_lock
 from .storage import SEED_DATASET_KEY, Storage, corpus_digest, open_storage, secret_value
@@ -47,6 +47,10 @@ BACKING_SECRETS = {
     "pgvector": ("user", "password", "host", "port", "dbname"),
     "s4-credentials": ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
 }
+# The pgvector StatefulSet's claim (subchart fullname "pgvector" +
+# volumeClaimTemplate "pg-data"): a surviving claim means the database
+# was initialized with credentials a fresh Secret would not match.
+PGVECTOR_DATA_CLAIM = "pg-data-pgvector-0"
 STAGED_MANIFEST = "_manifest.json"
 RECEIPT_POLICY = "noka-three-way-v1"
 
@@ -124,6 +128,14 @@ def _prepare_secret(
         cluster.apply(restored)
         existing = restored
     if not (desired or existing) and name in config.required_secrets:
+        if name == PGVECTOR_SECRET and cluster.get("pvc", PGVECTOR_DATA_CLAIM):
+            raise UpError(
+                f"Secret {name} is gone but database claim {PGVECTOR_DATA_CLAIM} "
+                "survived: a fresh random password would be rejected by the "
+                f"existing database. Delete claim {PGVECTOR_DATA_CLAIM} for a "
+                "fresh database, or set PGVECTOR_PASSWORD to the original "
+                "credential."
+            )
         desired = None if installed else new_secret(config, name)
         if not desired:
             raise UpError(f"Provision the required Secret {name} before deploying.")
@@ -131,6 +143,15 @@ def _prepare_secret(
         _sync_secret(cluster, name, existing, desired)
         existing = cluster.get("secret", name)
     _check_secret(name, existing)
+    if name in BACKING_SECRETS:
+        # Backing-service credentials outlive the release: refresh the
+        # migration copy every run so a deleted primary (an uninstall of a
+        # release that owned it) restores instead of regenerating random
+        # credentials the surviving database would reject.
+        saved = _secret_copy(existing, cluster.namespace)
+        saved["metadata"]["name"] = backup_name
+        cluster.apply(saved)
+        return _secret_copy(existing, cluster.namespace)
     annotations = existing.get("metadata", {}).get("annotations", {})
     if annotations.get("meta.helm.sh/release-name") == config.release:
         saved = _secret_copy(existing, cluster.namespace)
