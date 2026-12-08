@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 METADATA_FILENAME = "train_metadata.json"
 CHECKPOINT_NAME_ENV = "CHECKPOINT_NAME"
 IGNORE_LABEL = -100
+QWEN3_ROTARY_BUFFERS = {"model.rotary_emb.inv_freq", "model.rotary_emb.original_inv_freq"}
+SAFETENSORS_INDEX = "model.safetensors.index.json"
 # mini_trainer/osft_utils.py MODEL_CONFIGS["gpt-oss"]. Explicit patterns
 # preserve the backend's GPT-OSS targets for resumed checkpoints with arbitrary paths.
 GPT_OSS_TARGETS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"]
@@ -200,6 +202,7 @@ def _publish_checkpoint(
         raise RuntimeError(f"expected one final Hugging Face checkpoint, found {len(checkpoints)}")
     _check_training_metrics(work_dir)
     checkpoint = checkpoints[0]
+    _normalize_checkpoint(checkpoint)
     metadata = {**asdict(config), "samples": sample_count}
     (checkpoint / METADATA_FILENAME).write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
@@ -208,6 +211,46 @@ def _publish_checkpoint(
         write_manifest(checkpoint)
     checkpoint.rename(output_dir)
     _upload_or_keep_local(config, settings, output_dir)
+
+
+def _normalize_checkpoint(checkpoint: Path) -> None:
+    config = json.loads((checkpoint / "config.json").read_bytes())
+    if config.get("model_type") != "qwen3":
+        return
+    # Mini Trainer exports these generated RoPE buffers. Qwen3 reconstructs
+    # them from its config, and vLLM expects only the persisted weights.
+    index_path = checkpoint / SAFETENSORS_INDEX
+    if not index_path.is_file():
+        _strip_rotary_buffers(checkpoint / "model.safetensors")
+        return
+    index = json.loads(index_path.read_bytes())
+    weight_map = index["weight_map"]
+    buffer_names = QWEN3_ROTARY_BUFFERS & weight_map.keys()
+    if not buffer_names:
+        return
+    shards = {weight_map.pop(name) for name in buffer_names}
+    removed_bytes = sum(_strip_rotary_buffers(checkpoint / shard) for shard in sorted(shards))
+    if "total_size" in index.get("metadata", {}):
+        index["metadata"]["total_size"] -= removed_bytes
+    index_path.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _strip_rotary_buffers(shard: Path) -> int:
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    with safe_open(shard, framework="pt", device="cpu") as source:
+        keys = set(source.keys())
+        buffers = keys & QWEN3_ROTARY_BUFFERS
+        if not buffers:
+            return 0
+        removed_bytes = sum(source.get_tensor(name).nbytes for name in buffers)
+        weights = {name: source.get_tensor(name) for name in sorted(keys - buffers)}
+        with tempfile.TemporaryDirectory(prefix="noka-export-", dir=shard.parent) as scratch:
+            replacement = Path(scratch) / shard.name
+            save_file(weights, replacement, metadata=source.metadata())
+            replacement.replace(shard)
+    return removed_bytes
 
 
 def _check_training_metrics(work_dir: Path) -> None:

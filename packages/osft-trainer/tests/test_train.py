@@ -76,11 +76,43 @@ def configure_upload(monkeypatch):
 def save_final_checkpoint(output_dir: Path) -> None:
     checkpoint = output_dir / "hf_format" / "samples_1"
     checkpoint.mkdir(parents=True)
-    for filename in FINAL_FILES:
-        (checkpoint / filename).touch()
+    (checkpoint / "config.json").write_text('{"model_type": "gpt_oss"}', encoding="utf-8")
+    (checkpoint / "model.safetensors").touch()
     (output_dir / "training_metrics_0.jsonl").write_text(
         '{"step": 1, "loss": 0.5, "grad_norm": 0.75}\n', encoding="utf-8"
     )
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_qwen3_export_keeps_weights_and_removes_generated_buffers(tmp_path, sharded):
+    torch = pytest.importorskip("torch")
+    safetensors = pytest.importorskip("safetensors.torch")
+    weights = {"model.norm.weight": torch.ones(4)}
+    buffers = dict.fromkeys(train.QWEN3_ROTARY_BUFFERS, torch.arange(4))
+    tensors = {**weights, **{name: tensor.clone() for name, tensor in buffers.items()}}
+    shard = "model-00001-of-00002.safetensors" if sharded else "model.safetensors"
+    safetensors.save_file(tensors, tmp_path / shard, metadata={"format": "pt"})
+    (tmp_path / "config.json").write_text('{"model_type": "qwen3"}')
+    index_path = tmp_path / train.SAFETENSORS_INDEX
+    if sharded:
+        index_path.write_text(
+            json.dumps(
+                {
+                    "metadata": {"total_size": sum(tensor.nbytes for tensor in tensors.values())},
+                    "weight_map": dict.fromkeys(tensors, shard),
+                }
+            )
+        )
+
+    train._normalize_checkpoint(tmp_path)
+
+    exported = safetensors.load_file(tmp_path / shard)
+    assert exported.keys() == weights.keys()
+    assert torch.equal(exported["model.norm.weight"], weights["model.norm.weight"])
+    if sharded:
+        index = json.loads(index_path.read_bytes())
+        assert index["weight_map"] == dict.fromkeys(weights, shard)
+        assert index["metadata"]["total_size"] == weights["model.norm.weight"].nbytes
 
 
 @pytest.fixture
