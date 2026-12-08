@@ -1,12 +1,17 @@
 # NeMo Guardrails server for Kubernetes and Compose.
 # Kubernetes mounts the rails ConfigMap into the same config directory.
-FROM python:3.12-slim
+# UBI base (same registry/source as the other images): Docker Hub is not
+# an allowed pull source on restricted clusters.
+FROM registry.access.redhat.com/ubi9/python-312:latest
 
 # Pinned: the relied-on surface is version-gated (/healthz from v0.24.0,
 # /v1/checks and config_ids mode from ~v0.23.0) — an unpinned install
 # resolving older silently breaks the compose healthcheck and parity with
 # the chart deployment. The [server] extra is required by
 # `nemoguardrails server` (uvicorn/fastapi are not in the base install).
+# The UBI python image defaults to an unprivileged user; the system-site
+# install needs root.
+USER root
 RUN pip install --no-cache-dir "nemoguardrails[server]==0.25.0"
 
 COPY chart/files/guardrails/ /config/noka/

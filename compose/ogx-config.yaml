@@ -5,6 +5,7 @@ version: 2
 image_name: starter
 apis:
   - batches
+  - file_processors
   - files
   - inference
   - responses
@@ -17,7 +18,7 @@ providers:
       config:
         base_url: http://llama-server:8080/v1
         api_token: fake
-        max_tokens: 4096
+        max_tokens: 8192
         tls_verify: false
     - provider_id: sentence-transformers
       provider_type: inline::sentence-transformers
@@ -33,6 +34,15 @@ providers:
         persistence:
           namespace: vector_io::pgvector
           backend: kv_default
+  file_processors:
+    - provider_id: auto
+      provider_type: inline::auto
+      config:
+        # clean_text would collapse whitespace runs and drop blank
+        # lines before chunking; the seed job's pre-chunked uploads
+        # (static single-chunk strategy, bootstrap.seed_corpus
+        # ATTACH_CHUNKING_STRATEGY) must land byte-exact, so it is off.
+        clean_text: false
   files:
     - provider_id: meta-reference-files
       provider_type: inline::localfs
@@ -58,7 +68,19 @@ providers:
             backend: sql_default
             max_write_queue_size: 10000
             num_writers: 4
-  tool_runtime: []
+  tool_runtime:
+    - provider_id: brave-search
+      provider_type: remote::brave-search
+      config:
+        api_key: ${env.BRAVE_SEARCH_API_KEY:=}
+        max_results: 3
+    - provider_id: tavily-search
+      provider_type: remote::tavily-search
+      config:
+        api_key: ${env.TAVILY_SEARCH_API_KEY:=}
+        max_results: 3
+    - provider_id: model-context-protocol
+      provider_type: remote::model-context-protocol
   batches:
     - provider_id: reference
       provider_type: inline::reference
@@ -95,12 +117,15 @@ registered_resources:
       model_id: ${env.NOKA_MODEL_ID:=openai/gpt-oss-20b}
       provider_id: noka-llm
       model_type: llm
-    - metadata: {}
-      # Embedding model (packaged default: the GSMA OTel small model,
-      # matching chart/values.yaml embedding.modelId). Registered
-      # explicitly: the inline sentence-transformers provider's own
-      # list_models() hardcodes nomic, but startup validates
-      # vector_stores.default_embedding_model against the merged table.
+    # Embedding model (packaged default: the GSMA OTel small model,
+    # matching chart/values.yaml embedding.modelId). Registered
+    # explicitly: the inline sentence-transformers provider's own
+    # list_models() hardcodes nomic, but startup validates
+    # vector_stores.default_embedding_model against the merged table.
+    # embedding_dimension must match chart embedding.dimension (768
+    # for the 109M model) — it becomes the pgvector column width.
+    - metadata:
+        embedding_dimension: 768
       model_id: farbodtavakkoli/OTel-Embedding-109M
       provider_id: sentence-transformers
       model_type: embedding
@@ -108,7 +133,9 @@ registered_resources:
   datasets: []
   scoring_fns: []
   benchmarks: []
-  tool_groups: []
+  tool_groups:
+    - toolgroup_id: builtin::websearch
+      provider_id: tavily-search
 server:
   port: 8321
 telemetry:

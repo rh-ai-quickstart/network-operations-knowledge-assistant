@@ -195,10 +195,11 @@ jobs:
             echo "needed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # The training path: trainer/pipeline packages, the chart's
+          # The training path: trainer/pipeline/common packages (the image
+          # bakes packages/common and the root workspace lock), the chart's
           # training wiring (manifest, TrainJob/DSPA/SDG templates, values,
           # appVersion), and the build contract.
-          PATTERN='^(packages/osft-trainer/|packages/pipeline/|chart/files/pipeline-manifest\.yaml|chart/templates/(osft-|pipeline|dspa|sdg)|chart/values[^/]*\.yaml|chart/Chart\.yaml|Makefile)'
+          PATTERN='^(packages/osft-trainer/|packages/pipeline/|packages/common/|chart/files/pipeline-manifest\.yaml|chart/templates/(osft-|pipeline|dspa|sdg)|chart/values[^/]*\.yaml|chart/Chart\.yaml|Makefile|pyproject\.toml|uv\.lock)'
           if git diff --name-only "${BASE_SHA}" "${GITHUB_SHA}" | grep -Eq "${PATTERN}"; then
             echo "Training path changed; building the trainer image."
             echo "needed=true" >> "$GITHUB_OUTPUT"

@@ -309,9 +309,12 @@ containers-build-guardrails:
 	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-guardrails:$(IMAGE_TAG) -f serving/guardrails/Containerfile .
 
 # OSFT trainer: built on demand for GPU clusters running the TrainJob;
-# not part of containers-build (the torch image is huge).
-containers-build-osft:
-	$(CONTAINER_TOOL) build -t $(IMAGE_REGISTRY)/noka-osft-trainer:$(IMAGE_TAG) -f packages/osft-trainer/Containerfile .
+# not part of containers-build (the torch image is huge). Same guards as
+# the main containers-build path: dockerignore-guard (the build context
+# is the repo root) and the amd64 platform pin (the train group's CUDA
+# wheels are x86-64 builds).
+containers-build-osft: dockerignore-guard
+	$(CONTAINER_TOOL) build --platform linux/amd64 -t $(IMAGE_REGISTRY)/noka-osft-trainer:$(IMAGE_TAG) -f packages/osft-trainer/Containerfile .
 
 ## containers-push-osft: push the osft trainer image
 containers-push-osft:

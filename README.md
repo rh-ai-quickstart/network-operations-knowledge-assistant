@@ -116,7 +116,8 @@ This quickstart can be deployed by a regular OpenShift user with:
 
 - Permission to create a project (namespace) and deploy into it via Helm
 - Permission to run workloads that consume GPUs in that namespace (GPU path)
-- No cluster-admin access required — the chart creates all of its RBAC (including the namespace-scoped MLflow role binding) inside the release namespace
+
+No cluster-admin access is needed for the base deployment. One caveat: the optional MLflow and Data Science Pipelines role bindings the chart can create reference cluster-scoped ClusterRoles, and OpenShift's escalation rules let only a user who already holds the granted permissions create such a binding — on restricted clusters an administrator must pre-provision that RBAC out-of-band (the chart's `mlflow.rbac.create=false` expects exactly that; `make up` exposes it as `MLFLOW_CREATE_RBAC`).
 
 
 ## Deploy
@@ -164,15 +165,13 @@ This builds the six application images (`noka-bff`, `noka-ui`, `noka-bootstrap`,
 3. Deploy to your OpenShift cluster:
 
 ```bash
-make deploy SERVING_DEVICE=gpu NAMESPACE=<your-namespace>
+make preflight
+make up
 ```
 
-The target runs `helm upgrade --install`, creates the namespace if needed, pulls subchart dependencies, and waits for post-install jobs (the first install downloads model weights and seeds the corpus, so allow up to 30 minutes on the GPU path). If you built and pushed your own images in step 2, use the same registry and tag when deploying:
+`make preflight` validates the selected deployment profile and the cluster's capabilities; `make up` reconciles the Helm release, waits for verified serving, seeds and verifies the corpus, and prints the chatbot URL (see [Deploy with `make up`](#deploy-with-make-up) for the per-profile details). The first install downloads model weights and seeds the corpus, so allow up to 30 minutes. If you built and pushed your own images in step 2, put the same registry and tag in `.env` (`IMAGE_REGISTRY`, `IMAGE_TAG`) so `make up` deploys them.
 
-```bash
-make deploy SERVING_DEVICE=gpu NAMESPACE=<your-namespace> \
-  IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_TAG="$IMAGE_TAG"
-```
+The lower-level `make deploy` target (a direct `helm upgrade --install` that creates the namespace if needed, pulls subchart dependencies, and waits for post-install jobs) remains available for scripted or standalone use — with one caveat: on the GPU profile the chart keeps the chatbot UI and BFF scaled to zero until a promoted checkpoint URI is pinned, so `make deploy SERVING_DEVICE=gpu` alone does not bring up the chatbot and `make verify-deploy` fails against it. Use `make up`, which applies the profile (on GPU it pins `SERVING_CHECKPOINT_URI` or runs the training pipeline) before starting the chatbot.
 
 #### Model
 
@@ -207,6 +206,8 @@ make deploy HELM_SET="--set guardrails.enabled=true"
 Keep the Helm setting in your gitignored `.env` to apply it on subsequent deploys. When enabled, the BFF checks input before forwarding it and buffers the complete model reply and citations until output approval. A rejection blocks the content. An unavailable moderator or invalid verdict returns an error without releasing the content. The Services status check uses a moderation canary.
 
 ### Validating the deployment
+
+`make up` already verifies the deployment it reconciles: it waits for verified serving, sends an end-to-end chat request, and prints the chatbot URL. The standalone smoke test below applies to `make deploy` runs (CPU profiles, or GPU with a pinned `SERVING_CHECKPOINT_URI` — on a bare GPU deploy the chatbot workloads are scaled to zero and the check fails by design):
 
 1. Run the post-install smoke test:
 
@@ -295,13 +296,13 @@ To remove the deployment:
 
 ### Served model
 
-GPT-OSS 20B (MXFP4, ~13 GB weights). On the GPU path it is served by vLLM 0.11.x behind a KServe `InferenceService` (rawDeployment mode, 32768-token context) and on the CPU path (the chart default) by the vLLM CPU ServingRuntime behind the same KServe `InferenceService` (8192-token context) — both downloaded once to a persistent 30 Gi `model-cache` PVC. The dev flag (`cpu-dev`) instead serves the pre-converted GGUF checkpoint with llama.cpp's `llama-server` in a 16 Gi pod. The model id is registered in the OGX orchestrator as `noka-llm/openai/gpt-oss-20b` and in the platform MLflow registry with its S3 artifact source.
+GPT-OSS 20B (MXFP4, ~13 GB weights). On the GPU path the base model is served by vLLM (`vllm/vllm-openai:v0.11.1`) behind a KServe `InferenceService` (RawDeployment mode, 32768-token context); a promoted fine-tuned checkpoint takes over the same Service through the chart's promoted predictor, which runs a newer vLLM (`v0.34.0`) because tuned checkpoints need the newer Transformers tokenizer serialization. On the CPU path (the chart default) the model is served by the vLLM CPU ServingRuntime behind the same KServe `InferenceService` (8192-token context) — both downloaded once to a persistent 30 Gi `model-cache` PVC. The dev flag (`cpu-dev`) instead serves the pre-converted GGUF checkpoint with llama.cpp's `llama-server` in a 16 Gi pod. The model id is registered in the OGX orchestrator as `noka-llm/openai/gpt-oss-20b` and in the platform MLflow registry with its S3 artifact source.
 
 **cpu-dev-path model source.** The GGUF is resolved through the platform MLflow model registry (registered model `gpt-oss-20b-gguf`, `serving.cpu.modelRegistry.modelName`): the bootstrap job looks up the highest registered version, takes its `s3://` source, and fetches the object onto the shared models volume — skipping the download entirely when the local file already matches (ETag check). On a fresh cluster with an empty registry, the first deploy self-stages once: the job downloads the GGUF from `serving.cpu.modelUrl`, uploads it to S4, and registers the version, so every later deploy resolves it from the registry. Set `serving.cpu.modelRegistry.enabled=false` for the plain S4/`modelUrl` path (the Kind CI overlay does — it has no platform MLflow).
 
 **Serving a different model.** `make deploy MODEL_URL=https://.../other.gguf` (or `MODEL_URL` in `.env`) switches the served GGUF: the shared-volume path, the S4 key, and the MLflow registry name all derive from the URL's filename, so the new model stages and registers under its own name (`other`) instead of mixing versions into the default `gpt-oss-20b-gguf` entry. `MODEL_NAME` overrides the derived registry name.
 
-**Continuous refresh.** Re-training on new corpus documents is incremental, not from-scratch: `packages/bootstrap` resolves the previous eval-gated checkpoint (`checkpoint_sync.resolve_training_base`) and passes it to the OSFT run as `--resume-from-checkpoint` — the trainer downloads it from S4 itself (marker-gated), so there is no manual staging step, and the chart exposes the same knob as `osft.resumeFromCheckpoint` — and the promoted version records the chain (`CheckpointLineage.parent_checkpoint` lineage tag in the platform MLflow, via `promote-checkpoint --parent-checkpoint`). New model versions are meant to reach the GPU serving layer through a canary ramp (`canary.canary_rollout_plan`, `canaryTrafficPercent` 10/25/50/100) rather than a hard cutover; the KServe Serverless-mode prerequisite for live traffic splitting is recorded in that module as remaining work.
+**Continuous refresh.** Re-training on new corpus documents is incremental, not from-scratch: `packages/bootstrap` resolves the previous eval-gated checkpoint (`checkpoint_sync.resolve_training_base`) and passes it to the OSFT run as `--resume-from-checkpoint` — the trainer downloads it from S4 itself (marker-gated), so there is no manual staging step, and the chart exposes the same knob as `osft.resumeFromCheckpoint` — and the promoted version records the chain (`CheckpointLineage.parent_checkpoint` lineage tag in the platform MLflow, via `promote-checkpoint --parent-checkpoint`). Activation is a checkpoint pin, not a live traffic split: pin the promoted version's S3 URI (`SERVING_CHECKPOINT_URI` + `make up`) and the predictor restarts on it. A canary rollout plan (`packages/bootstrap/src/bootstrap/canary.py`) exists as an unwired prototype only — nothing calls it, and KServe Serverless mode, its prerequisite for live traffic splitting, is not deployed.
 
 ### Deploy with `make up`
 
@@ -354,6 +355,8 @@ The CPU dataset step validates the rows and logs the source URI and SHA-256 snap
 The per-run hyperparameters include epochs, effective batch size, learning rate, and unfreeze ratio. A full run compares the pinned base model without retrieval, the OSFT candidate without retrieval, and the same candidate with an isolated RAG stack built from the frozen corpus. Judge checks cover correctness, off-topic refusal, and contrast questions across all three legs. Telecom-QA and ORANBench multiple-choice checks compare the base and OSFT-only legs. RAGAS measures the OSFT + RAG leg.
 
 The gate requires a four-percentage-point correctness improvement at each step, no regression on refusal or contrast, and no regression on either multiple-choice benchmark. It also enforces correctness of at least 0.75 for both candidate legs, off-topic refusal of at least 0.90 for OSFT + RAG, RAGAS faithfulness of at least 0.70, and a composite score of at least 0.70. Missing or inconsistent evidence fails the gate. A passing run stages the checkpoint under `models/` and publishes run-scoped receipts. It registers the checkpoint when MLflow is enabled, which automatic activation requires. The pipeline cleans up the temporary evaluation endpoints through its exit handler. The static chart TrainJob remains available for manual training when pipelines are disabled.
+
+**Evaluation quality profile.** `EVAL_QUALITY_PROFILE` in `.env` selects the gate's rubric version. `strict` (default, rubric `noka-three-way-v1`) applies the hard thresholds above, including the improvement checks. `demo` (rubric `noka-three-way-demo-v2`) is for small-model smoke tests only: the improvement checks become advisory (recorded in the report, not gating) and the absolute floors drop — OSFT correctness 0.05, OSFT + RAG correctness 0.30, refusal 0.15, faithfulness 0.30, composite 0.45. A checkpoint promoted under `demo` is smoke-verified, not quality-verified.
 
 #### Serve the promoted checkpoint
 
@@ -419,6 +422,7 @@ User-facing configuration lives in `.env` (see `.env.example`). The Makefile loa
 | `MODEL_PATH` / `MODEL_URL` | llama-server | GGUF location on the shared volume, or download URL when absent |
 | `CTX_SIZE` / `PORT` | llama-server | Context window (default 8192) and listen port |
 | `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` | evals | OpenAI-compatible endpoint of the model under evaluation |
+| `EVAL_QUALITY_PROFILE` | evals/pipeline | Gate rubric: `strict` (default, `noka-three-way-v1` — hard improvement checks and the full thresholds) or `demo` (`noka-three-way-demo-v2` — advisory improvement checks and relaxed floors, small-model smoke tests only) |
 
 ### Security notes
 

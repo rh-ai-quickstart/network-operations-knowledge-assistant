@@ -1,6 +1,6 @@
 # Local CPU-path stack (podman-compose) — mirrors the chart's CPU deployment.
-# The cluster deployment (make deploy) remains the primary target; this file
-# exists for full-stack local demos and future CI.
+# Selected cluster-side via `make up` with SERVING_DEVICE=compose, or run
+# directly for full-stack local demos and future CI.
 #
 #   podman-compose up --build            # long-running services
 #   podman-compose run --rm bootstrap    # upload corpus to S4
@@ -59,6 +59,11 @@ services:
       # served model by setting NOKA_MODEL_ID together with
       # NOKA_MODEL_PATH (llama-server) so the file and id move together.
       NOKA_MODEL_ID: ${NOKA_MODEL_ID:-openai/gpt-oss-20b}
+      # Optional keys for the tool_runtime search providers registered in
+      # compose/ogx-config.yaml (mirrors the chart, which reads them from
+      # the ogx-ai-env Secret). Unset = empty key, same as in-cluster.
+      BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
+      TAVILY_SEARCH_API_KEY: ${TAVILY_SEARCH_API_KEY:-}
     volumes:
       - ./compose/ogx-config.yaml:/app-config/config.yaml:ro,Z
       - ogxdata:/.llama

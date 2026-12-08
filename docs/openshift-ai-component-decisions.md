@@ -18,7 +18,7 @@ analysis, and state code deleted vs wiring added for any new proposal.
 | Component | Decision | Ticket | Reasoning (code deleted vs wiring added) |
 | --- | --- | --- | --- |
 | NeMo Guardrails | **Adopted** | APPENG-7101 | Live chat had zero input/output safety filtering (OGX `moderation_endpoint` empty). Fills a gap; added adapter glue, deleted nothing. Chart wiring merged in the APPENG-7101 pull request ( `guardrails.enabled` defaults to false pending a TrustyAI operator release that ships the NemoGuardrails CR — see `chart/values.yaml`). |
-| EvalHub (MLflow-backed) | **Adopt** | APPENG-7103 | Retires the custom `packages/evals` harness where possible; results land in the platform MLflow we already run. |
+| EvalHub (MLflow-backed) | **Adopted (amended 2026-12-01: platform-side only)** | APPENG-7103 | The quickstart assumes the RHOAI platform MLflow and EvalHub are pre-installed on the cluster (installing platform services is out of quickstart scope) — no EvalHub subchart (LMEvalJob/RagasEvalJob CRDs, PostgreSQL dependency) ships. Eval legs run as plain in-cluster Jobs that log scores as finished MLflow runs, visible in the EvalHub UI; the promotion gate reads them back over the same API. The custom `packages/evals` harness is **kept, not retired**: the platform MLflow has no equivalent of the MCQ/judge/RAGAS legs or the comparison gate, so `run-nightly-evals.sh`/`evals-compare` were deleted (−392 lines) while the legs, gate, and MLflow seam remain. |
 | vLLM CPU (ServingRuntime) | **Adopt** | APPENG-7104 | CPU path joins the GPU path on KServe + vLLM; the DIY llama.cpp serving stack is demoted to a development flag or deleted. |
 | Data Science Pipelines (KFP) | **Adopt (chart wiring landed)** | APPENG-7105 | Vehicle for the fine-tuning chain (GAP-08/11/12/14): platform scheduling/retries/lineage instead of more hand-wired hook Jobs. The DSPA ships in the chart gated on `pipelines.enabled` (default false — needs the DS Pipelines operator), reusing S4 for artifact storage; CI renders the path via `helm template --set pipelines.enabled=true`. The chain pipeline itself lands with the GAP tickets; existing verified-green hook Jobs stay as-is (the earlier blanket decision against a DSPA, recorded in the seed Job, is retired for the fine-tuning chain). |
 | Model Registry | **Keep MLflow** | — (GAP-09) | Repo already registers the served model in the RHOAI operator-managed MLflow on the GPU path (`chart/templates/model-sync.yaml` is gated on `llm-service.enabled`, so the default CPU deployment renders no model-sync Job; `chart/templates/mlflow-rbac.yaml` is gated on `mlflow.enabled`, which defaults to true, so RBAC for the platform MLflow is rendered on every deployment). The standalone component would add an external PostgreSQL, a new v1 API, and S3-to-OCI ModelCar conversion while nothing consumes registry versions programmatically — wiring added, no code deleted. Lineage-metadata follow-up: APPENG-7093 (GAP-03, closed). |
@@ -30,11 +30,9 @@ analysis, and state code deleted vs wiring added for any new proposal.
 
 ## Production-serving rule
 
-Target (APPENG-7104, in progress): models will be served with OpenShift AI
-tools (KServe InferenceService + vLLM ServingRuntime) on every deployment
-path used for real serving, and llama.cpp will be demoted to a development
-flag. Current state: only the GPU overlay (`chart/values-gpu.yaml`) uses
-KServe + vLLM; the chart's default CPU path (`serving.device: cpu` in
-`chart/values.yaml`) still serves via the llama.cpp llama-server Deployment
-(`chart/templates/llama-server.yaml`). Local iteration without a cluster is
-compose.yml's `llama-server` service.
+Landed (APPENG-7104): every deployment path used for real serving uses
+OpenShift AI tools — the GPU overlay (`chart/values-gpu.yaml`) and the
+chart's default CPU path (`serving.device: cpu` in `chart/values.yaml`)
+both serve via KServe + vLLM. llama.cpp is demoted to a development flag
+(`serving.device: cpu-dev`, `chart/values-dev.yaml`), and local iteration
+without a cluster is compose.yml's `llama-server` service.
