@@ -76,10 +76,11 @@ DEFAULT_WAIT_TIMEOUT_SECONDS = 900
 # The demo corpus (bootstrap job writes) and the proprietary documents
 # (operator writes); both flow through one Docling parse.
 INGEST_S3_PREFIXES = (CORPUS_S3_PREFIX, DOCUMENTS_S3_PREFIX)
-# Tokenizer for HybridChunker token counting: matched to the embedding
-# model's tokenizer family, tokenizer files only (no weights). Any
+# Tokenizer for HybridChunker token counting: the tokenizer of the
+# embedding model the chart actually serves (chart value
+# embedding.modelId), tokenizer files only (no weights). Any
 # AutoTokenizer-loadable model works; override for offline mirrors.
-DEFAULT_CHUNK_TOKENIZER_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_CHUNK_TOKENIZER_MODEL = "farbodtavakkoli/OTel-Embedding-109M"
 # Attach-time chunking strategy: store each pre-chunked upload verbatim.
 # An omitted strategy (or ``auto``) makes OGX's file processor re-chunk
 # the file server-side — 800-token windows with 400-token overlap — so
@@ -177,16 +178,18 @@ def _chunk_tokenizer():
     The tokenizer files are tiny and ungated, so the download is a
     one-time seed-job cost; when the Hub is unreachable (air-gapped
     cluster, offline dev loop) the whitespace-counting WordTokenizer
-    keeps the seed running with approximate token counts, loudly.
+    keeps the seed running with approximate token counts — loudly: the
+    fallback degrades every chunk boundary, so it logs at ERROR and can
+    never pass unnoticed in the job logs again.
     """
     model = os.environ.get("CHUNK_TOKENIZER_MODEL", DEFAULT_CHUNK_TOKENIZER_MODEL)
     if os.environ.get("HF_HUB_OFFLINE") == "1":
-        logger.warning("HF_HUB_OFFLINE=1: chunk token counts fall back to whitespace")
+        logger.error("HF_HUB_OFFLINE=1: chunk token counts fall back to whitespace")
         return WordTokenizer(max_tokens=DEFAULT_CHUNK_MAX_TOKENS)
     try:
         return hf_chunk_tokenizer(model, DEFAULT_CHUNK_MAX_TOKENS)
     except Exception as error:  # noqa: BLE001 - best effort by contract
-        logger.warning(
+        logger.error(
             "chunk tokenizer %r unavailable (%s); chunk token counts fall back to whitespace",
             model,
             error,

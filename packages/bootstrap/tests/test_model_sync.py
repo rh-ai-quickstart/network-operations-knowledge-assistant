@@ -127,6 +127,32 @@ def test_sync_skips_download_when_s4_complete(tmp_path, monkeypatch):
     assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
 
 
+def test_sync_skip_survives_a_multi_page_staged_listing(tmp_path, monkeypatch):
+    """A single list_objects_v2 call caps at 1000 keys — a snapshot that
+    large would look unstaged and be re-uploaded on every deploy."""
+    client = FakeS3Client(page_size=1)
+    client.buckets.add(BUCKET)
+    client._put(BUCKET, "models/openai/gpt-oss-20b/config.json", b"stale copy")
+    client._put(BUCKET, "models/openai/gpt-oss-20b/_complete", b"")
+    downloads: list[str] = []
+    registrations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_sync, "_register_mlflow", lambda name, source: registrations.append((name, source))
+    )
+
+    results = sync_model(
+        settings=make_settings(),
+        client=client,
+        scratch_dir=tmp_path,
+        downloader=make_downloader(tmp_path, downloads),
+    )
+
+    assert downloads == []
+    assert client.upload_calls == []
+    assert client.objects[(BUCKET, "models/openai/gpt-oss-20b/config.json")] == b"stale copy"
+    assert results == {f"s3://{BUCKET}/models/openai/gpt-oss-20b": "(already staged)"}
+
+
 def test_sync_registers_when_s4_marker_present_but_unregistered(tmp_path, monkeypatch):
     """The completion marker gates only the download/upload: a first run
     whose registration failed (or a fresh MLflow DB against a surviving

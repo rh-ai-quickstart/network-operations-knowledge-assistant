@@ -49,6 +49,7 @@ import os
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -201,13 +202,26 @@ def find_model_version(
 def _search_model_versions(tracking_uri: str, token: str, workspace: str) -> list[dict]:
     """Every model version in the workspace (name filtering is client-side).
 
-    An empty result is the RBAC-drift signature the module docstring
-    documents — reads are permission-filtered, not 403-guarded, so a
-    workspace with no read Role is indistinguishable from a genuinely
-    empty one. Escalated to warning so it is not lost in hook noise.
+    Search pages are followed via ``next_page_token`` until exhausted —
+    a workspace with more versions than one page holds would otherwise
+    silently truncate the client-side name filter (a re-registration
+    probe that cannot see its own version duplicates it). An empty
+    result is the RBAC-drift signature the module docstring documents —
+    reads are permission-filtered, not 403-guarded, so a workspace with
+    no read Role is indistinguishable from a genuinely empty one.
+    Escalated to warning so it is not lost in hook noise.
     """
-    response = _request("GET", tracking_uri, token, workspace, MODEL_VERSIONS_SEARCH)
-    versions = response.get("model_versions", [])
+    versions: list[dict] = []
+    params: dict[str, str] | None = None
+    while True:
+        response = _request(
+            "GET", tracking_uri, token, workspace, MODEL_VERSIONS_SEARCH, params=params
+        )
+        versions.extend(response.get("model_versions", []))
+        page_token = response.get("next_page_token")
+        if not page_token:
+            break
+        params = {"page_token": page_token}
     if not versions:
         logger.warning(
             "model-versions search: 0 versions in the workspace "
@@ -239,7 +253,7 @@ def _post(
     body: dict,
     tolerated_codes: tuple[str, ...] = (),
 ) -> dict:
-    return _request("POST", base_url, token, workspace, path, body, tolerated_codes)
+    return _request("POST", base_url, token, workspace, path, body, tolerated_codes=tolerated_codes)
 
 
 def _request(
@@ -250,11 +264,15 @@ def _request(
     path: str,
     body: dict | None = None,
     tolerated_codes: tuple[str, ...] = (),
+    params: dict[str, str] | None = None,
 ) -> dict:
     if not base_url.endswith(MLFLOW_STATIC_PREFIX):
         base_url += MLFLOW_STATIC_PREFIX
+    url = base_url + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
     data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(base_url + path, data=data, method=method)
+    request = urllib.request.Request(url, data=data, method=method)
     request.add_header("Authorization", f"Bearer {token}")
     request.add_header("X-MLFLOW-WORKSPACE", workspace)
     if data is not None:

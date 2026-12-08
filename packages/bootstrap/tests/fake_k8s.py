@@ -59,11 +59,15 @@ class FakeTransportError(Exception):
 class FakeSession:
     def __init__(self, server: "FakeK8sServer") -> None:
         self._server = server
+        self.closed = False
 
     def send(
         self, request: FakeRequest, timeout: float | None = None, verify: bool | str = True
     ) -> FakeResponse:
         return self._server.handle(request)
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class FakeK8sServer:

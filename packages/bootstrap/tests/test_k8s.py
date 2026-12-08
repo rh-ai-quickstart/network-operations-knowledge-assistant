@@ -37,6 +37,46 @@ def test_client_requires_api_url_token_and_namespace(monkeypatch):
         K8sClient()
 
 
+def test_client_without_an_api_host_fails_instead_of_building_an_empty_host_url(monkeypatch):
+    """No KUBERNETES_SERVICE_HOST and no K8S_API_URL must be a clear
+    configuration error — not a client pointed at "https://:443"."""
+    monkeypatch.delenv("K8S_API_URL", raising=False)
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.delenv("KUBERNETES_SERVICE_PORT", raising=False)
+    monkeypatch.setenv("K8S_TOKEN", "test-token")
+    monkeypatch.setenv("K8S_NAMESPACE", NAMESPACE)
+
+    with pytest.raises(K8sError, match="API address, token, and namespace are all required"):
+        K8sClient()
+
+
+def test_client_reuses_one_session_across_requests(monkeypatch):
+    """Every API call used to mint a fresh requests.Session, leaking its
+    connection pool; one client must hold one session."""
+    import common.k8s
+
+    server = FakeK8sServer(NAMESPACE)
+    patch_k8s(monkeypatch, server)
+    original_session = common.k8s.requests.Session
+    created: list = []
+
+    def counting_session():
+        session = original_session()
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(common.k8s.requests, "Session", counting_session)
+    client = K8sClient()
+    client.apply({"kind": "ConfigMap", "metadata": {"name": "run-config"}, "data": {}})
+    client.get("ConfigMap", "run-config")
+    client.delete("ConfigMap", "run-config")
+
+    assert len(created) == 1
+
+    client.close()
+    assert created[0].closed is True
+
+
 def test_apply_stores_and_get_round_trips(monkeypatch):
     client, server = make_client(monkeypatch)
     manifest = {

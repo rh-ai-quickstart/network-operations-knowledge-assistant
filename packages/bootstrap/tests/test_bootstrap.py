@@ -101,7 +101,9 @@ def set_mlflow_env(monkeypatch):
 def test_resolve_model_version_picks_highest(monkeypatch):
     set_mlflow_env(monkeypatch)
 
-    def fake_request(method, base_url, token, workspace, path, body=None, tolerated_codes=()):
+    def fake_request(
+        method, base_url, token, workspace, path, body=None, tolerated_codes=(), params=None
+    ):
         assert (method, path) == ("GET", "/api/2.0/mlflow/model-versions/search")
         # Platform quirk: every version in the workspace comes back; the
         # name filter is the client's job.

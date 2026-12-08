@@ -35,6 +35,11 @@ USER root
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
+# OpenShift restricted-v2 runs this image under an arbitrary UID: point
+# HOME/HF_HOME at /tmp so HuggingFace clients (AutoTokenizer in the seed
+# job, snapshot/hf downloads) can write their cache instead of failing
+# on the unwritable /.cache and silently degrading.
+ENV HOME=/tmp HF_HOME=/tmp/hf
 COPY corpus /app/corpus
 RUN chown -R 1001:0 /app && chmod -R g+rwX /app
 # The base image already ships unprivileged uid 1001 ("default"); run as it.

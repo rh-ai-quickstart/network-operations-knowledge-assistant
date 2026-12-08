@@ -272,6 +272,47 @@ def test_find_model_version_matches_name_and_source(monkeypatch):
     assert request["url"] == TRACKING_URI + "/mlflow/api/2.0/mlflow/model-versions/search"
 
 
+def test_find_model_version_follows_search_pages(monkeypatch):
+    """A workspace larger than one search page must not truncate the
+    client-side name+source filter — a probe that cannot see its own
+    version on a later page would duplicate the registration."""
+    fake = FakeUrlopen(
+        [
+            FakeResponse(
+                {
+                    "model_versions": [
+                        {"name": "other-model", "source": "s3://bucket/other", "version": "1"}
+                    ],
+                    "next_page_token": "page-2",
+                }
+            ),
+            FakeResponse(
+                {
+                    "model_versions": [
+                        {"name": "gpt-oss-20b-osft", "source": "s3://bucket/run-1", "version": "2"}
+                    ]
+                }
+            ),
+        ]
+    )
+    monkeypatch.setattr(mlflow_registry.urllib.request, "urlopen", fake)
+
+    version = mlflow_registry.find_model_version(
+        name="gpt-oss-20b-osft",
+        source="s3://bucket/run-1",
+        tracking_uri=TRACKING_URI,
+        token=TOKEN,
+        workspace=WORKSPACE,
+    )
+
+    assert version == {"name": "gpt-oss-20b-osft", "source": "s3://bucket/run-1", "version": "2"}
+    first, second = fake.requests
+    assert first["url"] == TRACKING_URI + "/mlflow/api/2.0/mlflow/model-versions/search"
+    assert second["url"] == (
+        TRACKING_URI + "/mlflow/api/2.0/mlflow/model-versions/search?page_token=page-2"
+    )
+
+
 def test_find_model_version_returns_none_when_absent(monkeypatch, caplog):
     """An empty workspace read on the name+source probe also logs the 0/0
     warning — the snapshot path consults through find_model_version, so

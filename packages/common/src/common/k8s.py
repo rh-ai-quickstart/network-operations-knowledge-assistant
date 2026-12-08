@@ -76,9 +76,11 @@ class K8sClient:
     ) -> None:
         host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
         port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
-        self.api_url = (
-            api_url or os.environ.get("K8S_API_URL") or f"https://{host}:{port}"
-        ).rstrip("/")
+        # An empty in-cluster host must not become "https://:443" — a
+        # URL that looks configured but cannot work; leave it empty so
+        # the required-fields check below names the real problem.
+        in_cluster_url = f"https://{host}:{port}" if host else ""
+        self.api_url = (api_url or os.environ.get("K8S_API_URL") or in_cluster_url).rstrip("/")
         self.token = token or os.environ.get("K8S_TOKEN") or _read_file(SA_TOKEN_FILE)
         self.ca_file = ca_file or os.environ.get("K8S_CA_FILE") or str(SA_CA_FILE)
         self.namespace = (
@@ -90,6 +92,19 @@ class K8sClient:
                 "(in-cluster service-account projection, or K8S_API_URL/K8S_TOKEN/"
                 "K8S_NAMESPACE)"
             )
+        # One session for the client's lifetime: a new Session per request
+        # leaked a connection pool (and its sockets) on every API call.
+        self._session = requests.Session()
+
+    def close(self) -> None:
+        """Release the underlying HTTP session's connections."""
+        self._session.close()
+
+    def __enter__(self) -> "K8sClient":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
     def apply(self, manifest: dict) -> dict:
         """Create or update one object via server-side apply; returns it.
@@ -186,7 +201,7 @@ class K8sClient:
             data=json.dumps(body).encode() if body is not None else None,
         )
         try:
-            response = requests.Session().send(
+            response = self._session.send(
                 request.prepare(),
                 timeout=REQUEST_TIMEOUT_SECONDS,
                 verify=self.ca_file if Path(self.ca_file).is_file() else True,

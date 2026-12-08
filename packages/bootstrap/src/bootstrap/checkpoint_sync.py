@@ -159,8 +159,8 @@ def sync_checkpoint(
     return {s3_url: str(checkpoint_dir)}
 
 
-def _list_keys(client, bucket: str, prefix: str) -> list[str]:
-    """Every object key under ``prefix``, following S3 pagination.
+def _list_objects(client, bucket: str, prefix: str) -> list[dict]:
+    """Every object entry (``Key``, ``LastModified``, …) under ``prefix``.
 
     A single ``list_objects_v2`` call returns at most 1000 keys, and the
     ``models/{base_model}/osft/`` prefix holds every file of every
@@ -169,19 +169,24 @@ def _list_keys(client, bucket: str, prefix: str) -> list[str]:
     truncated response without a continuation token is an error, never a
     partial answer.
     """
-    keys: list[str] = []
+    entries: list[dict] = []
     request: dict = {"Bucket": bucket, "Prefix": prefix}
     while True:
         page = client.list_objects_v2(**request)
-        keys.extend(entry["Key"] for entry in page.get("Contents", []))
+        entries.extend(page.get("Contents", []))
         if not page.get("IsTruncated"):
-            return keys
+            return entries
         token = page.get("NextContinuationToken")
         if not token:
             raise ModelSyncError(
                 f"S4 listing of s3://{bucket}/{prefix} is truncated but sent no continuation token"
             )
         request["ContinuationToken"] = token
+
+
+def _list_keys(client, bucket: str, prefix: str) -> list[str]:
+    """Every object key under ``prefix``, following S3 pagination."""
+    return [entry["Key"] for entry in _list_objects(client, bucket, prefix)]
 
 
 def _staged(client, bucket: str, prefix: str) -> bool:
@@ -226,17 +231,33 @@ def promoted_checkpoints(
 
     Promoted means staged by ``sync_checkpoint``: the completion marker is
     present, so the checkpoint passed the eval gate. Names are returned
-    oldest-first; per-run names that start with a UTC stamp
-    (``osft-YYYYMMDD-HHMMSS``, as the notebook instructs) sort
-    chronologically by construction.
+    oldest-first, ordered by each checkpoint's completion-marker
+    ``LastModified`` timestamp — the promotion order, not the name:
+    pipeline checkpoint names (``pipeline-<uuid>``) do not sort
+    chronologically, so an alphabetical sort would promote an arbitrary
+    checkpoint instead of the newest one. Names whose marker carries no
+    timestamp sort last, alphabetically.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
     parent_prefix = checkpoint_s3_prefix(base_model, "")
-    keys = _list_keys(client, settings.bucket, parent_prefix)
-    key_set = set(keys)
-    names = {key[len(parent_prefix) :].split("/")[0] for key in keys}
-    return sorted(name for name in names if f"{parent_prefix}{name}/{COMPLETE_MARKER}" in key_set)
+    entries = _list_objects(client, settings.bucket, parent_prefix)
+    key_set = {entry["Key"] for entry in entries}
+    marker_timestamps = {entry["Key"]: entry.get("LastModified") for entry in entries}
+    names = {key[len(parent_prefix) :].split("/")[0] for key in key_set}
+    promoted = [
+        (
+            marker_timestamps.get(f"{parent_prefix}{name}/{COMPLETE_MARKER}"),
+            name,
+        )
+        for name in names
+        if f"{parent_prefix}{name}/{COMPLETE_MARKER}" in key_set
+    ]
+    # Tuples compare (has-timestamp, timestamp, name): None timestamps
+    # never compare against datetimes (the leading bool differs), so a
+    # listing without LastModified degrades to name order, not a crash.
+    promoted.sort(key=lambda item: (item[0] is None, item[0], item[1]))
+    return [name for _timestamp, name in promoted]
 
 
 def latest_promoted_checkpoint(

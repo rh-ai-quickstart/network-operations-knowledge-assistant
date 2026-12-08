@@ -652,12 +652,28 @@ def test_chunk_tokenizer_falls_back_to_whitespace_offline(caplog):
     """No Hub egress must not break the seed job — chunk counts degrade loudly."""
     from bootstrap.docling_parse import DEFAULT_CHUNK_MAX_TOKENS, WordTokenizer
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.ERROR):
         tokenizer = _chunk_tokenizer()
 
     assert isinstance(tokenizer, WordTokenizer)
     assert tokenizer.max_tokens == DEFAULT_CHUNK_MAX_TOKENS
+    # The fallback degrades every chunk boundary — it must log at ERROR
+    # so a restricted-v2 deploy (unwritable HF cache) can never pass
+    # unnoticed and silently serve whitespace-counted chunks.
     assert "fall back to whitespace" in caplog.text
+    assert any(record.levelno == logging.ERROR for record in caplog.records)
+
+
+def test_chunk_tokenizer_default_matches_the_served_embedding_model():
+    """The chunker's token counts must come from the tokenizer family of
+    the embedding model the chart actually serves (embedding.modelId),
+    not an unrelated MiniLM default."""
+    from bootstrap.seed_corpus import (
+        DEFAULT_CHUNK_TOKENIZER_MODEL,
+        DEFAULT_EMBEDDING_MODEL,
+    )
+
+    assert DEFAULT_EMBEDDING_MODEL.endswith(DEFAULT_CHUNK_TOKENIZER_MODEL)
 
 
 def test_seed_raises_on_cross_prefix_name_collision(tmp_path):

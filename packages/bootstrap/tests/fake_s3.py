@@ -1,7 +1,12 @@
 """Minimal in-memory S3 client double for unit tests."""
 
+import datetime as dt
 from io import BytesIO
 from pathlib import Path
+
+# Epoch for the fake's auto-incrementing LastModified stamps: every
+# write is one second later, so write order is timestamp order.
+FAKE_TIMESTAMP_EPOCH = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
 
 
 class ClientError(Exception):
@@ -28,6 +33,10 @@ class FakeS3Client:
         self.download_calls: list[tuple[str, str]] = []
         self.buckets: set[str] = set()
         self.create_bucket_calls: list[str] = []
+        # Monotonic write counter -> per-key LastModified, so listings
+        # expose S3's object timestamps (checkpoint promotion order).
+        self._write_counter = 0
+        self._last_modified: dict[tuple[str, str], dt.datetime] = {}
         # When set, list_objects_v2 paginates via
         # IsTruncated/NextContinuationToken, mirroring real S3's 1000-key
         # pages.
@@ -50,7 +59,7 @@ class FakeS3Client:
         keys = sorted(key for b, key in self.objects if b == Bucket and key.startswith(Prefix))
         start = 0 if ContinuationToken is None else int(ContinuationToken)
         page = keys if self.page_size is None else keys[start : start + self.page_size]
-        contents = [{"Key": key} for key in page]
+        contents = [self._listing_entry(Bucket, key) for key in page]
         if self.truncate_without_token and ContinuationToken is None:
             return {"Contents": contents, "IsTruncated": True}
         if self.page_size is None:
@@ -71,6 +80,20 @@ class FakeS3Client:
 
     def _put(self, bucket: str, key: str, content: bytes) -> None:
         self.objects[(bucket, key)] = content
+        # Every write bumps the object's LastModified, mirroring S3 (a
+        # re-put refreshes the timestamp); objects assigned straight to
+        # ``objects`` bypass this and list without one.
+        self._write_counter += 1
+        self._last_modified[(bucket, key)] = FAKE_TIMESTAMP_EPOCH + dt.timedelta(
+            seconds=self._write_counter
+        )
+
+    def _listing_entry(self, bucket: str, key: str) -> dict:
+        entry = {"Key": key}
+        timestamp = self._last_modified.get((bucket, key))
+        if timestamp is not None:
+            entry["LastModified"] = timestamp
+        return entry
 
     def head_object(self, Bucket: str, Key: str) -> dict:  # noqa: N803
         content = self.objects.get((Bucket, Key))

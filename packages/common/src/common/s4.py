@@ -4,7 +4,8 @@ Single canonical client for every package: the bootstrap jobs (corpus
 upload, artifact fetch, checkpoint staging) and the OSFT trainer
 (checkpoint store) share it. The chart's ``noka.s4Env`` helper feeds
 both the same env contract (``S4_ENDPOINT`` / ``S4_ACCESS_KEY`` /
-``S4_SECRET_KEY`` / ``S4_BUCKET`` / ``S4_SECURE``).
+``S4_SECRET_KEY`` / ``S4_BUCKET`` / ``S4_SECURE``); ``S4_CA_FILE``
+optionally names a CA bundle for internally-signed HTTPS gateways.
 """
 
 import hashlib
@@ -35,6 +36,10 @@ READ_CHUNK_BYTES = 1024 * 1024
 S3_RETRY_MODE = "standard"
 S3_TOTAL_MAX_ATTEMPTS = 5
 S3_SCHEME = "s3://"
+# CA bundle for HTTPS S4 endpoints signed by an internal cluster CA
+# (mirrors MLFLOW_CA_FILE in common.mlflow: per-client, never
+# SSL_CERT_FILE, which would replace the process-wide CA bundle).
+S4_CA_FILE_ENV = "S4_CA_FILE"
 PIPELINE_RECEIPT_PREFIX_ENV = "NOKA_W04_RECEIPTS_PREFIX"
 PIPELINE_RECEIPT_PREFIX = "pipeline-receipts"
 
@@ -117,13 +122,19 @@ class S4Settings:
 
 
 def s4_client(settings: S4Settings):
-    """Build a boto3 S3 client against the S4 endpoint."""
+    """Build a boto3 S3 client against the S4 endpoint.
+
+    ``S4_CA_FILE`` (optional) names a CA bundle for HTTPS endpoints
+    signed by an internal cluster CA; without it boto3 cannot verify
+    the S4 gateway's certificate.
+    """
+    ca_file = os.environ.get(S4_CA_FILE_ENV, "")
     return boto3.client(
         "s3",
         endpoint_url=settings.endpoint or None,
         aws_access_key_id=settings.access_key,
         aws_secret_access_key=settings.secret_key,
-        verify=settings.secure,
+        verify=ca_file if settings.secure and ca_file else settings.secure,
         config=botocore.client.Config(
             signature_version="s3v4",
             retries={"mode": S3_RETRY_MODE, "total_max_attempts": S3_TOTAL_MAX_ATTEMPTS},

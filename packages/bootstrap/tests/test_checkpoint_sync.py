@@ -7,6 +7,7 @@ from bootstrap import checkpoint_sync
 from bootstrap.checkpoint_sync import (
     CheckpointGateError,
     CheckpointLineage,
+    latest_promoted_checkpoint,
     parse_gate_report,
     promoted_checkpoints,
     resolve_training_base,
@@ -450,6 +451,39 @@ def test_promoted_checkpoints_lists_only_complete_ones():
         "osft-20261130-1200",
         "osft-20261201-0900",
     ]
+
+
+def test_promoted_checkpoints_order_by_marker_timestamp_not_name():
+    """Pipeline checkpoint names (pipeline-<uuid>) do not sort
+    chronologically: the newest checkpoint is the one whose completion
+    marker was written last, whatever its name sorts as."""
+    client = FakeS3Client()
+    stage_checkpoint(client, "pipeline-bbbb")
+    # Staged later, but its name sorts first — it must still be newest.
+    stage_checkpoint(client, "pipeline-aaaa")
+
+    assert promoted_checkpoints(BASE_MODEL, settings=make_settings(), client=client) == [
+        "pipeline-bbbb",
+        "pipeline-aaaa",
+    ]
+    assert (
+        latest_promoted_checkpoint(BASE_MODEL, settings=make_settings(), client=client)
+        == "pipeline-aaaa"
+    )
+
+
+def test_resolve_training_base_picks_the_newest_by_timestamp():
+    """The incremental-training base is the newest promotion, not the
+    alphabetically-last name — a stale base would train the next run on
+    superseded weights."""
+    client = FakeS3Client()
+    stage_checkpoint(client, "pipeline-zzzz")
+    stage_checkpoint(client, "pipeline-aaaa")  # promoted later
+
+    training_base = resolve_training_base(BASE_MODEL, settings=make_settings(), client=client)
+
+    assert training_base.incremental is True
+    assert training_base.source.endswith("/osft/pipeline-aaaa")
 
 
 def test_promoted_checkpoints_empty_when_chain_is_empty():

@@ -238,11 +238,7 @@ def upload_snapshot(client, bucket: str, prefix: str, snapshot_dir: Path) -> lis
     when S4 already holds a complete copy).
     """
     marker_key = f"{prefix}/{COMPLETE_MARKER}"
-    existing = {
-        entry["Key"]
-        for entry in client.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
-    }
-    if marker_key in existing:
+    if marker_key in _list_prefix_keys(client, bucket, prefix):
         logger.info("skip (already in S4): %s", prefix)
         return []
 
@@ -260,9 +256,27 @@ def upload_snapshot(client, bucket: str, prefix: str, snapshot_dir: Path) -> lis
     return keys
 
 
+def _list_prefix_keys(client, bucket: str, prefix: str) -> set[str]:
+    """Every object key under ``prefix``, following S3 pagination.
+
+    A single ``list_objects_v2`` call returns at most 1000 keys, and a
+    model prefix holds one object per snapshot file — a large snapshot
+    would silently truncate the staged check (and re-upload a complete
+    copy) without the continuation-token loop.
+    """
+    keys: set[str] = set()
+    request: dict = {"Bucket": bucket, "Prefix": prefix}
+    while True:
+        page = client.list_objects_v2(**request)
+        keys.update(entry["Key"] for entry in page.get("Contents", []))
+        token = page.get("NextContinuationToken")
+        if not token:
+            return keys
+        request["ContinuationToken"] = token
+
+
 def _s4_has_model(client, bucket: str, prefix: str) -> bool:
-    listed = client.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", [])
-    return f"{prefix}/{COMPLETE_MARKER}" in {entry["Key"] for entry in listed}
+    return f"{prefix}/{COMPLETE_MARKER}" in _list_prefix_keys(client, bucket, prefix)
 
 
 def _s4_source_exists(client, source: str) -> bool:

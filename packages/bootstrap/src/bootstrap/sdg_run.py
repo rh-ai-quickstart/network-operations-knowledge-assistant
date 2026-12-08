@@ -70,7 +70,8 @@ FLOW_NAMES = (
 SDG_OUTPUT_S3_KEY = "sdg/sdg_output.jsonl"
 SDG_SNAPSHOT_PREFIX = "sdg/snapshots"
 # The reuse path validates the same schema run_sdg writes: OpenAI messages
-# rows with a non-empty user and assistant turn (see _to_messages_row).
+# rows with exactly one non-empty user turn and one non-empty assistant
+# turn (see _to_messages_row).
 REQUIRED_MESSAGE_ROLES = ("user", "assistant")
 # The sdg-teacher Service the chart renders (chart value sdg.teacherUrl).
 DEFAULT_TEACHER_API_BASE = "http://sdg-teacher:80/v1"
@@ -299,7 +300,7 @@ def _generate_batches(client, bucket: str, seed_rows: list[dict], teacher) -> di
         batch = _load_batch(client, bucket, key)
         if batch is None:
             batch = _run_flows(seed_rows[offset : offset + SEED_BATCH_SIZE], teacher, budget=budget)
-            if not any(_degenerate_row_count(rows) for rows in batch.values()):
+            if _batch_is_cacheable(batch):
                 client.put_object(Bucket=bucket, Key=key, Body=json.dumps(batch).encode())
         for name, rows in batch.items():
             generated[name].extend(rows)
@@ -318,6 +319,18 @@ def _load_batch(client, bucket: str, key: str) -> dict | None:
         if error.response.get("Error", {}).get("Code") != "NoSuchKey":
             raise
         return None
+
+
+def _batch_is_cacheable(batch: dict) -> bool:
+    """A batch is worth checkpointing only when every flow produced rows.
+
+    A 0-row flow output (``_degenerate_row_count([]) == 0``, so the old
+    degenerate-row guard never caught it) cached an empty batch forever:
+    every retry reused it instead of re-running generation, so a single
+    teacher hiccup on one batch permanently poisoned the run. Empty or
+    degenerate batches are re-generated on the next attempt instead.
+    """
+    return all(rows and not _degenerate_row_count(rows) for rows in batch.values())
 
 
 def _read_seed_rows(client, bucket: str) -> list[dict]:
@@ -379,24 +392,25 @@ def _to_messages_row(row: dict) -> dict:
 
 
 def _has_message_pair(row: dict) -> bool:
-    """A row carries non-empty user and assistant message content.
+    """A row is exactly the schema ``_to_messages_row`` writes.
 
-    The reuse-path mirror of _to_messages_row: structural only (the
-    full parse — multi-turn rejection, blank-turn invariants — lives in
-    the trainer's noka_osft.samples, exercised by the cross-package
-    contract test).
+    Exactly two turns — a user turn followed by an assistant turn, both
+    non-empty — matching the writer byte-for-byte. Extra turns are
+    rejected here rather than at GPU time: the trainer's
+    ``noka_osft.samples`` refuses multi-turn rows, so a reuse dataset
+    carrying them would pass validation and crash (or be rejected
+    sample-by-sample) only when the fine-tuning job runs.
     """
     messages = row.get("messages")
-    if not isinstance(messages, list):
+    if not isinstance(messages, list) or len(messages) != len(REQUIRED_MESSAGE_ROLES):
         return False
-    seen_roles = set()
-    for message in messages:
-        if not isinstance(message, dict) or message.get("role") not in REQUIRED_MESSAGE_ROLES:
-            continue
-        content = message.get("content")
-        if isinstance(content, str) and content.strip():
-            seen_roles.add(message["role"])
-    return seen_roles == set(REQUIRED_MESSAGE_ROLES)
+    return all(
+        isinstance(message, dict)
+        and message.get("role") == role
+        and isinstance(message.get("content"), str)
+        and message["content"].strip()
+        for message, role in zip(messages, REQUIRED_MESSAGE_ROLES, strict=True)
+    )
 
 
 def _has_content(row: dict, column: str) -> bool:

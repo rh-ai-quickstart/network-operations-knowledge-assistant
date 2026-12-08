@@ -615,6 +615,10 @@ def test_run_sdg_fails_fast_when_the_probe_gets_a_permanent_4xx(monkeypatch):
 def test_sdg_resumes_completed_batches_after_timeout(monkeypatch):
     from bootstrap import sdg_run
 
+    # Importing litellm (the flow tests above, when the sdg extra is
+    # installed) leaves TEACHER_MODEL set in the process env; the probe
+    # check must see the default, not that leftover.
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     monkeypatch.setenv(sdg_run.COMPACT_TEACHER_ENV, "false")
     client = make_client(SEED_ROWS)
     processed = []
@@ -638,6 +642,43 @@ def test_sdg_resumes_completed_batches_after_timeout(monkeypatch):
     assert counts == dict.fromkeys(sdg_run.FLOW_NAMES, 2)
 
 
+def test_sdg_does_not_cache_an_empty_batch(monkeypatch):
+    """A 0-row flow output must not be checkpointed.
+
+    ``_degenerate_row_count([]) == 0``, so the old degenerate-row guard
+    counted an all-empty batch as clean and cached it — every retry then
+    reused the empty batch instead of re-running generation.
+    """
+    from bootstrap import sdg_run
+
+    # Same litellm env leftover as the resume test above.
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
+    monkeypatch.setenv(sdg_run.COMPACT_TEACHER_ENV, "false")
+    client = make_client(SEED_ROWS)
+    generated_batches: list[str] = []
+
+    def generate(seed_rows, teacher, *, budget=None):
+        generated_batches.append(seed_rows[0]["domain"])
+        if len(generated_batches) == 1:
+            # Teacher hiccup: every flow produced zero rows.
+            return {name: [] for name in sdg_run.FLOW_NAMES}
+        return {
+            name: [{"question": "What failed?", "response": "The link."}]
+            for name in sdg_run.FLOW_NAMES
+        }
+
+    monkeypatch.setattr(sdg_run, "SEED_BATCH_SIZE", 1)
+    monkeypatch.setattr(sdg_run, "_run_flows", generate)
+
+    counts = run_sdg(settings=make_settings(), client=client, teacher=FakeTeacher())
+    assert counts == dict.fromkeys(sdg_run.FLOW_NAMES, 1)  # only the second batch
+
+    # The retry regenerates the empty first batch instead of reusing it.
+    counts = run_sdg(settings=make_settings(), client=client, teacher=FakeTeacher())
+    assert generated_batches == ["core", "ran", "core"]
+    assert counts == dict.fromkeys(sdg_run.FLOW_NAMES, 2)
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -651,6 +692,15 @@ def test_sdg_resumes_completed_batches_after_timeout(monkeypatch):
         b'{"messages":[{"role":"user","content":"q"}]}',
         # Messages rows with blank user content.
         b'{"messages":[{"role":"user","content":"  "},{"role":"assistant","content":"a"}]}',
+        # Multi-turn rows: the trainer (noka_osft.samples) rejects them
+        # at GPU time, so reuse must reject them up front.
+        b'{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"},'
+        b'{"role":"user","content":"again"}]}',
+        # A system turn is outside the exact 2-turn schema run-sdg writes.
+        b'{"messages":[{"role":"system","content":"s"},{"role":"user","content":"q"},'
+        b'{"role":"assistant","content":"a"}]}',
+        # Turns in the wrong order.
+        b'{"messages":[{"role":"assistant","content":"a"},{"role":"user","content":"q"}]}',
     ],
 )
 def test_reuse_rejects_invalid_dataset_before_publishing(body):
