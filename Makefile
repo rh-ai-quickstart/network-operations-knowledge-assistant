@@ -133,7 +133,7 @@ APP_IMAGES := noka-bff noka-ui noka-bootstrap noka-llama-server noka-guardrails 
 # path-filtered build-osft-images / push-osft-images contract.
 OSFT_IMAGES := noka-osft-trainer
 
-.PHONY: setup lint fmt test typecheck dev dev-api dev-ui bff-env-wiring-guard containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft containers-push-osft clean helm-dep helm-lint helm-template helm-env-wiring-guard helm-guard-render deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images build-osft-images push-osft-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster pipelines-compile pipeline-run
+.PHONY: setup lint fmt test typecheck dev dev-api dev-ui bff-env-wiring-guard containers-build containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-evals containers-build-osft containers-push-osft dockerignore-guard clean helm-dep helm-lint helm-template helm-env-wiring-guard helm-guard-render deploy deploy-sdg undeploy verify-deploy dev-compose version build-all-images push-all-images build-osft-images push-osft-images push-images build-and-deploy helm-install-test test-short-e2e evals-in-cluster pipelines-compile pipeline-run
 
 ## setup: install all dependencies (uv for Python, pnpm for the UI)
 setup:
@@ -160,6 +160,7 @@ preflight:
 
 ## lint: ruff (Python) + eslint (UI)
 lint:
+	$(MAKE) --no-print-directory dockerignore-guard
 	@for pkg in $(PY_PACKAGES); do \
 		echo ">> ruff check $$pkg"; \
 		(cd $$pkg && uv run ruff check src tests) || exit 1; \
@@ -242,7 +243,21 @@ dev:
 	wait
 
 ## containers-build: build all application images
-containers-build: containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-guardrails containers-build-evals
+containers-build: dockerignore-guard containers-build-api containers-build-ui containers-build-bootstrap containers-build-llama-server containers-build-guardrails containers-build-evals
+
+## dockerignore-guard: assert .dockerignore keeps local state out of image
+## build contexts. The UI Containerfile does a broad `COPY packages/ui
+## packages/ui`; without this file a stale local packages/ui/node_modules
+## (pnpm symlinks into the developer machine's .pnpm layout) shadowed the
+## image's own pnpm install and broke the UI build with TS2688 (vite/client).
+dockerignore-guard:
+	@test -f .dockerignore \
+		|| { echo "dockerignore-guard FAILED: .dockerignore is missing — local node_modules/.venv leak into build contexts"; exit 1; }
+	@for pattern in '**/node_modules' '**/.venv' '.git'; do \
+		grep -qxF "$$pattern" .dockerignore \
+			|| { echo "dockerignore-guard FAILED: .dockerignore no longer excludes $$pattern"; exit 1; }; \
+	done
+	@echo "dockerignore verified (local node_modules/.venv/.git stay out of every image build context)"
 
 ## version: print the release version (chart appVersion; CI image-tag source)
 version:

@@ -1,0 +1,14 @@
+# Local state must never enter an image build context. The UI Containerfile
+# does a broad `COPY packages/ui packages/ui`; before this file existed, a
+# stale local packages/ui/node_modules (pnpm symlinks into this machine's
+# .pnpm layout) shadowed the image's own pnpm install and broke the UI build
+# with TS2688 (vite/client). Asserted by `make dockerignore-guard`.
+.git
+.claude
+graphify-out
+**/node_modules
+**/.venv
+**/__pycache__
+*.pyc
+.env
+.env.gpu.yaml
