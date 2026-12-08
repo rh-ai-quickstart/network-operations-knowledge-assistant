@@ -8,7 +8,11 @@ from contextlib import aclosing
 from anyio import CancelScope
 
 from noka_bff.services.guardrails_client import GuardrailsUnavailableError
-from noka_bff.services.ogx_client import EVENT_RETRIEVED_CONTEXTS, OgxUnavailableError
+from noka_bff.services.ogx_client import (
+    EVENT_RETRIEVED_CONTEXTS,
+    OgxGenerationError,
+    OgxUnavailableError,
+)
 from noka_bff.services.sessions import ROLE_ASSISTANT, ROLE_USER
 
 logger = logging.getLogger(__name__)
@@ -48,6 +52,11 @@ BLOCKED_REPLY = (
 )
 
 BLOCKED_OUTPUT_REPLY = "The answer was blocked by the chat moderation policy."
+OFF_TOPIC_RAIL = "check_network_operations_topic"
+OFF_TOPIC_REPLY = (
+    "This assistant covers network operations only. "
+    "Please rephrase your question around a network operations issue."
+)
 CITATION_TEXT_FIELDS = ("filename", "quote")
 
 
@@ -108,8 +117,6 @@ class ChatService:
     ) -> AsyncGenerator[dict, None]:
         if self._settings.guardrails_enabled:
             message = await self._approved_input(message)
-        if message is None:
-            raise ModerationBlockedError(BLOCKED_REPLY)
         self._sessions.append(session_id, {"role": ROLE_USER, "content": message})
         if not checks[DEP_MODEL]:
             for event in self._terminal_reply(checks, FALLBACK_REPLY, eval_request_id, EVAL_ERROR):
@@ -148,7 +155,11 @@ class ChatService:
         # Keepalives continue during buffering and review. The first model
         # text is sent only after the moderator approves the entire reply.
         async with asyncio.timeout(self._settings.model_timeout_seconds):
-            answer, citations, contexts = await self._collect_output(messages, eval_request_id)
+            try:
+                answer, citations, contexts = await self._collect_output(messages, eval_request_id)
+            except OgxGenerationError:
+                logger.info("Retrying failed OGX generation before publishing any reply")
+                answer, citations, contexts = await self._collect_output(messages, eval_request_id)
         citation_text = _citation_text(citations)
         candidate = "\n".join([answer, *citation_text])
         approved = await self._guardrails.moderate_text(candidate)
@@ -208,7 +219,10 @@ class ChatService:
                     output_bytes += sum(_utf8_size(context) + 1 for context in contexts)
                 if output_bytes > MAX_GUARDED_OUTPUT_BYTES:
                     raise OgxUnavailableError("OGX reply exceeds output budget")
-        return "".join(fragments), citations, contexts
+        answer = "".join(fragments)
+        if not answer.strip():
+            raise OgxGenerationError("OGX completed without a visible answer")
+        return answer, citations, contexts
 
     def _messages(self, session_id: str) -> list[dict]:
         history = self._sessions.history(session_id)
@@ -238,12 +252,16 @@ class ChatService:
                 with CancelScope(shield=True):
                     await asyncio.gather(next_event, return_exceptions=True)
 
-    async def _approved_input(self, message: str) -> str | None:
+    async def _approved_input(self, message: str) -> str:
         healthy, _ = await self._guardrails.healthy()
         if not healthy:
             logger.warning("guardrails readiness check failed")
             raise GuardrailsUnavailableError("guardrails readiness check failed")
-        return await self._guardrails.moderate_text(message)
+        approved, blocking_rail = await self._guardrails.moderate_with_rail(message)
+        if approved is None:
+            reply = OFF_TOPIC_REPLY if blocking_rail == OFF_TOPIC_RAIL else BLOCKED_REPLY
+            raise ModerationBlockedError(reply)
+        return approved
 
     @staticmethod
     def _terminal_reply(

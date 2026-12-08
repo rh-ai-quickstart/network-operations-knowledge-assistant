@@ -55,18 +55,23 @@ class GuardrailsClient:
 
     async def moderate_text(self, text: str) -> str | None:
         """Return approved content, or None for a policy refusal."""
+        approved, _ = await self.moderate_with_rail(text)
+        return approved
+
+    async def moderate_with_rail(self, text: str) -> tuple[str | None, str | None]:
+        """Return approved content and the rail name for a blocked request."""
         payload = await self._check(text)
         if payload["status"] == BLOCKED_STATUS:
-            return None
+            return None, payload.get("rail")
         if payload["status"] == MODIFIED_STATUS:
             replacement = payload.get("content")
             if not isinstance(replacement, str) or not replacement.strip() or replacement == text:
                 raise GuardrailsUnavailableError("guardrails returned no valid replacement")
             _validate_utf8(replacement)
-            return replacement
+            return replacement, None
         if "content" in payload and payload["content"] != text:
             raise GuardrailsUnavailableError("guardrails returned mismatched content")
-        return text
+        return text, None
 
     async def _check(self, text: str) -> dict:
         _validate_utf8(text)

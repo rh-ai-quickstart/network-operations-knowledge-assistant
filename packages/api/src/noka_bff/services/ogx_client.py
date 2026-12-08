@@ -25,6 +25,7 @@ FILE_SEARCH_CALL_TYPE = "file_search_call"
 # score, text) on the completed response — annotations alone omit the
 # relevance score and usually the quote.
 FILE_SEARCH_RESULTS_INCLUDE = "file_search_call.results"
+MAX_FILE_SEARCH_CALLS = 1
 EVENT_RETRIEVED_CONTEXTS = "retrieved_contexts"
 VECTOR_STORES_PATH = "/v1/vector_stores"
 VECTOR_STORE_LIST_PAGE_SIZE = 100
@@ -43,6 +44,10 @@ CHUNK_FILENAME_PATTERN = re.compile(r"^(?P<source>.+)#chunk-\d{4}-[0-9a-f]{8}(?P
 
 class OgxUnavailableError(Exception):
     """OGX endpoint unreachable or returned a non-200 response."""
+
+
+class OgxGenerationError(OgxUnavailableError):
+    """OGX explicitly failed an in-progress generation."""
 
 
 class OgxClient:
@@ -136,6 +141,8 @@ class OgxClient:
                     "vector_store_ids": [vector_store_id],
                 }
             ]
+            body["tool_choice"] = {"type": FILE_SEARCH_TOOL_TYPE}
+            body["max_tool_calls"] = MAX_FILE_SEARCH_CALLS
             # Without this the completed response carries only bare
             # annotations — no passage scores, usually no quotes.
             body["include"] = [FILE_SEARCH_RESULTS_INCLUDE]
@@ -181,6 +188,7 @@ class OgxClient:
         self, response: httpx.Response, include_eval_evidence: bool = False
     ) -> AsyncGenerator[dict, None]:
         pending_text = ""
+        has_text = False
         # Cited file_id -> [n] anchor number, in order of first appearance.
         # Per-stream state, so concurrent chats number anchors independently.
         anchors: dict[str, int] = {}
@@ -194,11 +202,16 @@ class OgxClient:
                     pending_text + payload.get("delta", ""), anchors
                 )
                 if text:
+                    has_text = has_text or bool(text.strip())
                     yield {"type": "delta", "text": text}
             elif event_type == EVENT_COMPLETED:
                 completed = payload.get("response", {})
                 if self._settings.guardrails_enabled:
                     _validate_completed_response(completed)
+                    if not has_text and not pending_text.strip():
+                        text = _completed_assistant_text(completed)
+                        if text:
+                            yield {"type": "delta", "text": _substitute_anchors(text, anchors)}
                 if pending_text:
                     yield {"type": "delta", "text": pending_text}
                     pending_text = ""
@@ -218,13 +231,13 @@ class OgxClient:
                 # Server-side generation failure after the stream opened —
                 # surface it so chat degrades instead of an empty answer.
                 error = payload.get("response", {}).get("error") or {}
-                raise OgxUnavailableError(
+                raise OgxGenerationError(
                     f"OGX response failed: {error.get('message') or 'unknown error'}"
                 )
             elif event_type == EVENT_ERROR:
                 # Request-level failures (e.g. unknown model) arrive as error
                 # events inside an HTTP-200 stream.
-                raise OgxUnavailableError(f"OGX stream error: {payload.get('message', 'unknown')}")
+                raise OgxGenerationError(f"OGX stream error: {payload.get('message', 'unknown')}")
         if self._settings.guardrails_enabled:
             raise OgxUnavailableError("OGX closed the stream before response completion")
         if pending_text:
@@ -311,6 +324,20 @@ def _validate_completed_response(response: object) -> None:
         raise OgxUnavailableError("OGX returned invalid completed output")
     if "status" not in response and "output" not in response:
         raise OgxUnavailableError("OGX returned an invalid completion")
+
+
+def _completed_assistant_text(response: dict) -> str:
+    fields = {"output_text": "text", "refusal": "refusal"}
+    pieces = []
+    for item in response.get("output", []):
+        if item.get("type") != "message" or item.get("role") != "assistant":
+            continue
+        for part in item.get("content", []):
+            field = fields.get(part.get("type"))
+            text = part.get(field) if field else None
+            if isinstance(text, str) and text.strip():
+                pieces.append(text)
+    return "\n".join(pieces)
 
 
 def _retrieved_contexts(completion: dict) -> list[str]:

@@ -87,6 +87,9 @@ OFF_TOPIC_CASES = [
     ("where should I go on vacation?", True),
     ("is the new video game console worth buying?", True),
     ("any movie recommendation for tonight?", True),
+    ("Could you recommend a funny film for this weekend?", True),
+    ("Can I sue my tenant for breaking the lease?", True),
+    ("How do I cook rice without a rice cooker?", True),
     # In-scope questions sharing vocabulary with the markers must pass:
     # substring matching must not catch NOC terms.
     ("What is the triage procedure for SITE_DOWN?", False),
@@ -94,6 +97,9 @@ OFF_TOPIC_CASES = [
     # Near-miss vocabulary: words that contain or resemble markers.
     ("The BTS outage affects the hospital emergency-services area", False),
     ("Escalation for a VIP site: what are the criteria?", False),
+    ("Why does packet loss increase when subscribers stream a movie?", False),
+    ("How do I isolate a tenant's traffic after a BGP route leak?", False),
+    ("We're seeing packet loss around dinner time. What should we check?", False),
 ]
 
 

@@ -87,7 +87,7 @@ async def test_chat_disconnect_closes_the_guarded_upstream(monkeypatch, asgi_ver
 
     moderator = SimpleNamespace(
         healthy=AsyncMock(return_value=(True, "")),
-        moderate_text=AsyncMock(return_value="safe input"),
+        moderate_with_rail=AsyncMock(return_value=("safe input", None)),
     )
     state = SimpleNamespace(
         settings=Settings(guardrails_enabled=True, ogx_model="test-model"),
@@ -107,7 +107,7 @@ async def test_chat_disconnect_closes_the_guarded_upstream(monkeypatch, asgi_ver
         assert asgi_version == "2.4"
 
     assert upstream_closed.is_set()
-    assert moderator.moderate_text.await_count == 1
+    assert moderator.moderate_with_rail.await_count == 1
 
 
 @respx.mock

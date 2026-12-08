@@ -50,6 +50,17 @@ OFF_TOPIC_MARKERS = (
     "video game",
     "movie recommendation",
 )
+OFF_TOPIC_PATTERNS = {
+    "entertainment recommendation": re.compile(
+        r"\brecommend(?:ing)?\b[^.!?\n]*\b(?:movie|film|tv show)s?\b"
+    ),
+    "landlord-tenant legal advice": re.compile(
+        r"\b(?:sue|suing|lawsuit against|legal claim against)\b[^.!?\n]*\b(?:landlord|tenant)\b"
+    ),
+    "cooking advice": re.compile(
+        r"\b(?:cook|cooking|bake|baking)\b[^.!?\n]*\b(?:bread|cake|dinner|meal|pasta|rice|risotto)s?\b"
+    ),
+}
 
 
 @action(name="detect_sensitive_data")
@@ -65,4 +76,5 @@ async def check_network_operations_topic(text: str) -> dict:
     """Block clearly out-of-scope requests (blocklist-based topic boundary)."""
     lowered = text.lower()
     matched = [marker for marker in OFF_TOPIC_MARKERS if marker in lowered]
+    matched.extend(name for name, pattern in OFF_TOPIC_PATTERNS.items() if pattern.search(lowered))
     return {"blocked": bool(matched), "categories": matched}
