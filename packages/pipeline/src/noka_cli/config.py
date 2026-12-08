@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -281,9 +282,42 @@ def configure_gpu(values: dict, env: dict[str, str], profile: str) -> None:
         ] = selector.copy()
         values["sdg"]["teacher"]["nodeSelector"] = selector.copy()
         values["embedding"]["vllm"]["nodeSelector"] = selector.copy()
-    values["osft"]["numNodes"] = integer(env, "OSFT_NUM_NODES", 1)
+    configure_osft_resources(values["osft"], env)
     apply_gpu_taint(values, GPU_TAINT_KEY)
     apply_gpu_taint(values, env.get("GPU_TAINT_KEY", ""))
+
+
+def configure_osft_resources(osft: dict, env: dict[str, str]) -> None:
+    osft["numNodes"] = integer(env, "OSFT_NUM_NODES", 1)
+    osft["epochs"] = integer(env, "OSFT_EPOCHS", osft["epochs"])
+    osft["effectiveBatchSize"] = integer(
+        env, "OSFT_EFFECTIVE_BATCH_SIZE", osft["effectiveBatchSize"]
+    )
+    for resource in ("cpu", "memory"):
+        for allocation, suffix in (("requests", "REQUEST"), ("limits", "LIMIT")):
+            override = env.get(f"OSFT_{resource.upper()}_{suffix}")
+            if override:
+                osft["resources"][allocation][resource] = override
+    osft["maxSeqLen"] = integer(env, "OSFT_MAX_SEQ_LEN", osft["maxSeqLen"], minimum=2)
+    osft["maxTokensPerGpu"] = integer(
+        env, "OSFT_MAX_TOKENS_PER_GPU", osft["maxTokensPerGpu"], minimum=osft["maxSeqLen"]
+    )
+    ratio = env.get("OSFT_UNFREEZE_RANK_RATIO", osft["unfreezeRankRatio"])
+    try:
+        if not Decimal(0) < Decimal(ratio) <= Decimal(1):
+            raise ValueError("OSFT_UNFREEZE_RANK_RATIO must be in (0, 1]")
+    except InvalidOperation:
+        raise ValueError("OSFT_UNFREEZE_RANK_RATIO must be in (0, 1]") from None
+    osft["unfreezeRankRatio"] = ratio
+    osft["cudaAllocConf"] = env.get("OSFT_CUDA_ALLOC_CONF", osft["cudaAllocConf"])
+    if learning_rate := env.get("OSFT_LEARNING_RATE"):
+        try:
+            parsed_rate = Decimal(learning_rate)
+        except InvalidOperation as error:
+            raise ValueError("OSFT_LEARNING_RATE must be a positive finite number") from error
+        if not parsed_rate.is_finite() or parsed_rate <= 0:
+            raise ValueError("OSFT_LEARNING_RATE must be a positive finite number")
+        osft["learningRate"] = learning_rate
 
 
 def model_dns_name(model_id: str) -> str:
@@ -307,6 +341,8 @@ def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: st
     original_name = original.rsplit("/", 1)[-1].lower()
     models[original_name]["enabled"] = False
     models[model_name] = {**models[original_name], "id": student, "enabled": mode != "gpu"}
+    if mode in {"cpu", "gpu"}:
+        configure_vllm_args(models[model_name], env)
     serving.update(
         modelId=student, promotedCheckpointUri=checkpoint, requirePromotedCheckpoint=mode == "gpu"
     )
@@ -324,6 +360,30 @@ def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: st
         serving["promotedCheckpointUri"] = checkpoint.rstrip("/")
     if mode in {"cpu", "gpu"}:
         values["ogx-ai"]["models"]["noka-llm"]["url"] = f"http://{model_name}-vllm:80/v1"
+
+
+def configure_vllm_args(model: dict, env: dict[str, str]) -> None:
+    parser = env.get("SERVING_TOOL_CALL_PARSER")
+    penalty = env.get("SERVING_REPETITION_PENALTY")
+    disable_thinking = boolean(env, "SERVING_DISABLE_THINKING", False)
+    if not (parser or penalty or disable_thinking):
+        return
+    args = list(model["args"])
+    if parser:
+        args[args.index("--tool-call-parser") + 1] = parser
+    if disable_thinking:
+        args.extend(("--default-chat-template-kwargs", json.dumps({"enable_thinking": False})))
+    if penalty:
+        try:
+            value = Decimal(penalty)
+        except InvalidOperation:
+            raise ValueError("SERVING_REPETITION_PENALTY must be numeric") from None
+        if not value.is_finite() or not 0 < value <= 2:
+            raise ValueError("SERVING_REPETITION_PENALTY must be greater than 0 and at most 2")
+        args.extend(
+            ("--override-generation-config", json.dumps({"repetition_penalty": float(value)}))
+        )
+    model["args"] = args
 
 
 def configure_cpu_dev(values: dict, env: dict[str, str], chart: Path, release: str) -> None:
@@ -360,6 +420,11 @@ def configure_corpus(values: dict, env: dict[str, str]) -> None:
     corpus["ogxWaitSeconds"] = integer(env, "OGX_WAIT_SECONDS", corpus["ogxWaitSeconds"])
     bff = values["bff"]
     bff["ogxVectorStoreName"] = env.get("OGX_VECTOR_STORE_NAME") or bff["ogxVectorStoreName"]
+    if env.get("BFF_PROMOTED_MAX_OUTPUT_TOKENS"):
+        budget = integer(env, "BFF_PROMOTED_MAX_OUTPUT_TOKENS", bff["promotedMaxOutputTokens"])
+        if budget >= int(values["serving"]["promotedMaxModelLen"]):
+            raise ValueError("BFF_PROMOTED_MAX_OUTPUT_TOKENS must leave room for model input")
+        bff["promotedMaxOutputTokens"] = budget
     embedding = values["embedding"]
     providers = {"inline-cpu": "inline", "vllm-pooling-gpu": "vllm"}
     embedding_mode = choice(

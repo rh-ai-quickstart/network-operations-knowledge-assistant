@@ -353,6 +353,8 @@ osft:
   numNodes: 1
   maxSeqLen: 1024
   maxTokensPerGpu: 1024
+  # -- Optional PyTorch CUDA allocator configuration for the trainer.
+  cudaAllocConf: ""
   resources:
     requests:
       cpu: "7"

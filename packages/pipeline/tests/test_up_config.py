@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,10 @@ DEPLOYMENT_MODE=gpu
 STUDENT_MODEL=org/new-student
 IMAGE_TAG=testing
 GPU_TAINT_KEY=compute.example/gpu
+OSFT_LEARNING_RATE=3e-5
+OSFT_EPOCHS=6
+OSFT_EFFECTIVE_BATCH_SIZE=8
+BFF_PROMOTED_MAX_OUTPUT_TOKENS=8192
 ENABLE_GSMA=true
 GSMA_PER_SOURCE=7
 HF_TOKEN='a#token${NOT_EXPANDED}'
@@ -33,6 +38,11 @@ PGVECTOR_PASSWORD=a-specific-password
     values = config.values
     assert values["global"]["imageTag"] == "testing"
     assert values["osft"]["numNodes"] == 1
+    assert values["osft"]["learningRate"] == "3e-5"
+    assert values["osft"]["epochs"] == 6
+    assert values["osft"]["effectiveBatchSize"] == 8
+    assert values["bff"]["promotedMaxOutputTokens"] == 8192
+    assert config_from_values(values).rag_profile["bff_max_output_tokens"] == 8192
     assert values["osft"]["baseModel"] == "org/new-student"
     assert values["serving"]["kserveDeploymentMode"] == "Standard"
     assert values["llm-service"]["models"]["new-student"]["enabled"] is False
@@ -76,6 +86,20 @@ def test_dotted_student_name_keeps_model_id_and_uses_dns_label(tmp_path):
     assert config_from_values(values).base_model == "Qwen/Qwen3-1.7B"
 
 
+def test_configured_repetition_penalty_reaches_serving_and_evaluation(tmp_path):
+    config = resolve_env(
+        tmp_path,
+        "DEPLOYMENT_MODE=gpu\nSERVING_REPETITION_PENALTY=1.1\nSERVING_DISABLE_THINKING=true\n",
+    )
+    serving = config.values["llm-service"]["models"]["gpt-oss-20b"]["args"]
+    evaluation = config_from_values(config.values).vllm_args
+    for args in (serving, evaluation):
+        override = args[args.index("--override-generation-config") + 1]
+        assert json.loads(override) == {"repetition_penalty": 1.1}
+        template = args[args.index("--default-chat-template-kwargs") + 1]
+        assert json.loads(template) == {"enable_thinking": False}
+
+
 @pytest.mark.parametrize(
     ("env", "error"),
     [
@@ -85,6 +109,8 @@ def test_dotted_student_name_keeps_model_id_and_uses_dns_label(tmp_path):
         ("S4_ACCESS_KEY=one\n", "must be supplied together"),
         ("CORPUS_MANIFEST_URI=s3://bucket/object\n", "together"),
         ("EVAL_JUDGE_URL=https://judge.invalid/?token=one\n", "without inline credentials"),
+        ("SERVING_REPETITION_PENALTY=nan\n", "SERVING_REPETITION_PENALTY"),
+        ("DEPLOYMENT_MODE=gpu\nOSFT_LEARNING_RATE=0\n", "OSFT_LEARNING_RATE"),
     ],
 )
 def test_invalid_env_fails_without_echoing_value(tmp_path, env, error):

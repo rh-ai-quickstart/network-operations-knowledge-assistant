@@ -46,6 +46,10 @@ spec:
                           value: {{ .Values.osft.maxSeqLen | quote }}
                         - name: OSFT_MAX_TOKENS_PER_GPU
                           value: {{ .Values.osft.maxTokensPerGpu | quote }}
+                        {{- with .Values.osft.cudaAllocConf }}
+                        - name: PYTORCH_CUDA_ALLOC_CONF
+                          value: {{ . | quote }}
+                        {{- end }}
                       # Pod-level security context lives here with the
                       # other pod-level settings (the TrainJob's flat
                       # trainer spec cannot express it).
