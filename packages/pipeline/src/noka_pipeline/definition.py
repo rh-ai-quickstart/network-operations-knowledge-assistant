@@ -125,6 +125,7 @@ class PipelineConfig:
     step_timeouts: StepTimeouts = StepTimeouts()
     base_revision: str = ""
     parent_checkpoint: str = ""
+    reuse_checkpoint_run_id: str = ""
     judge_revision: str = ""
     judge_key_secret: str = ""
     embedding_url: str = ""
@@ -260,6 +261,11 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                 learning_rate,
                 "--resources-json",
                 json.dumps(config.trainer_resources or {}),
+                *(
+                    ["--reuse-checkpoint-run-id", config.reuse_checkpoint_run_id]
+                    if config.reuse_checkpoint_run_id
+                    else []
+                ),
             ],
         )
 
@@ -339,6 +345,9 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             set_image_pull_policy(train_task, "Always")
             set_timeout(train_task, config.step_timeouts.train)
             train_task.after(sdg_task)
+
+            if config.reuse_checkpoint_run_id:
+                _s4_env(train_task, config.bucket)
 
             with dsl.If(preflight.outputs["evaluate"] == "true", name="evaluate-and-promote"):
                 run_evaluation(evaluation, config, preflight.outputs["inputs"], train_task)

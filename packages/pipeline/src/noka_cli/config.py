@@ -37,6 +37,7 @@ HF_MODEL_ID = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?")
 DOTENV_KEY = re.compile(r"[A-Z][A-Z0-9_]*")
 SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+RUN_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PINNED_IMAGE = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
 STORAGE_QUANTITY = re.compile(r"[1-9][0-9]*(?:Ki|Mi|Gi|Ti)")
 EVAL_IMAGES = {
@@ -481,6 +482,12 @@ def configure_training(
     osft["enabled"] = False
     osft["trainJob"]["enabled"] = False
     osft["baseModel"] = values["serving"]["modelId"]
+    if reuse := _typed(env, "OSFT_REUSE_CHECKPOINT_RUN_ID", RUN_UUID):
+        if not (run and dataset) or osft.get("resumeFromCheckpoint"):
+            raise ValueError(
+                "OSFT_REUSE_CHECKPOINT_RUN_ID requires fine-tuning with DATASET_S3_KEY and no training resume"
+            )
+        osft["reuseCheckpointRunId"] = reuse
     if run and dataset:
         osft["trainDataS3Key"] = dataset
     values["pipelines"]["enabled"] = run

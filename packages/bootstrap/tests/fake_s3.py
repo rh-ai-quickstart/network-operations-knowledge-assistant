@@ -84,7 +84,11 @@ class FakeS3Client:
         self.upload_calls.append((Bucket, Key))
         self._put(Bucket, Key, Path(Filename).read_bytes())
 
-    def put_object(self, Bucket: str, Key: str, Body: bytes = b"") -> None:  # noqa: N803
+    def put_object(  # noqa: N803
+        self, Bucket: str, Key: str, Body: bytes = b"", IfNoneMatch: str | None = None
+    ) -> None:
+        if IfNoneMatch == "*" and (Bucket, Key) in self.objects:
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.put_calls.append((Bucket, Key))
         self._put(Bucket, Key, Body)
 

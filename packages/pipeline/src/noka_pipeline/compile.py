@@ -332,6 +332,7 @@ def config_from_values(values: dict) -> PipelineConfig:
         endpoints_wait_seconds=_endpoints_wait_seconds(pipelines_values),
         base_revision=values["osft"].get("baseRevision", ""),
         parent_checkpoint=values["osft"].get("resumeFromCheckpoint", ""),
+        reuse_checkpoint_run_id=values["osft"].get("reuseCheckpointRunId", ""),
         judge_revision=judge.get("revision", ""),
         judge_key_secret=judge.get("secretName") or judge.get("keySecret", ""),
         embedding_url=embedding.get("url", ""),

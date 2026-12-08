@@ -175,6 +175,19 @@ def test_train_step_receives_the_checkpoint_and_hyperparameters(compiled):
     assert "--base-model" in args and BASE_MODEL in args
     assert any("inputs.parameters" in arg for arg in args)
     assert container["image"] == "registry/noka-bootstrap:tag"
+    assert "--reuse-checkpoint-run-id" not in args
+
+
+def test_reuse_checkpoint_preserves_evaluation_and_mounts_s4(tmp_path):
+    source = "00000000-0000-4000-8000-000000000001"
+    compiled = compile_config(tmp_path / "pipeline.yaml", reuse_checkpoint_run_id=source)
+    args = container_of(compiled, "osft-train")["args"]
+    assert args[args.index("--reuse-checkpoint-run-id") + 1] == source
+    assert (
+        platform_executors(compiled)["exec-osft-train"]["secretAsEnv"][0]["secretName"]
+        == "s4-credentials"
+    )
+    assert "--require-comparison" in container_of(compiled, "promote")["args"]
 
 
 def test_checkpoint_uri_flows_to_verification_and_promotion(compiled):

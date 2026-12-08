@@ -1,6 +1,11 @@
 """Per-run TrainJob launcher tests: manifest shape, wait semantics, CLI (no cluster)."""
 
+import json
+from types import SimpleNamespace
+
 import pytest
+from bootstrap.checkpoint_reuse import reuse_checkpoint
+from bootstrap.model_sync import ModelSyncError
 from bootstrap.trainjob import (
     TrainJobError,
     build_trainjob_manifest,
@@ -10,8 +15,10 @@ from bootstrap.trainjob import (
 from bootstrap.trainjob import (
     main as trainjob_main,
 )
+from common.checkpoint_manifest import write_manifest
 
 from tests.fake_k8s import FakeK8sServer, patch_k8s
+from tests.fake_s3 import FakeS3Client
 
 
 def build_manifest(**overrides) -> dict:
@@ -181,6 +188,53 @@ def test_launch_trainjob_applies_before_polling():
     )
 
     assert applied == [manifest]
+
+
+@pytest.mark.parametrize("dataset_matches", [True, False])
+def test_reuse_requires_verified_weights_and_matching_dataset(tmp_path, dataset_matches):
+    source = "00000000-0000-4000-8000-000000000001"
+    run = "00000000-0000-4000-8000-000000000002"
+    bucket = "noka-artifacts"
+    base = "org/student"
+    revision = "a" * 40
+    root = "checkpoints/org_student"
+    (tmp_path / "train_metadata.json").write_text(
+        json.dumps(
+            {
+                "base_model": base,
+                "base_revision": revision,
+                "train_data_path": f"s3://{bucket}/original.jsonl",
+            }
+        )
+    )
+    (tmp_path / "model.safetensors").write_bytes(b"weights")
+    write_manifest(tmp_path)
+    s3 = FakeS3Client()
+    for file in tmp_path.iterdir():
+        s3._put(bucket, f"{root}/pipeline-{source}/{file.name}", file.read_bytes())
+    s3._put(bucket, f"{root}/pipeline-{source}/_complete", b"")
+    s3._put(bucket, "original.jsonl", b"teacher rows")
+    s3._put(bucket, "retry.jsonl", b"teacher rows" if dataset_matches else b"other rows")
+    args = SimpleNamespace(
+        reuse_checkpoint_run_id=source,
+        run_id=run,
+        base_model=base,
+        base_revision=revision,
+        bucket=bucket,
+        checkpoint_s3_prefix="checkpoints",
+        train_data_s3_key="retry.jsonl",
+        resume_from_checkpoint="",
+    )
+    destination = f"{root}/pipeline-{run}"
+    if dataset_matches:
+        assert reuse_checkpoint(s3, args) == f"s3://{bucket}/{destination}"
+        assert reuse_checkpoint(s3, args) == f"s3://{bucket}/{destination}"
+        assert s3.put_calls == [(bucket, f"{destination}/_complete")]
+        assert s3.objects[bucket, f"{destination}/model.safetensors"] == b"weights"
+    else:
+        with pytest.raises(ModelSyncError, match="different dataset"):
+            reuse_checkpoint(s3, args)
+        assert not s3.list_objects_v2(Bucket=bucket, Prefix=destination)["Contents"]
 
 
 def test_cli_prints_checkpoint_uri_and_exits_zero(monkeypatch, capsys):

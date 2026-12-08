@@ -22,7 +22,12 @@ import sys
 import time
 from uuid import UUID
 
+from botocore.exceptions import BotoCoreError, ClientError
 from common.k8s import K8sClient, K8sError
+from common.s4 import S4Settings, s4_client
+
+from bootstrap.checkpoint_reuse import reuse_checkpoint
+from bootstrap.model_sync import ModelSyncError
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="s3:// URI of a previously uploaded checkpoint to continue from",
     )
+    parser.add_argument("--reuse-checkpoint-run-id", default="")
     parser.add_argument(
         "--resources-json",
         default="{}",
@@ -246,6 +252,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.reuse_checkpoint_run_id:
+            uri = reuse_checkpoint(s4_client(S4Settings.from_env()), args)
+            print(f"checkpoint reused from {args.reuse_checkpoint_run_id}: {uri}")
+            return 0
         resources = json.loads(args.resources_json)
         manifest = build_trainjob_manifest(
             run_id=args.run_id,
@@ -272,7 +282,15 @@ def main(argv: list[str] | None = None) -> int:
         if remaining <= 0:
             raise TrainJobError("training deadline expired before TrainJob launch")
         launch_trainjob(client, manifest, remaining)
-    except (K8sError, TrainJobError, ValueError) as error:
+    except (
+        BotoCoreError,
+        ClientError,
+        K8sError,
+        TrainJobError,
+        ModelSyncError,
+        ValueError,
+        KeyError,
+    ) as error:
         print(f"train step failed: {error}", file=sys.stderr)
         return 1
     checkpoint_name = f"pipeline-{args.run_id}"
