@@ -627,6 +627,20 @@ aws-compatible-storage:
       # accumulate; gp3-csi supports online expansion). `noka_cli up`
       # additionally raises rendered sizes to grown claims automatically.
       size: 60Gi
+  # supervisord (PID 1) inherits the container's 1024 soft fd limit and
+  # RGW leaks descriptors under sustained multipart checkpoint traffic,
+  # which failed a promotion on 2026-12-08 with errno 24 on every S3
+  # upload. The mounted config (templates/s4-supervisord.yaml) mirrors
+  # the pinned image's /etc/supervisord.conf and raises the limit.
+  supervisordMinFiles: 65536
+  extraVolumes:
+    - name: supervisord-config
+      configMap:
+        name: s4-supervisord
+  extraVolumeMounts:
+    - name: supervisord-config
+      mountPath: /etc/supervisord.conf
+      subPath: supervisord.conf
 
 # ─── Subchart: llm-service (vLLM + KServe) ──────────────────────
 # All real serving runs here (CPU default; values-gpu.yaml flips to gpu).

@@ -4,12 +4,13 @@ import hashlib
 import json
 from contextlib import nullcontext
 from dataclasses import replace
+from http.client import RemoteDisconnected
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from noka_cli import checks, deploy
+from noka_cli import checks, cluster, deploy
 from noka_cli.checks import _predictor_pod_matches
 from noka_cli.cluster import UpError
 from noka_cli.config import resolve
@@ -18,6 +19,14 @@ ROOT = Path(__file__).resolve().parents[3]
 RUN_ID = "3487f781-174f-4553-a7b5-33b7df2e3c3b"
 MODEL = "openai/gpt-oss-20b"
 URI = f"s3://noka-artifacts/models/{MODEL}/osft/pipeline-{RUN_ID}"
+
+
+def test_service_health_survives_a_dropped_startup_connection(monkeypatch):
+    endpoint = SimpleNamespace(forward=lambda *_args: nullcontext("http://localhost"))
+    probe = Mock(side_effect=[RemoteDisconnected("startup connection closed"), b"ready"])
+    monkeypatch.setattr(cluster, "request", probe)
+    assert not cluster.healthy(endpoint, "ogx-ai", 8321, "/v1/health")
+    assert cluster.healthy(endpoint, "ogx-ai", 8321, "/v1/health")
 
 
 def _gpu_config(tmp_path):

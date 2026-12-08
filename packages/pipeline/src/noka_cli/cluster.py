@@ -13,6 +13,15 @@ from urllib.request import Request, urlopen
 API_TIMEOUT = 30
 HELM_TIMEOUT = 15 * 60
 POLL_SECONDS = 5
+# Failures that mean the request never reached the API server (name
+# resolution and connection establishment), so retrying cannot duplicate a
+# write. Observed on hosts with a flaky resolver as
+# ``server misbehaving`` / helm's ``cluster unreachable``.
+TRANSIENT_COMMAND_ERROR = re.compile(
+    r"cluster unreachable|server misbehaving|no such host|connection refused"
+)
+COMMAND_ATTEMPTS = 3
+COMMAND_RETRY_SECONDS = 5
 PORT_FORWARD_ADDRESS = re.compile(r"Forwarding from 127\.0\.0\.1:(\d+) ->")
 
 
@@ -34,6 +43,27 @@ def command(*args: str, payload: str | None = None, timeout: int = API_TIMEOUT) 
         detail = error.stderr.strip() if payload is None else "request rejected"
         raise UpError(f"{args[0]} failed: {detail}") from error
     return completed.stdout
+
+
+def command_with_retry(*args: str, payload: str | None = None, timeout: int = API_TIMEOUT) -> str:
+    """``command`` that rides out transient connection failures.
+
+    Only failures proving the request never reached the API server are
+    retried, so a write cannot be applied twice. Payload commands lose
+    their error detail (secrets) and are never retried here.
+    """
+    for attempt in range(1, COMMAND_ATTEMPTS + 1):
+        try:
+            return command(*args, payload=payload, timeout=timeout)
+        except UpError as error:
+            if (
+                attempt == COMMAND_ATTEMPTS
+                or payload
+                or not TRANSIENT_COMMAND_ERROR.search(str(error))
+            ):
+                raise
+            time.sleep(COMMAND_RETRY_SECONDS)
+    raise AssertionError("unreachable")
 
 
 def wait_for(label: str, probe: Callable[[], object], seconds: int) -> object:
@@ -62,7 +92,7 @@ class Cluster:
         self.check_write: Callable[[], None] = lambda: None
 
     def oc(self, *args: str, payload: str | None = None, timeout: int = API_TIMEOUT) -> str:
-        return command(
+        return command_with_retry(
             "oc",
             "--context",
             self.context,
@@ -76,7 +106,7 @@ class Cluster:
     def helm(self, *args: str, write: bool = False) -> str:
         if write:
             self.check_write()
-        return command(
+        return command_with_retry(
             "helm",
             "--kube-context",
             self.context,
@@ -148,6 +178,6 @@ def healthy(cluster: Cluster, service: str, port: int, path: str) -> bool:
     try:
         with cluster.forward(f"service/{service}", port) as endpoint:
             request(endpoint + path)
-    except (UpError, URLError, TimeoutError):
+    except (UpError, URLError, ConnectionError, TimeoutError):
         return False
     return True

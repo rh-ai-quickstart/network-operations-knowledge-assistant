@@ -10,6 +10,10 @@ from .cluster import Cluster, UpError
 
 LEASE_SECONDS = 120
 RENEW_SECONDS = 15
+# Stop retrying a failing renewal this long after the last success: the
+# lease is still unexpired then, so ownership can never overlap with a new
+# holder, while a transient control-plane or DNS failure cannot forfeit it.
+LEASE_TOLERANCE_SECONDS = LEASE_SECONDS - RENEW_SECONDS
 
 
 def _resource(kind: str, version: str, name: str, namespace: str) -> dict:
@@ -68,12 +72,22 @@ class _ReleaseLease:
         self.cluster.oc("replace" if record else "create", "-f", "-", payload=json.dumps(manifest))
 
     def renew(self) -> None:
+        renewed_at = datetime.now(UTC)
         while not self.stop.wait(RENEW_SECONDS):
             try:
                 self.update()
+                renewed_at = datetime.now(UTC)
             except UpError:
-                self.lost.set()
-                return
+                # A failed renewal does not free the lease until
+                # LEASE_SECONDS passes without a renewal, so retry through
+                # transient failures and only stop once another operator
+                # could legitimately take over.
+                expired = datetime.now(UTC) >= renewed_at + timedelta(
+                    seconds=LEASE_TOLERANCE_SECONDS
+                )
+                if expired:
+                    self.lost.set()
+                    return
 
 
 @contextmanager

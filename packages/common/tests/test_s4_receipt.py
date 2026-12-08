@@ -3,11 +3,26 @@ from unittest.mock import Mock
 
 import pytest
 from botocore.exceptions import ClientError
-from common.s4 import PIPELINE_RECEIPT_PREFIX_ENV, S4Settings, mirror_pipeline_receipt
+from common.s4 import (
+    PIPELINE_RECEIPT_PREFIX_ENV,
+    S3_RETRY_MODE,
+    S3_TOTAL_MAX_ATTEMPTS,
+    S4Settings,
+    mirror_pipeline_receipt,
+    s4_client,
+)
 
 RUN_ID = "1a3f212c-5d44-48e6-afdd-b5ef1bd17158"
 SETTINGS = S4Settings("http://s4.test", "key", "secret", "bucket", False)
 PAYLOAD = b'{"passed": true}\n'
+
+
+def test_s4_client_retries_transient_gateway_errors():
+    client = s4_client(SETTINGS)
+    assert client.meta.config.retries == {
+        "mode": S3_RETRY_MODE,
+        "total_max_attempts": S3_TOTAL_MAX_ATTEMPTS,
+    }
 
 
 def test_mirror_pipeline_receipt_is_opt_in(monkeypatch):

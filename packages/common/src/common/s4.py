@@ -28,6 +28,12 @@ CORPUS_S3_PREFIX = "corpus"
 # corpus, but populated by the operator instead of the bootstrap job.
 DOCUMENTS_S3_PREFIX = "documents"
 READ_CHUNK_BYTES = 1024 * 1024
+# Boto3's legacy default retries only twice with no backoff for 5xx and
+# connection errors, which turns a briefly unhealthy gateway (observed as
+# ``UnknownError ... CreateMultipartUpload`` during checkpoint promotion)
+# into a failed pipeline stage. Standard mode adds exponential backoff.
+S3_RETRY_MODE = "standard"
+S3_TOTAL_MAX_ATTEMPTS = 5
 S3_SCHEME = "s3://"
 PIPELINE_RECEIPT_PREFIX_ENV = "NOKA_W04_RECEIPTS_PREFIX"
 PIPELINE_RECEIPT_PREFIX = "pipeline-receipts"
@@ -118,7 +124,10 @@ def s4_client(settings: S4Settings):
         aws_access_key_id=settings.access_key,
         aws_secret_access_key=settings.secret_key,
         verify=settings.secure,
-        config=botocore.client.Config(signature_version="s3v4"),
+        config=botocore.client.Config(
+            signature_version="s3v4",
+            retries={"mode": S3_RETRY_MODE, "total_max_attempts": S3_TOTAL_MAX_ATTEMPTS},
+        ),
     )
 
 
