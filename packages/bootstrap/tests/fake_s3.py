@@ -92,11 +92,9 @@ class FakeS3Client:
         # Real S3 deletes of missing keys succeed as no-ops.
         self.objects.pop((Bucket, Key), None)
 
-    def copy_object(self, Bucket: str, Key: str, CopySource: dict) -> None:  # noqa: N803
-        source = self.objects.get((CopySource["Bucket"], CopySource["Key"]))
-        if source is None:
-            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "CopyObject")
-        self._put(Bucket, Key, source)
+    def upload_fileobj(self, Fileobj, Bucket: str, Key: str, Config=None) -> None:  # noqa: N803
+        self.upload_calls.append((Bucket, Key))
+        self._put(Bucket, Key, Fileobj.read())
 
     def download_file(self, Bucket: str, Key: str, Filename: str, Config=None) -> None:  # noqa: N803
         self.download_calls.append((Bucket, Key))

@@ -47,19 +47,31 @@ def verified_manifest(
 
 def verify_objects(client, bucket: str, prefix: str, files: dict) -> None:
     for name, expected in files.items():
-        digest = hashlib.sha256()
-        size = 0
-        with closing(client.get_object(Bucket=bucket, Key=f"{prefix}/{name}")["Body"]) as source:
-            while chunk := source.read(READ_CHUNK_SIZE):
-                size += len(chunk)
-                digest.update(chunk)
-        if (size, digest.hexdigest()) != expected:
+        if object_fingerprint(client, bucket, f"{prefix}/{name}") != expected:
             raise ModelSyncError(f"checkpoint object does not match manifest: {name}")
+
+
+def object_fingerprint(client, bucket: str, key: str) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    with closing(client.get_object(Bucket=bucket, Key=key)["Body"]) as source:
+        while chunk := source.read(READ_CHUNK_SIZE):
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
 
 
 def _get_bytes(client, bucket: str, key: str) -> bytes:
     with closing(client.get_object(Bucket=bucket, Key=key)["Body"]) as source:
         return source.read()
+
+
+def verified_training_metadata(client, uri: str, files: dict) -> dict:
+    bucket, prefix = parse_s3_uri(uri)
+    metadata = _get_bytes(client, bucket, f"{prefix}/{TRAIN_METADATA}")
+    if files.get(TRAIN_METADATA) != (len(metadata), hashlib.sha256(metadata).hexdigest()):
+        raise ModelSyncError("training metadata digest mismatch")
+    return json.loads(metadata)
 
 
 def write_candidate(client, uri: str, run_id: str, inputs_path: Path, output: Path) -> None:
@@ -69,11 +81,7 @@ def write_candidate(client, uri: str, run_id: str, inputs_path: Path, output: Pa
     if inputs["run_id"] != run_id:
         raise ModelSyncError("input manifest run mismatch")
     digest, files = verified_manifest(client, uri)
-    bucket, prefix = parse_s3_uri(uri)
-    metadata = _get_bytes(client, bucket, f"{prefix}/{TRAIN_METADATA}")
-    if files.get(TRAIN_METADATA) != (len(metadata), hashlib.sha256(metadata).hexdigest()):
-        raise ModelSyncError("training metadata digest mismatch")
-    training = json.loads(metadata)
+    training = verified_training_metadata(client, uri, files)
     for key in ("base_model", "base_revision"):
         if training[key] != inputs[key]:
             raise ModelSyncError(f"training {key} differs from the frozen evaluation input")

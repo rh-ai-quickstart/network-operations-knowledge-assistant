@@ -21,6 +21,7 @@ library those deferred pieces will invoke.
 import logging
 import os
 import sys
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,6 +37,10 @@ DEFAULT_TRAINING_ALGORITHM = "osft"
 # One streaming GET per file: ranged multipart GETs on large checkpoints
 # can exhaust S4's file descriptors.
 CHECKPOINT_DOWNLOAD_CONFIG = TransferConfig(multipart_threshold=sys.maxsize)
+# S4's CopyObject path fails on multipart objects. Stream one upload part at a time.
+CHECKPOINT_COPY_UPLOAD_CONFIG = TransferConfig(
+    multipart_chunksize=128 * 1024 * 1024, use_threads=False, preferred_transfer_client="classic"
+)
 
 
 class CheckpointGateError(Exception):
@@ -363,7 +368,7 @@ def sync_checkpoint_from_prefix(
     manifest_sha256: str | None = None,
     register: bool = True,
 ) -> dict[str, str]:
-    """Promote a raw-prefix checkpoint (S4 server-side copy), gate-gated.
+    """Promote a raw-prefix checkpoint after its comparison gate passes.
 
     The GAP-14 seam the fine-tuning pipeline calls: the TrainJob's raw
     ``s3://bucket/checkpoints/<base>/<name>`` prefix is copied to the
@@ -428,10 +433,10 @@ def _copy_checkpoint(
         if key == f"{source_prefix}/{COMPLETE_MARKER}":
             continue
         destination_key = f"{destination_prefix}/{key.removeprefix(source_prefix + '/')}"
-        client.copy_object(
-            Bucket=destination_bucket,
-            Key=destination_key,
-            CopySource={"Bucket": source_bucket, "Key": key},
-        )
+        logger.info("transferring checkpoint object %s", destination_key)
+        with closing(client.get_object(Bucket=source_bucket, Key=key)["Body"]) as source:
+            client.upload_fileobj(
+                source, destination_bucket, destination_key, Config=CHECKPOINT_COPY_UPLOAD_CONFIG
+            )
         copied += 1
     logger.info("checkpoint copied: %d objects to %s", copied, destination_prefix)

@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="raw S4 prefix of the checkpoint to promote (s3://bucket/"
         "checkpoints/<base>/<name> — the pipeline's TrainJob output); "
-        "promoted via S4 server-side copy, no local staging",
+        "promoted by streaming S4 objects, no local staging",
     )
     parser.add_argument(
         "--gate-report",
