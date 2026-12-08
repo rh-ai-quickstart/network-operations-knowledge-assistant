@@ -18,6 +18,7 @@ CA) but uses requests, already a common dependency.
 import json
 import os
 from pathlib import Path
+from uuid import UUID
 
 import requests
 
@@ -26,6 +27,9 @@ SA_CA_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
 SA_NAMESPACE_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 FIELD_MANAGER = "noka-bootstrap"
 REQUEST_TIMEOUT_SECONDS = 30.0
+
+EVALUATION_PREDICTOR_SUFFIX_LENGTH = 20
+EVALUATION_OGX_PORT = 8321
 
 # (group, version, plural) per managed kind; group "" is core v1.
 KIND_API = {
@@ -39,6 +43,20 @@ KIND_API = {
     "Service": ("", "v1", "services"),
     "TrainJob": ("trainer.kubeflow.org", "v1alpha1", "trainjobs"),
 }
+
+
+def evaluation_resource_name(run_id: str, role: str) -> str:
+    return f"noka-eval-{role}-{UUID(run_id).hex}"
+
+
+def evaluation_ogx_url(run_id: str) -> str:
+    return f"http://{evaluation_resource_name(run_id, 'ogx')}:{EVALUATION_OGX_PORT}"
+
+
+def evaluation_predictor_name(run_id: str, role: str) -> str:
+    # KServe appends "-predictor-<namespace>" in its default hostname.
+    suffix = UUID(run_id).hex[-EVALUATION_PREDICTOR_SUFFIX_LENGTH:]
+    return f"noka-eval-{role}-{suffix}"
 
 
 class K8sError(Exception):

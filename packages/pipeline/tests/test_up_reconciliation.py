@@ -264,7 +264,7 @@ def test_predictor_readiness_requires_current_endpoint_ownership(monkeypatch):
     assert not checks._predictor_ready(cluster, "gpt-oss-20b", MODEL, URI, sha)
 
 
-@pytest.mark.parametrize("remaining", ["jobset", "trainer_pod", "eval_pod"])
+@pytest.mark.parametrize("remaining", ["jobset", "trainer_pod", "eval_pod", "legacy_eval_pod"])
 def test_run_release_waits_for_controller_and_pod_selectors(monkeypatch, remaining):
     cluster = Mock()
 
@@ -276,7 +276,8 @@ def test_run_release_waits_for_controller_and_pod_selectors(monkeypatch, remaini
         selector = flags[1]
         detected = {
             "trainer_pod": f"jobset.sigs.k8s.io/jobset-name=osft-train-{RUN_ID}",
-            "eval_pod": f"app=isvc.noka-eval-base-{RUN_ID.replace('-', '')}-predictor",
+            "eval_pod": f"app=isvc.{deploy.evaluation_predictor_name(RUN_ID, 'base')}-predictor",
+            "legacy_eval_pod": f"app=isvc.noka-eval-base-{RUN_ID.replace('-', '')}-predictor",
         }
         return {"items": [{}]} if selector == detected.get(remaining) else {"items": []}
 

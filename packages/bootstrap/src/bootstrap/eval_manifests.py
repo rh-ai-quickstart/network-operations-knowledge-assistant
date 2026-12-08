@@ -3,13 +3,15 @@
 import uuid
 from dataclasses import dataclass
 
+from common.k8s import EVALUATION_OGX_PORT as OGX_PORT
+from common.k8s import evaluation_ogx_url, evaluation_predictor_name, evaluation_resource_name
+
 RUN_LABEL = "noka-pipeline-run"
 PHASE_LABEL = "noka-eval-phase"
 EVAL_ROLE_LABEL = "noka-eval-role"
 RUNNER_LABEL = "pipeline/runid"
 VLLM_PORT = 8080
 BFF_PORT = 8000
-OGX_PORT = 8321
 POSTGRES_PORT = 5432
 HTTP_PORT = 80
 GPU_RESOURCE = "nvidia.com/gpu"
@@ -34,13 +36,13 @@ class EvalRun:
             raise ValueError("run id must be a lowercase, hyphenated UUID")
 
     def name(self, role: str) -> str:
-        return f"noka-eval-{role}-{uuid.UUID(self.run_id).hex}"
+        return evaluation_resource_name(self.run_id, role)
 
     def labels(self, phase: str) -> dict:
         return {RUN_LABEL: self.run_id, PHASE_LABEL: phase}
 
     def predictor(self, phase: str) -> str:
-        return self.name(PREDICTOR_ROLES[phase])
+        return evaluation_predictor_name(self.run_id, PREDICTOR_ROLES[phase])
 
     def predictor_selector(self, phase: str) -> dict:
         return {"app": f"isvc.{self.predictor(phase)}-predictor"}
@@ -54,7 +56,7 @@ class EvalRun:
 
     @property
     def ogx_url(self) -> str:
-        return f"http://{self.name('ogx')}:{OGX_PORT}"
+        return evaluation_ogx_url(self.run_id)
 
 
 @dataclass(frozen=True)

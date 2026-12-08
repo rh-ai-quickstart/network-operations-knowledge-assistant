@@ -9,6 +9,7 @@ from urllib.error import URLError
 from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
+from common.k8s import evaluation_predictor_name
 from noka_pipeline.up_pipeline import (
     CompiledPipeline,
     Pipeline,
@@ -786,7 +787,10 @@ def _teacher_ack_name(run_id: str) -> str:
 
 def _wait_for_run_release(cluster: Cluster, run_id: str) -> None:
     trainer = f"osft-train-{run_id}"
-    predictors = tuple(f"noka-eval-{role}-{UUID(run_id).hex}" for role in EVAL_PREDICTOR_ROLES)
+    predictors = tuple(evaluation_predictor_name(run_id, role) for role in EVAL_PREDICTOR_ROLES)
+    legacy_predictors = tuple(
+        f"noka-eval-{role}-{UUID(run_id).hex}" for role in EVAL_PREDICTOR_ROLES
+    )
 
     def released():
         if cluster.get("trainjob", trainer) or cluster.get("jobset", trainer):
@@ -799,7 +803,10 @@ def _wait_for_run_release(cluster: Cluster, run_id: str) -> None:
             )
         ):
             return False
-        return all(_predictor_released(cluster, predictor) for predictor in predictors)
+        return all(
+            _predictor_released(cluster, predictor)
+            for predictor in (*predictors, *legacy_predictors)
+        )
 
     wait_for(f"GPU release for run {run_id}", released, GPU_RELEASE_TIMEOUT)
     cluster.delete("configmap", _teacher_ack_name(run_id))

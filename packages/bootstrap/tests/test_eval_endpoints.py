@@ -149,6 +149,12 @@ def test_two_concurrent_runs_have_distinct_private_predictor_selectors():
         assert len(RUN.predictor_selector(phase)["app"]) <= 63
 
 
+def test_predictor_hostname_fits_kserve_dns_label():
+    for phase in ("base", "candidate"):
+        hostname_label = f"{RUN.predictor(phase)}-predictor-project-namespace"
+        assert len(hostname_label) <= 63
+
+
 def test_rag_private_dependencies_use_same_candidate():
     bff = bff_deployment(RUN, "bff:tested", INPUTS["base_model"], "noc-corpus", RAG_PROFILE)
     ogx = ogx_deployment(RUN, INPUTS["base_model"], RAG_PROFILE)
