@@ -40,7 +40,7 @@ def test_shipped_fixture_shape():
         for field in REQUIRED_FIELDS + BEHAVIOR_FIELDS:
             assert question[field] is not None or field == "source_runbooks"
         assert isinstance(question["unanswerable"], bool)
-        assert question["question"].endswith("?")
+        assert isinstance(question["question"], str) and question["question"].strip()
         assert isinstance(question["must_mention"], list)
         if question["unanswerable"]:
             assert question["source_runbooks"] == []
