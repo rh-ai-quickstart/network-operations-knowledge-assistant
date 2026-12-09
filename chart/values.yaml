@@ -368,6 +368,51 @@ osft:
   maxTokensPerGpu: 1024
   # -- Optional PyTorch CUDA allocator configuration for the trainer.
   cudaAllocConf: ""
+  # -- Freeze every non-SVD parameter before the optimizer is built, so
+  # only the attention adapters train. Required to fit GPT-OSS (MoE)
+  # students on small GPU sets: Mini Trainer keeps the fused expert
+  # tensors in AdamW, which for gpt-oss-20b needs ~250 GB across ranks.
+  freezeNonTargets: false
+  # -- Keep every FSDP2 block sharded between forwards (stock Mini
+  # Trainer leaves the last block unsharded, holding ~1.5 GiB of a
+  # 22 GiB card for the whole run). Costs one extra all-gather per
+  # forward.
+  reshardAllBlocks: false
+  # -- Minimum node RAM (GiB) required to place torchrun rank 0, the pod
+  # that stages the full base model in CPU memory before the FSDP2
+  # broadcast. Set on mixed pools (e.g. 58 GiB L40S + 29 GiB A10G nodes)
+  # so the training pods elect a rank 0 with enough RAM; empty disables
+  # the election and keeps the operator's rank order.
+  rank0MinNodeMemoryGib: ""
+  # Coordination knobs for the same TCPStore: barrier budget (seconds;
+  # empty = trainer default 1800), port (empty = 29600), and the launch
+  # barrier switch (false makes every pod
+  # launch torchrun as soon as its own model fetch finishes). The barrier
+  # runs only when rank placement is enabled.
+  rankCoordTimeoutSeconds: ""
+  rankCoordPort: ""
+  launchBarrier: true
+  # NCCL_* environment variables passed to the training pods verbatim
+  # (from .env OSFT_NCCL_ENV, comma-separated NAME=VALUE pairs).
+  ncclEnv: {}
+  # JobSet-level synchronized restarts: when any training pod fails, all
+  # pods are recreated together (fresh rendezvous) instead of the failed
+  # pod crash-looping against stale state. Empty = no JobSet restarts.
+  failurePolicyMaxRestarts: ""
+  # Set together with failurePolicyMaxRestarts: makes a failed pod fail its
+  # job after this many attempts (restartPolicy Never) so the JobSet
+  # restart actually triggers. Empty = operator defaults (OnFailure
+  # containers, backoffLimit 6 — the JobSet restart never fires).
+  jobBackoffLimit: ""
+  # SVD adapter target patterns, comma-separated module.weight names.
+  # Empty = the trainer's model defaults (GPT-OSS: q,k,v,o attention
+  # projections). Fewer patterns (e.g. self_attn.q_proj,self_attn.v_proj)
+  # shrink the target weights' GPU footprint for memory-capped cards.
+  targetPatterns: ""
+  # Chunk size (GiB) for the post-FSDP2 state broadcast: receiving ranks
+  # materialize one chunk at a time instead of the whole model next to
+  # their shards. Empty = the trainer's stock one-shot broadcast.
+  syncChunkGib: ""
   resources:
     requests:
       cpu: "7"

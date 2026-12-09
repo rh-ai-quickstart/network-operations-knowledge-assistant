@@ -8,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from noka_osft import train
+from noka_osft import train, worker
 from noka_osft.checkpoint_store import CheckpointUploadError, UploadResult
 from noka_osft.config import TrainConfig
 from noka_osft.samples import SampleError
@@ -319,3 +319,193 @@ def test_worker_keeps_materialized_fsdp_state_in_training_dtype():
     assert model.orig_param_registry["attn.weight"].dtype == torch.bfloat16
     assert state["norm.weight"].dtype == torch.bfloat16
     assert state["integer"].dtype == torch.int64
+
+
+def test_freeze_non_targets_patch_gates_on_env(monkeypatch):
+    """The wrapper widens only the GPT-OSS branch, only when opted in."""
+    setup_model_for_training = pytest.importorskip("mini_trainer.setup_model_for_training")
+    gpt_oss_utils = pytest.importorskip("mini_trainer.gpt_oss_utils")
+    torch = pytest.importorskip("torch")
+    from noka_osft.worker import _install_freeze_non_targets
+
+    def fake_stock_freeze(model) -> bool:
+        return model.is_gpt_oss
+
+    monkeypatch.setattr(setup_model_for_training, "freeze_router_params", fake_stock_freeze)
+    _install_freeze_non_targets()
+
+    def make_model(is_gpt_oss: bool):
+        expert = torch.nn.Parameter(torch.zeros(1))
+        # The lazy OSFT decomposition registers the trainable low-rank
+        # factors as an ``osft_params`` submodule during from_pretrained,
+        # before freeze_router_params runs; the freeze must keep them.
+        factor = torch.nn.Parameter(torch.zeros(1))
+        named = [
+            ("experts.w", expert),
+            ("layers.0.self_attn.q_proj.osft_params.U_low", factor),
+        ]
+        return (
+            SimpleNamespace(is_gpt_oss=is_gpt_oss, named_parameters=lambda: named),
+            expert,
+            factor,
+        )
+
+    monkeypatch.setenv("NOKA_OSFT_FREEZE_NON_TARGETS", "1")
+    model, expert, factor = make_model(is_gpt_oss=True)
+    assert setup_model_for_training.freeze_router_params(model) is True
+    assert expert.requires_grad is False
+    assert factor.requires_grad is True
+
+    monkeypatch.delenv("NOKA_OSFT_FREEZE_NON_TARGETS")
+    model, expert, factor = make_model(is_gpt_oss=True)
+    assert setup_model_for_training.freeze_router_params(model) is True
+    assert expert.requires_grad is True
+    assert factor.requires_grad is True
+
+    monkeypatch.setenv("NOKA_OSFT_FREEZE_NON_TARGETS", "1")
+    model, expert, factor = make_model(is_gpt_oss=False)
+    assert setup_model_for_training.freeze_router_params(model) is False
+    assert expert.requires_grad is True
+    assert factor.requires_grad is True
+
+    assert gpt_oss_utils.freeze_router_params is setup_model_for_training.freeze_router_params
+
+
+def test_reshard_all_blocks_patch_gates_on_env(monkeypatch):
+    """Opted in, every fully_shard call forces reshard_after_forward."""
+    setup_model_for_training = pytest.importorskip("mini_trainer.setup_model_for_training")
+    from noka_osft.worker import _install_reshard_all_blocks
+
+    calls: list[dict] = []
+
+    def fake_fully_shard(module, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(setup_model_for_training, "fully_shard", fake_fully_shard)
+
+    monkeypatch.delenv("NOKA_OSFT_RESHARD_ALL_BLOCKS", raising=False)
+    _install_reshard_all_blocks()
+    setup_model_for_training.fully_shard(object(), reshard_after_forward=False)
+    assert calls[-1]["reshard_after_forward"] is False
+
+    monkeypatch.setenv("NOKA_OSFT_RESHARD_ALL_BLOCKS", "1")
+    _install_reshard_all_blocks()
+    setup_model_for_training.fully_shard(object(), reshard_after_forward=False)
+    setup_model_for_training.fully_shard(object(), mesh=None)
+    assert [call["reshard_after_forward"] for call in calls[-2:]] == [True, True]
+
+
+class TestTargetPatterns:
+    def test_gpt_oss_defaults_when_unset(self, config, monkeypatch):
+        monkeypatch.delenv("OSFT_TARGET_PATTERNS", raising=False)
+        assert train._target_patterns(config) == train.GPT_OSS_TARGETS
+
+    def test_non_gpt_oss_defaults_to_backend_choice(self, config, monkeypatch):
+        monkeypatch.delenv("OSFT_TARGET_PATTERNS", raising=False)
+        narrow = replace(config, base_model="Qwen/Qwen3-1.7B")
+        assert train._target_patterns(narrow) is None
+
+    def test_env_override_parses_comma_list(self, config, monkeypatch):
+        monkeypatch.setenv("OSFT_TARGET_PATTERNS", "self_attn.q_proj, self_attn.v_proj")
+        assert train._target_patterns(config) == ["self_attn.q_proj", "self_attn.v_proj"]
+
+    def test_malformed_override_is_rejected(self, config, monkeypatch):
+        for bad in ("q_proj", "self_attn..q_proj", ","):
+            monkeypatch.setenv("OSFT_TARGET_PATTERNS", bad)
+            with pytest.raises(ValueError, match="OSFT_TARGET_PATTERNS"):
+                train._target_patterns(config)
+
+
+class TestPreserveFailureLogs:
+    def test_uploads_logs_to_s4_when_configured(self, tmp_path, monkeypatch):
+        work_dir = tmp_path / "noka-osft-abc123"
+        work_dir.mkdir()
+        (work_dir / "training_log_node2.log").write_text("boom\n", encoding="utf-8")
+        client = Mock()
+        monkeypatch.setattr(train, "s4_client", lambda settings: client)
+        settings = Mock()
+        settings.configured.return_value = True
+        settings.bucket = "noka-artifacts"
+
+        train._preserve_failure_logs(work_dir, settings)
+
+        assert client.put_object.call_count == 1
+        _, kwargs = client.put_object.call_args
+        assert kwargs["Bucket"] == "noka-artifacts"
+        assert kwargs["Key"].startswith("failed-run-logs/")
+        assert kwargs["Key"].endswith("/training_log_node2.log")
+        assert kwargs["Body"] == b"boom\n"
+        assert not (tmp_path / "failed-run-logs").exists()
+
+    def test_falls_back_to_a_local_copy_without_s4(self, tmp_path):
+        work_dir = tmp_path / "noka-osft-abc123"
+        work_dir.mkdir()
+        (work_dir / "training_log_node2.log").write_text("boom\n", encoding="utf-8")
+        (work_dir / "other.txt").write_text("ignored\n", encoding="utf-8")
+        settings = Mock()
+        settings.configured.return_value = False
+
+        train._preserve_failure_logs(work_dir, settings)
+
+        kept = sorted((tmp_path / "failed-run-logs").iterdir())
+        assert len(kept) == 1
+        copied = sorted(kept[0].glob("training_log_*"))
+        assert [log.name for log in copied] == ["training_log_node2.log"]
+        assert copied[0].read_text(encoding="utf-8") == "boom\n"
+
+    def test_upload_failure_still_writes_the_local_copy(self, tmp_path, monkeypatch):
+        work_dir = tmp_path / "noka-osft-abc123"
+        work_dir.mkdir()
+        (work_dir / "training_log_node2.log").write_text("boom\n", encoding="utf-8")
+        monkeypatch.setattr(train, "s4_client", Mock(side_effect=RuntimeError("s4 down")))
+        settings = Mock()
+        settings.configured.return_value = True
+        settings.bucket = "noka-artifacts"
+
+        train._preserve_failure_logs(work_dir, settings)
+
+        copied = sorted(sorted((tmp_path / "failed-run-logs").iterdir())[0].glob("training_log_*"))
+        assert copied[0].read_text(encoding="utf-8") == "boom\n"
+
+    def test_no_logs_is_a_noop(self, tmp_path):
+        work_dir = tmp_path / "noka-osft-clean"
+        work_dir.mkdir()
+        train._preserve_failure_logs(work_dir, Mock(configured=lambda: False))
+        assert not (tmp_path / "failed-run-logs").exists()
+
+
+class TestChunkedStateSync:
+    def test_chunks_respect_the_byte_budget(self):
+        def fake_tensor(mib):
+            return SimpleNamespace(numel=lambda m=mib: m * 1024 * 1024 // 2, element_size=lambda: 2)
+
+        state = {"a": fake_tensor(1200), "b": fake_tensor(1200), "c": fake_tensor(600)}
+        chunks = worker._chunk_keys_by_bytes(state, 2048 * 1024 * 1024)
+        assert chunks == [["a"], ["b", "c"]]
+
+    def test_oversized_tensor_forms_its_own_chunk(self):
+        def fake_tensor(mib):
+            return SimpleNamespace(numel=lambda m=mib: m * 1024 * 1024 // 2, element_size=lambda: 2)
+
+        state = {"small": fake_tensor(100), "huge": fake_tensor(4000), "tail": fake_tensor(100)}
+        chunks = worker._chunk_keys_by_bytes(state, 1024 * 1024 * 1024)
+        assert chunks == [["small"], ["huge"], ["tail"]]
+
+    def test_patch_gates_on_env(self, monkeypatch):
+        import mini_trainer.osft_utils as osft_utils
+        import mini_trainer.setup_model_for_training as setup_module
+
+        stock = osft_utils.create_osft_model_class
+        monkeypatch.delenv("NOKA_OSFT_SYNC_CHUNK_GIB", raising=False)
+        worker._install_chunked_state_sync()
+        assert osft_utils.create_osft_model_class is stock
+        assert setup_module.create_osft_model_class is stock
+
+        monkeypatch.setenv("NOKA_OSFT_SYNC_CHUNK_GIB", "2")
+        worker._install_chunked_state_sync()
+        assert osft_utils.create_osft_model_class is not stock
+        # Both live references must resolve to the same wrapped factory.
+        assert setup_module.create_osft_model_class is osft_utils.create_osft_model_class
+        # Restore so other tests see the stock factory.
+        osft_utils.create_osft_model_class = stock
+        setup_module.create_osft_model_class = stock

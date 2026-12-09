@@ -15,6 +15,15 @@ spec:
     torch: {}
   template:
     spec:
+      {{- with .Values.osft.failurePolicyMaxRestarts }}
+      # Transient per-pod failures (e.g. a knife-edge CUDA OOM during the
+      # FSDP shard load) otherwise wedge the run: the surviving pods block
+      # in the next collective while the failed pod crash-loops against
+      # stale rendezvous state it can never rejoin. A JobSet-level restart
+      # recreates ALL child jobs, so every pod starts fresh together.
+      failurePolicy:
+        maxRestarts: {{ . }}
+      {{- end }}
       replicatedJobs:
         - name: node
           template:
@@ -22,8 +31,19 @@ spec:
               labels:
                 trainer.kubeflow.org/trainjob-ancestor-step: trainer
             spec:
+              {{- if ne (toString .Values.osft.jobBackoffLimit) "" }}
+              # Pairs with failurePolicy.maxRestarts: a failed pod must fail
+              # its job quickly (Never + low backoff) for the JobSet to
+              # restart every pod together. The default OnFailure restarts
+              # containers in place forever against rendezvous state a
+              # restarted peer can never rejoin.
+              backoffLimit: {{ .Values.osft.jobBackoffLimit }}
+              {{- end }}
               template:
                 spec:
+                  {{- if ne (toString .Values.osft.jobBackoffLimit) "" }}
+                  restartPolicy: Never
+                  {{- end }}
                   # The trainer spec is flat, so pod-level scheduling
                   # lives here — without these the pod cannot schedule
                   # onto NoSchedule-tainted GPU nodes.
@@ -44,11 +64,66 @@ spec:
                       env:
                         - name: OSFT_MAX_SEQ_LEN
                           value: {{ .Values.osft.maxSeqLen | quote }}
+                        {{- with .Values.osft.targetPatterns }}
+                        # SVD adapter targets — fewer patterns shrink the
+                        # GPU footprint on memory-capped cards.
+                        - name: OSFT_TARGET_PATTERNS
+                          value: {{ . | quote }}
+                        {{- end }}
+                        {{- with .Values.osft.syncChunkGib }}
+                        # Chunk the post-FSDP2 state broadcast so receiving
+                        # ranks materialize one chunk at a time instead of
+                        # the whole model next to their shards.
+                        - name: NOKA_OSFT_SYNC_CHUNK_GIB
+                          value: {{ . | quote }}
+                        {{- end }}
                         - name: OSFT_MAX_TOKENS_PER_GPU
                           value: {{ .Values.osft.maxTokensPerGpu | quote }}
                         {{- with .Values.osft.cudaAllocConf }}
                         - name: PYTORCH_CUDA_ALLOC_CONF
                           value: {{ . | quote }}
+                        {{- end }}
+                        {{- if .Values.osft.freezeNonTargets }}
+                        - name: NOKA_OSFT_FREEZE_NON_TARGETS
+                          value: "1"
+                        {{- end }}
+                        {{- if .Values.osft.reshardAllBlocks }}
+                        # Keep every FSDP2 block sharded between forwards
+                        # (stock keeps the last block unsharded, ~1.5 GiB).
+                        - name: NOKA_OSFT_RESHARD_ALL_BLOCKS
+                          value: "1"
+                        {{- end }}
+                        {{- with .Values.osft.rank0MinNodeMemoryGib }}
+                        # Mixed-GPU pools: elect a rank 0 whose node can
+                        # stage the full base model in CPU RAM.
+                        - name: NOKA_OSFT_RANK0_MIN_NODE_MEMORY_GIB
+                          value: {{ . | quote }}
+                        - name: NOKA_OSFT_POD_IP
+                          valueFrom:
+                            fieldRef:
+                              fieldPath: status.podIP
+                        {{- end }}
+                        {{- with .Values.osft.rankCoordTimeoutSeconds }}
+                        # Coordination barrier budget: cold image pulls can
+                        # outlast the trainer-side default.
+                        - name: NOKA_OSFT_RANK_COORD_TIMEOUT_SECONDS
+                          value: {{ . | quote }}
+                        {{- end }}
+                        {{- with .Values.osft.rankCoordPort }}
+                        - name: NOKA_OSFT_RANK_COORD_PORT
+                          value: {{ . | quote }}
+                        {{- end }}
+                        # Kill switch for the pre-torchrun launch barrier
+                        # (false = every pod launches when its own fetch
+                        # finishes; debugging aid, no image rebuild).
+                        - name: NOKA_OSFT_LAUNCH_BARRIER
+                          value: {{ .Values.osft.launchBarrier | quote }}
+                        {{- range $name, $value := .Values.osft.ncclEnv }}
+                        # NCCL tuning passthrough (e.g. socket connect
+                        # retries for mixed pools with slow rank-0 model
+                        # staging) — set from .env, no image rebuild.
+                        - name: {{ $name }}
+                          value: {{ $value | quote }}
                         {{- end }}
                       # Pod-level security context lives here with the
                       # other pod-level settings (the TrainJob's flat

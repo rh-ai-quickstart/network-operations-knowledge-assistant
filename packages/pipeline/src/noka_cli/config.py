@@ -313,6 +313,88 @@ def configure_osft_resources(osft: dict, env: dict[str, str]) -> None:
         raise ValueError("OSFT_UNFREEZE_RANK_RATIO must be in (0, 1]") from None
     osft["unfreezeRankRatio"] = ratio
     osft["cudaAllocConf"] = env.get("OSFT_CUDA_ALLOC_CONF", osft["cudaAllocConf"])
+    osft["freezeNonTargets"] = boolean(
+        env, "OSFT_FREEZE_NON_TARGETS", osft.get("freezeNonTargets", False)
+    )
+    osft["reshardAllBlocks"] = boolean(
+        env, "OSFT_RESHARD_ALL_BLOCKS", osft.get("reshardAllBlocks", False)
+    )
+    if rank0_memory := env.get("OSFT_RANK0_MIN_NODE_MEMORY_GIB"):
+        try:
+            parsed_gib = Decimal(rank0_memory)
+        except InvalidOperation:
+            raise ValueError("OSFT_RANK0_MIN_NODE_MEMORY_GIB must be a positive number") from None
+        if not parsed_gib.is_finite() or parsed_gib <= 0:
+            raise ValueError("OSFT_RANK0_MIN_NODE_MEMORY_GIB must be a positive number")
+        osft["rank0MinNodeMemoryGib"] = rank0_memory
+    if coord_timeout := env.get("OSFT_RANK_COORD_TIMEOUT_SECONDS"):
+        try:
+            parsed_timeout = Decimal(coord_timeout)
+        except InvalidOperation:
+            raise ValueError("OSFT_RANK_COORD_TIMEOUT_SECONDS must be a positive number") from None
+        if not parsed_timeout.is_finite() or parsed_timeout <= 0:
+            raise ValueError("OSFT_RANK_COORD_TIMEOUT_SECONDS must be a positive number")
+        osft["rankCoordTimeoutSeconds"] = coord_timeout
+    if coord_port := env.get("OSFT_RANK_COORD_PORT"):
+        try:
+            parsed_port = int(coord_port)
+        except ValueError:
+            raise ValueError("OSFT_RANK_COORD_PORT must be a valid TCP port") from None
+        if not 1 <= parsed_port <= 65535:
+            raise ValueError("OSFT_RANK_COORD_PORT must be a valid TCP port")
+        osft["rankCoordPort"] = coord_port
+    if launch_barrier := env.get("OSFT_LAUNCH_BARRIER"):
+        parsed_barrier = launch_barrier.strip().lower()
+        if parsed_barrier not in ("true", "false"):
+            raise ValueError("OSFT_LAUNCH_BARRIER must be true or false")
+        osft["launchBarrier"] = parsed_barrier
+    if nccl_env := env.get("OSFT_NCCL_ENV"):
+        parsed_nccl: dict[str, str] = {}
+        for entry in nccl_env.split(","):
+            name, separator, value = entry.strip().partition("=")
+            if not separator or not name or not value:
+                raise ValueError("OSFT_NCCL_ENV entries must be NAME=VALUE pairs")
+            if not re.fullmatch(r"(NCCL|CUDA|TORCH)_[A-Z0-9_]+", name):
+                raise ValueError(
+                    f"OSFT_NCCL_ENV name {name!r} is not an NCCL_/CUDA_/TORCH_ variable"
+                )
+            parsed_nccl[name] = value
+        osft["ncclEnv"] = parsed_nccl
+    if jobset_restarts := env.get("OSFT_FAILURE_POLICY_MAX_RESTARTS"):
+        try:
+            parsed_restarts = int(jobset_restarts)
+        except ValueError:
+            raise ValueError(
+                "OSFT_FAILURE_POLICY_MAX_RESTARTS must be a positive integer"
+            ) from None
+        if parsed_restarts < 1:
+            raise ValueError("OSFT_FAILURE_POLICY_MAX_RESTARTS must be a positive integer")
+        osft["failurePolicyMaxRestarts"] = parsed_restarts
+    if job_backoff := env.get("OSFT_JOB_BACKOFF_LIMIT"):
+        try:
+            parsed_backoff = int(job_backoff)
+        except ValueError:
+            raise ValueError("OSFT_JOB_BACKOFF_LIMIT must be a non-negative integer") from None
+        if parsed_backoff < 0:
+            raise ValueError("OSFT_JOB_BACKOFF_LIMIT must be a non-negative integer")
+        osft["jobBackoffLimit"] = parsed_backoff
+    if target_patterns := env.get("OSFT_TARGET_PATTERNS"):
+        parsed_patterns = [pattern.strip() for pattern in target_patterns.split(",")]
+        parsed_patterns = [pattern for pattern in parsed_patterns if pattern]
+        if not parsed_patterns or any(
+            not re.fullmatch(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", pattern)
+            for pattern in parsed_patterns
+        ):
+            raise ValueError("OSFT_TARGET_PATTERNS must be comma-separated module.weight names")
+        osft["targetPatterns"] = ",".join(parsed_patterns)
+    if sync_chunk := env.get("OSFT_SYNC_CHUNK_GIB"):
+        try:
+            parsed_chunk = Decimal(sync_chunk)
+        except InvalidOperation:
+            raise ValueError("OSFT_SYNC_CHUNK_GIB must be a positive number") from None
+        if not parsed_chunk.is_finite() or parsed_chunk <= 0:
+            raise ValueError("OSFT_SYNC_CHUNK_GIB must be a positive number")
+        osft["syncChunkGib"] = sync_chunk
     if learning_rate := env.get("OSFT_LEARNING_RATE"):
         try:
             parsed_rate = Decimal(learning_rate)

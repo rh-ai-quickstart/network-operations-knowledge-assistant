@@ -4,12 +4,15 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
 import tempfile
+import time
 from dataclasses import asdict
 from pathlib import Path
 
 from common.checkpoint_manifest import write_manifest
-from common.s4 import S4Settings
+from common.s4 import S4Settings, s4_client
 
 from noka_osft.checkpoint_store import (
     CheckpointUploadError,
@@ -18,6 +21,7 @@ from noka_osft.checkpoint_store import (
     uploaded_checkpoint_uri,
 )
 from noka_osft.config import TrainConfig
+from noka_osft.rank_placement import coordinate_training_launch, reassign_node_rank
 from noka_osft.samples import SampleError, parse_samples, write_samples
 from noka_osft.sources import read_train_data
 from noka_osft.worker import training_worker
@@ -26,12 +30,78 @@ logger = logging.getLogger(__name__)
 
 METADATA_FILENAME = "train_metadata.json"
 CHECKPOINT_NAME_ENV = "CHECKPOINT_NAME"
+TARGET_PATTERNS_ENV = "OSFT_TARGET_PATTERNS"
 IGNORE_LABEL = -100
 QWEN3_ROTARY_BUFFERS = {"model.rotary_emb.inv_freq", "model.rotary_emb.original_inv_freq"}
 SAFETENSORS_INDEX = "model.safetensors.index.json"
 # mini_trainer/osft_utils.py MODEL_CONFIGS["gpt-oss"]. Explicit patterns
 # preserve the backend's GPT-OSS targets for resumed checkpoints with arbitrary paths.
 GPT_OSS_TARGETS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"]
+
+
+def _target_patterns(config: TrainConfig) -> list[str] | None:
+    """SVD adapter targets: GPT-OSS defaults, overridable per deploy.
+
+    Fewer patterns shrink the target weights' GPU footprint during the
+    shard load and the SVD — the escape hatch when a card sits at a
+    knife-edge memory ceiling (q,v is the classic LoRA target set).
+    """
+    override = os.getenv(TARGET_PATTERNS_ENV, "").strip()
+    if override:
+        patterns = [pattern.strip() for pattern in override.split(",") if pattern.strip()]
+        if not patterns or any(
+            not re.fullmatch(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", pattern) for pattern in patterns
+        ):
+            raise ValueError(
+                f"{TARGET_PATTERNS_ENV} must be comma-separated module.weight names "
+                f"(e.g. {','.join(GPT_OSS_TARGETS[:2])}), got {override!r}"
+            )
+        return patterns
+    if "gpt-oss" in config.base_model.lower():
+        return GPT_OSS_TARGETS
+    return None
+
+
+def _preserve_failure_logs(work_dir: Path, settings: S4Settings) -> None:
+    """Keep the failed attempt's training logs past the tempdir cleanup.
+
+    mini_trainer writes per-node training logs inside the scratch dir
+    that this module deletes on exit — and the scratch is a pod-local
+    emptyDir, so a local copy dies with the pod too. When S4 is
+    configured the logs are uploaded instead, where they outlive the
+    run. Best-effort by design: diagnostics must never mask the
+    training failure that triggered them.
+    """
+    logs = sorted(work_dir.glob("training_log_*"))
+    if not logs:
+        return
+    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{work_dir.name}"
+    if settings.configured():
+        try:
+            client = s4_client(settings)
+            for log in logs:
+                client.put_object(
+                    Bucket=settings.bucket,
+                    Key=f"failed-run-logs/{stamp}/{log.name}",
+                    Body=log.read_bytes(),
+                    ContentType="text/plain",
+                )
+            logger.warning(
+                "uploaded failed-attempt training logs to s3://%s/failed-run-logs/%s",
+                settings.bucket,
+                stamp,
+            )
+            return
+        except Exception as error:  # noqa: BLE001 - best-effort diagnostics
+            logger.warning("could not upload failed training logs: %s", error)
+    keep = work_dir.parent / "failed-run-logs" / stamp
+    try:
+        keep.mkdir(parents=True, exist_ok=True)
+        for log in logs:
+            shutil.copy2(log, keep / log.name)
+        logger.warning("preserved failed-attempt training logs at %s", keep)
+    except OSError as error:
+        logger.warning("could not preserve failed training logs: %s", error)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -72,6 +142,11 @@ def preflight_upload(config: TrainConfig, settings: S4Settings) -> None:
 
 def run_training(config: TrainConfig) -> Path | None:
     """Launch training once per node. The coordinator publishes the checkpoint."""
+    # Before any model download or GPU time: when the pool is mixed, move
+    # torchrun rank 0 (the pod that stages the full model in CPU RAM) onto
+    # a node that can hold it. training_hub's get_torchrun_params and the
+    # publish check below both read PET_NODE_RANK afterwards.
+    reassign_node_rank()
     settings = S4Settings.from_env(default_bucket="")
     preflight_upload(config, settings)
     output_dir = Path(config.output_dir).resolve()
@@ -87,7 +162,16 @@ def run_training(config: TrainConfig) -> Path | None:
         write_samples(samples, samples_path)
         data_path = work_dir / "data.jsonl"
         sample_count = _prepare_dataset(model_path, samples_path, data_path, config.max_seq_len)
-        _train(config, model_path, data_path, work_dir)
+        # Model and data are local on this pod: block until every pod is
+        # ready before launching torchrun, so no pod's NCCL bootstrap
+        # races rank 0's slower model fetch (peers exhaust NCCL connect
+        # retries against a not-yet-listening rank 0 and the run dies).
+        coordinate_training_launch()
+        try:
+            _train(config, model_path, data_path, work_dir)
+        except BaseException:
+            _preserve_failure_logs(work_dir, settings)
+            raise
         # training_hub/utils.py get_torchrun_params consumes PET_NODE_RANK.
         if int(os.getenv("PET_NODE_RANK", "0")) != 0:
             return None
@@ -174,7 +258,7 @@ def _train(config: TrainConfig, model_path: str, data_path: Path, work_dir: Path
             data_path=str(data_path),
             use_processed_dataset=True,
             ckpt_output_dir=str(work_dir),
-            target_patterns=GPT_OSS_TARGETS if "gpt-oss" in config.base_model.lower() else None,
+            target_patterns=_target_patterns(config),
             unfreeze_rank_ratio=config.unfreeze_rank_ratio,
             num_epochs=config.epochs,
             effective_batch_size=config.effective_batch_size,

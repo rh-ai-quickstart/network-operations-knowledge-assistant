@@ -141,3 +141,111 @@ def test_backing_credentials_can_be_generated_only_for_bundled_services(tmp_path
     external = resolve_env(tmp_path, "DEPLOYMENT_MODE=cpu-dev\nPGVECTOR_HOST=db.internal\n")
     assert not external.values["pgvector"]["enabled"]
     assert new_secret(external, "pgvector") is None
+
+
+def test_reshard_all_blocks_is_opt_in(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\n")
+    assert config.values["osft"]["reshardAllBlocks"] is False
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nOSFT_RESHARD_ALL_BLOCKS=true\n")
+    assert config.values["osft"]["reshardAllBlocks"] is True
+
+
+def test_rank0_memory_threshold_is_optional_and_validated(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\n")
+    assert (
+        "rank0MinNodeMemoryGib" not in config.values["osft"]
+        or not config.values["osft"]["rank0MinNodeMemoryGib"]
+    )
+    config = resolve_env(
+        tmp_path,
+        "DEPLOYMENT_MODE=gpu\nOSFT_RANK0_MIN_NODE_MEMORY_GIB=45\n",
+    )
+    assert config.values["osft"]["rank0MinNodeMemoryGib"] == "45"
+    with pytest.raises(ValueError, match="OSFT_RANK0_MIN_NODE_MEMORY_GIB"):
+        resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nOSFT_RANK0_MIN_NODE_MEMORY_GIB=zero\n")
+    with pytest.raises(ValueError, match="OSFT_RANK0_MIN_NODE_MEMORY_GIB"):
+        resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nOSFT_RANK0_MIN_NODE_MEMORY_GIB=0\n")
+
+
+def test_rank_coordination_knobs_are_optional_and_validated(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\n")
+    osft = config.values["osft"]
+    assert not osft.get("rankCoordTimeoutSeconds")
+    assert not osft.get("rankCoordPort")
+    assert osft["launchBarrier"] is True
+    config = resolve_env(
+        tmp_path,
+        """\
+DEPLOYMENT_MODE=gpu
+OSFT_RANK_COORD_TIMEOUT_SECONDS=900
+OSFT_RANK_COORD_PORT=29601
+OSFT_LAUNCH_BARRIER=false
+""",
+    )
+    osft = config.values["osft"]
+    assert osft["rankCoordTimeoutSeconds"] == "900"
+    assert osft["rankCoordPort"] == "29601"
+    assert osft["launchBarrier"] == "false"
+    for bad in ("zero", "0"):
+        with pytest.raises(ValueError, match="OSFT_RANK_COORD_TIMEOUT_SECONDS"):
+            resolve_env(tmp_path, f"DEPLOYMENT_MODE=gpu\nOSFT_RANK_COORD_TIMEOUT_SECONDS={bad}\n")
+    with pytest.raises(ValueError, match="OSFT_RANK_COORD_PORT"):
+        resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nOSFT_RANK_COORD_PORT=99999\n")
+    with pytest.raises(ValueError, match="OSFT_LAUNCH_BARRIER"):
+        resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nOSFT_LAUNCH_BARRIER=maybe\n")
+
+
+def test_nccl_env_passthrough_is_validated(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\n")
+    assert not config.values["osft"].get("ncclEnv")
+    config = resolve_env(
+        tmp_path,
+        "DEPLOYMENT_MODE=gpu\nOSFT_NCCL_ENV=NCCL_SOCKET_RETRY_CNT=600, CUDA_MODULE_LOADING=LAZY\n",
+    )
+    assert config.values["osft"]["ncclEnv"] == {
+        "NCCL_SOCKET_RETRY_CNT": "600",
+        "CUDA_MODULE_LOADING": "LAZY",
+    }
+    for bad in ("NCCL_SOCKET_RETRY_CNT", "SOME_OTHER_ENV=1", "NCCL_X=,NCCL_Y=2"):
+        with pytest.raises(ValueError, match="OSFT_NCCL_ENV"):
+            resolve_env(tmp_path, f"DEPLOYMENT_MODE=gpu\nOSFT_NCCL_ENV={bad}\n")
+
+
+def test_failure_policy_restarts_are_optional_and_validated(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\n")
+    assert not config.values["osft"].get("failurePolicyMaxRestarts")
+    assert not config.values["osft"].get("jobBackoffLimit")
+    config = resolve_env(
+        tmp_path,
+        "DEPLOYMENT_MODE=gpu\nOSFT_FAILURE_POLICY_MAX_RESTARTS=3\nOSFT_JOB_BACKOFF_LIMIT=0\n",
+    )
+    assert config.values["osft"]["failurePolicyMaxRestarts"] == 3
+    assert config.values["osft"]["jobBackoffLimit"] == 0
+    for bad in ("zero", "0", "-1"):
+        with pytest.raises(ValueError, match="OSFT_FAILURE_POLICY_MAX_RESTARTS"):
+            resolve_env(tmp_path, f"DEPLOYMENT_MODE=gpu\nOSFT_FAILURE_POLICY_MAX_RESTARTS={bad}\n")
+    with pytest.raises(ValueError, match="OSFT_JOB_BACKOFF_LIMIT"):
+        resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nOSFT_JOB_BACKOFF_LIMIT=-1\n")
+
+
+def test_target_patterns_are_optional_and_validated(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\n")
+    assert not config.values["osft"].get("targetPatterns")
+    config = resolve_env(
+        tmp_path,
+        "DEPLOYMENT_MODE=gpu\nOSFT_TARGET_PATTERNS=self_attn.q_proj, self_attn.v_proj\n",
+    )
+    assert config.values["osft"]["targetPatterns"] == "self_attn.q_proj,self_attn.v_proj"
+    for bad in ("q_proj", "self_attn..q_proj", ","):
+        with pytest.raises(ValueError, match="OSFT_TARGET_PATTERNS"):
+            resolve_env(tmp_path, f"DEPLOYMENT_MODE=gpu\nOSFT_TARGET_PATTERNS={bad}\n")
+
+
+def test_sync_chunk_gib_is_optional_and_validated(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\n")
+    assert not config.values["osft"].get("syncChunkGib")
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nOSFT_SYNC_CHUNK_GIB=2\n")
+    assert config.values["osft"]["syncChunkGib"] == "2"
+    for bad in ("zero", "0", "-1"):
+        with pytest.raises(ValueError, match="OSFT_SYNC_CHUNK_GIB"):
+            resolve_env(tmp_path, f"DEPLOYMENT_MODE=gpu\nOSFT_SYNC_CHUNK_GIB={bad}\n")
