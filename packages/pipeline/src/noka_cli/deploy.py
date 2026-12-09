@@ -32,7 +32,7 @@ from .checks import (
     wait_predictor,
 )
 from .cluster import Cluster, UpError, healthy, request, wait_for
-from .config import PGVECTOR_SECRET, Config, new_secret, validate_comparison_profile
+from .config import PGVECTOR_SECRET, Config, new_secret
 from .release import Release, digest, job_name
 from .state import ReleaseState, release_lock
 from .storage import SEED_DATASET_KEY, Storage, corpus_digest, open_storage, secret_value
@@ -209,7 +209,6 @@ class Orchestrator:
         if self.config.run_finetune:
             output = self.release.chart / "files" / "pipeline-manifest.yaml"
             self.compiled = compile_deployment(self.config, output, require_promotion=True)
-            validate_comparison_profile(self.config.values)
             self.config.values["orchestration"]["pipelineDigest"] = self.compiled.digest
         self.chart_digest = digest(
             {
@@ -452,6 +451,8 @@ class Orchestrator:
         teacher = self.config.values["sdg"]["teacher"]["enabled"] and not state.values.get(
             "teacher_released"
         )
+        if teacher and attempt_in_progress(state) and (run_id := state.values.get("run_id")):
+            teacher = not self.cluster.get("configmap", _teacher_ack_name(run_id))
         if attempt_in_progress(state):
             retained = state.values.get("training_serving_checkpoint", "")
         else:
@@ -620,7 +621,6 @@ class Orchestrator:
         training_key = f"{configured_key.removesuffix('.jsonl')}-{run_id}.jsonl"
         if not storage.has(training_key):
             raise UpError(f"KFP run {run_id} did not publish its expected SDG output.")
-        state.save(teacher_released=True)
         retained = state.values.get("training_serving_checkpoint", "")
         self._apply_phase(
             phase_values(
@@ -639,6 +639,7 @@ class Orchestrator:
                 "data": {"run_id": run_id, "training_key": training_key},
             }
         )
+        state.save(teacher_released=True)
         return True
 
     def _activate(self, state: ReleaseState, activation: Activation, previous: int) -> str:

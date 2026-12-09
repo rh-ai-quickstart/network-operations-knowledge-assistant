@@ -6,6 +6,7 @@ import json
 from contextlib import contextmanager
 from pathlib import Path
 
+from common.corpus_formats import INGESTED_EXTENSIONS
 from common.s4 import (
     CORPUS_S3_PREFIX,
     DOCUMENTS_S3_PREFIX,
@@ -21,7 +22,6 @@ from .cluster import Cluster, UpError
 
 S4_PORT = 7480
 SEED_DATASET_KEY = "sdg/ft_dataset.jsonl"
-DOCUMENT_SUFFIXES = {".pdf", ".docx", ".html", ".htm", ".md", ".txt"}
 EVALUATION_PREFIX = "w04-eval-corpus"
 DATASET_SNAPSHOT_PREFIX = "w04-training-datasets"
 COMPLETE_MARKER = "_complete"
@@ -109,7 +109,7 @@ class Storage:
         documents = []
         for prefix in (CORPUS_S3_PREFIX, DOCUMENTS_S3_PREFIX):
             for key in sorted(self.keys(f"{prefix}/")):
-                if Path(key).suffix.lower() in DOCUMENT_SUFFIXES:
+                if Path(key).suffix.lower() in INGESTED_EXTENSIONS:
                     documents.append(self._freeze_document(key))
         if not documents:
             raise UpError("No S4 corpus documents were available to freeze for W-03.")
@@ -135,7 +135,7 @@ def local_documents(root: Path) -> list[Path]:
     return sorted(
         path
         for path in root.rglob("*")
-        if path.is_file() and not path.is_symlink() and path.suffix.lower() in DOCUMENT_SUFFIXES
+        if path.is_file() and not path.is_symlink() and path.suffix.lower() in INGESTED_EXTENSIONS
     )
 
 

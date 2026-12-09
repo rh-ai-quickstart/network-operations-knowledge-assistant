@@ -43,6 +43,8 @@ spec:
         args: [{{ . | quote }}, "/model"{{ if $digest }}, "--manifest-sha256", {{ $digest | quote }}{{ end }}]
         env:
           {{- include "noka.s4Env" $root | nindent 10 }}
+        resources:
+          {{- toYaml $root.Values.serving.promotedFetchResources | nindent 10 }}
         volumeMounts:
           - name: checkpoint
             mountPath: /model
@@ -85,7 +87,8 @@ spec:
             readOnly: true
     volumes:
       - name: checkpoint
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: {{ $root.Values.serving.promotedCheckpointStorage }}
     {{- with $root.Values.serving.promotedNodeSelector }}
     nodeSelector:
       {{- toYaml . | nindent 6 }}

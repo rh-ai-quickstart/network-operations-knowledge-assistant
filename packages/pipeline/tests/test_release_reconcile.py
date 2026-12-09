@@ -1,5 +1,6 @@
 """Pre-apply reconciliation: PVC growth and Helm orphan adoption."""
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -47,7 +48,7 @@ def test_reconcile_storage_fails_loudly_for_unmappable_claims():
 
 
 def _existing(name: str, owner: str = "", namespace: str = "", managed_by: str = "") -> dict:
-    metadata: dict = {"name": name, "annotations": {}, "labels": {}}
+    metadata: dict = {"name": name, "resourceVersion": "123", "annotations": {}, "labels": {}}
     if owner:
         metadata["annotations"]["meta.helm.sh/release-name"] = owner
     if namespace:
@@ -58,32 +59,44 @@ def _existing(name: str, owner: str = "", namespace: str = "", managed_by: str =
 
 
 def _manifest(name: str) -> dict:
-    return {"kind": "Pipeline", "metadata": {"name": name}}
+    return {
+        "kind": "Pipeline",
+        "metadata": {"name": name, "labels": {"helm.sh/chart": "noka-0.1.0"}},
+    }
 
 
 def test_adopt_orphans_patches_missing_ownership():
     cluster = Mock(namespace="noka")
-    cluster.get.return_value = {"items": [_existing("noka-fine-tuning")]}
+    orphan = _existing("noka-fine-tuning")
+    orphan["metadata"]["labels"] = {
+        "helm.sh/chart": "noka-0.1.0",
+        "app.kubernetes.io/instance": "noka",
+    }
+    cluster.get.return_value = {"items": [orphan]}
 
     adopt_orphans(cluster, "noka", [_manifest("noka-fine-tuning")])
 
-    annotate = cluster.oc.call_args_list[0].args
-    label = cluster.oc.call_args_list[1].args
-    assert annotate == (
-        "annotate",
-        "Pipeline",
-        "noka-fine-tuning",
-        "meta.helm.sh/release-name=noka",
-        "meta.helm.sh/release-namespace=noka",
-        "--overwrite",
-    )
-    assert label == (
-        "label",
-        "Pipeline",
-        "noka-fine-tuning",
-        "app.kubernetes.io/managed-by=Helm",
-        "--overwrite",
-    )
+    *args, patch = cluster.oc.call_args.args
+    assert args == ["patch", "Pipeline", "noka-fine-tuning", "--type=merge", "-p"]
+    assert json.loads(patch) == {
+        "metadata": {
+            "resourceVersion": "123",
+            "annotations": {
+                "meta.helm.sh/release-name": "noka",
+                "meta.helm.sh/release-namespace": "noka",
+            },
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+        }
+    }
+
+
+def test_adopt_orphans_skips_unlabelled_name_collision():
+    cluster = Mock(namespace="noka")
+    cluster.get.return_value = {"items": [_existing("vllm-chat-templates")]}
+
+    adopt_orphans(cluster, "noka", [_manifest("vllm-chat-templates")])
+
+    cluster.oc.assert_not_called()
 
 
 def test_adopt_orphans_skips_settled_and_absent_objects():

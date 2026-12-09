@@ -18,6 +18,8 @@ JOB_HASH_LENGTH = 12
 HELM_MANAGED_BY = "app.kubernetes.io/managed-by"
 HELM_RELEASE_NAME = "meta.helm.sh/release-name"
 HELM_RELEASE_NAMESPACE = "meta.helm.sh/release-namespace"
+HELM_CHART_LABEL = "helm.sh/chart"
+HELM_INSTANCE_LABEL = "app.kubernetes.io/instance"
 
 # Chart-rendered claims whose request must never fall below the live
 # claim: the API rejects decrease patches, failing the whole upgrade
@@ -92,48 +94,61 @@ def reconcile_storage(values: dict, manifests: list[dict], live: dict[str, dict]
     return changed
 
 
+def _adoptable(manifest: dict, metadata: dict, release: str, namespace: str) -> bool:
+    labels = metadata.get("labels") or {}
+    annotations = metadata.get("annotations") or {}
+    owner = annotations.get(HELM_RELEASE_NAME)
+    owner_namespace = annotations.get(HELM_RELEASE_NAMESPACE)
+    if owner not in (None, "", release) or owner_namespace not in (None, "", namespace):
+        raise UpError(
+            f"{manifest['kind']} {metadata['name']} belongs to Helm release {owner}; "
+            "resolve the conflict manually."
+        )
+    manager = labels.get(HELM_MANAGED_BY)
+    if manager not in (None, "", "Helm"):
+        return False
+    if owner == release and owner_namespace == namespace:
+        return manager != "Helm"
+    chart = manifest["metadata"].get("labels", {}).get(HELM_CHART_LABEL)
+    return bool(
+        chart
+        and labels.get(HELM_CHART_LABEL) == chart
+        and labels.get(HELM_INSTANCE_LABEL) == release
+    )
+
+
 def adopt_orphans(cluster: Cluster, release: str, manifests: list[dict]) -> None:
-    """Give Helm ownership metadata to chart-rendered objects that already
-    exist without it, so install adopts them instead of failing with
-    "invalid ownership metadata" (leftovers from manual applies or
-    pre-upgrade releases). Objects owned by a different release are a
-    real conflict and fail loudly instead of being stolen."""
+    """Recover ownership only where chart and release metadata identify the object."""
     by_kind: dict[str, list[dict]] = {}
     for manifest in manifests:
-        if manifest.get("kind"):
+        if manifest.get("kind") and manifest["metadata"].get("labels", {}).get(HELM_CHART_LABEL):
             by_kind.setdefault(manifest["kind"], []).append(manifest)
     for kind, group in by_kind.items():
         existing = _live_items(cluster, kind)
         for manifest in group:
             name = manifest["metadata"]["name"]
-            claim = existing.get(name)
-            if not claim:
+            if name not in existing:
                 continue
-            metadata = claim.get("metadata", {})
-            annotations = metadata.get("annotations") or {}
-            owner = annotations.get(HELM_RELEASE_NAME)
-            if owner not in (None, "", release):
-                raise UpError(
-                    f"{kind} {name} belongs to Helm release {owner}; resolve the conflict manually."
-                )
-            labels = metadata.get("labels") or {}
-            if (
-                owner == release
-                and annotations.get(HELM_RELEASE_NAMESPACE) == cluster.namespace
-                and labels.get(HELM_MANAGED_BY) == "Helm"
-            ):
+            metadata = existing[name]["metadata"]
+            if not _adoptable(manifest, metadata, release, cluster.namespace):
                 continue
-            cluster.check_write()
-            cluster.oc(
-                "annotate",
-                kind,
-                name,
-                f"{HELM_RELEASE_NAME}={release}",
-                f"{HELM_RELEASE_NAMESPACE}={cluster.namespace}",
-                "--overwrite",
-            )
-            cluster.oc("label", kind, name, f"{HELM_MANAGED_BY}=Helm", "--overwrite")
-            print(f"Adopted existing {kind} {name} into release {release}", flush=True)
+            _adopt(cluster, release, kind, metadata)
+
+
+def _adopt(cluster: Cluster, release: str, kind: str, metadata: dict) -> None:
+    ownership = {
+        "resourceVersion": metadata["resourceVersion"],
+        "annotations": {
+            HELM_RELEASE_NAME: release,
+            HELM_RELEASE_NAMESPACE: cluster.namespace,
+        },
+        "labels": {HELM_MANAGED_BY: "Helm"},
+    }
+    cluster.check_write()
+    cluster.oc(
+        "patch", kind, metadata["name"], "--type=merge", "-p", json.dumps({"metadata": ownership})
+    )
+    print(f"Adopted existing {kind} {metadata['name']} into release {release}", flush=True)
 
 
 def digest(value: object) -> str:
@@ -177,7 +192,8 @@ class Release:
         manifests = self.render(values)
         if reconcile_storage(values, manifests, _live_items(self.cluster, "PersistentVolumeClaim")):
             manifests = self.render(values)
-        adopt_orphans(self.cluster, self.name, manifests)
+        if self.status().get("info", {}).get("status") != "deployed":
+            adopt_orphans(self.cluster, self.name, manifests)
 
     def apply(self, values: dict) -> int:
         deployment = deepcopy(values)

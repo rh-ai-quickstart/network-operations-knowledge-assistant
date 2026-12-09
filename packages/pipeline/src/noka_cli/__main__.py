@@ -12,8 +12,9 @@ from noka_pipeline.up_pipeline import PipelineError
 
 from .checks import INFRA_TIMEOUT
 from .cluster import HELM_TIMEOUT, Cluster, UpError, command, request, wait_for
-from .config import resolve
+from .config import resolve, validate_comparison_profile
 from .deploy import Orchestrator, compile_deployment
+from .eval_pins import resolve_comparison_pins
 from .release import Release
 
 COMPOSE_URL = "http://127.0.0.1:8080"
@@ -80,7 +81,12 @@ def main() -> int:
 
 
 def _run(args: argparse.Namespace, root: Path) -> int:
-    config = resolve(root, args.env_file)
+    config = resolve(
+        root, args.env_file, namespace_override=os.environ.get("NOKA_NAMESPACE_OVERRIDE")
+    )
+    if config.run_finetune:
+        resolve_comparison_pins(config.values)
+        validate_comparison_profile(config.values)
     if args.action == "compile":
         compiled = compile_deployment(config, args.output, require_promotion=False)
         print(f"Compiled {compiled.version_name} to {args.output}")

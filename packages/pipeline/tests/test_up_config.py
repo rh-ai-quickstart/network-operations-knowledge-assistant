@@ -37,7 +37,7 @@ PGVECTOR_PASSWORD=a-specific-password
     )
     values = config.values
     assert values["global"]["imageTag"] == "testing"
-    assert values["osft"]["numNodes"] == 1
+    assert values["osft"]["numNodes"] == 8
     assert values["osft"]["learningRate"] == "3e-5"
     assert values["osft"]["epochs"] == 6
     assert values["osft"]["effectiveBatchSize"] == 8
@@ -249,3 +249,47 @@ def test_sync_chunk_gib_is_optional_and_validated(tmp_path):
     for bad in ("zero", "0", "-1"):
         with pytest.raises(ValueError, match="OSFT_SYNC_CHUNK_GIB"):
             resolve_env(tmp_path, f"DEPLOYMENT_MODE=gpu\nOSFT_SYNC_CHUNK_GIB={bad}\n")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "nodes", "memory_request", "memory_limit"),
+    [
+        ("", 8, "52Gi", "56Gi"),
+        ("GPU_PROFILE=a100-80gb\n", 4, "80Gi", "80Gi"),
+        ("OSFT_NUM_NODES=1\nOSFT_MEMORY_REQUEST=24Gi\nOSFT_MEMORY_LIMIT=32Gi\n", 1, "24Gi", "32Gi"),
+    ],
+)
+def test_osft_defaults_and_overrides(tmp_path, overrides, nodes, memory_request, memory_limit):
+    osft = resolve_env(tmp_path, f"SERVING_DEVICE=gpu\n{overrides}").values["osft"]
+    assert osft["numNodes"] == nodes
+    assert osft["resources"]["requests"]["memory"] == memory_request
+    assert osft["resources"]["limits"]["memory"] == memory_limit
+
+
+def test_eval_and_rbac_defaults(tmp_path):
+    values = resolve_env(tmp_path, "SERVING_DEVICE=gpu\n").values
+    pipeline = values["pipelines"]
+    compiled = config_from_values(values)
+    assert compiled.embedding_url == "run-local"
+    assert pipeline["evalQualityProfile"] == "strict"
+    assert pipeline["sdgMaxCompletionsPerPrompt"] == 0
+    assert pipeline["evalRag"]["ogxStorage"] == pipeline["evalRag"]["databaseStorage"] == "10Gi"
+    assert pipeline["evalRag"]["retrievalProbeQuery"]
+    assert compiled.vllm_resources["requests"]["ephemeral-storage"] == "40Gi"
+    assert compiled.candidate_resources["limits"]["ephemeral-storage"] == "40Gi"
+    assert not pipeline["rbac"]["create"]
+    assert not values["mlflow"]["rbac"]["create"]
+
+    values = resolve_env(
+        tmp_path, "SERVING_DEVICE=gpu\nMLFLOW_CREATE_RBAC=true\nSDG_MAX_COMPLETIONS_PER_PROMPT=2\n"
+    ).values
+    assert values["pipelines"]["rbac"]["create"]
+    assert values["mlflow"]["rbac"]["create"]
+    assert values["pipelines"]["sdgMaxCompletionsPerPrompt"] == 2
+
+
+def test_example_defaults_to_cpu_dev_and_honors_namespace_override():
+    config = resolve(ROOT, ROOT / ".env.example", namespace_override="override")
+    assert config.namespace == "override"
+    assert config.mode == "cpu-dev"
+    assert not config.run_finetune

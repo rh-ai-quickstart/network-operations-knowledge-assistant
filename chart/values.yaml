@@ -24,6 +24,11 @@ global:
 # W-04 runs bootstrap jobs outside the release so serving upgrades do not reseed.
 orchestration:
   enabled: false
+  evalDefaults:
+    baseGpuStorage: 40Gi
+    ogxStorage: 10Gi
+    databaseStorage: 10Gi
+    retrievalProbeQuery: What are the standard BGP route dampening thresholds?
   # The CLI supplies one content-keyed name only while rendering that Job.
   jobs:
     bootstrapName: ""
@@ -52,6 +57,14 @@ serving:
   promotedNodeSelector: {}
   # -- Total input and output context for the promoted predictor.
   promotedMaxModelLen: 32768
+  promotedCheckpointStorage: 40Gi
+  promotedFetchResources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
   # -- Keep chatbot workloads stopped until a promoted checkpoint is configured.
   requirePromotedCheckpoint: true
   # W-04 keeps the UI and BFF stopped while the selected predictor starts.
@@ -245,6 +258,13 @@ guardrails:
   image: noka-guardrails
   # -- Guardrails config ID the BFF requests on /v1/checks.
   configId: noka
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
 
 # ─── Data Science Pipelines (fine-tuning chain) ─────────────────
 # The fine-tuning chain (SDG → OSFT TrainJob → evals → promotion gate →
@@ -523,6 +543,11 @@ evals:
 # ─── Subchart: pgvector ─────────────────────────────────────────
 pgvector:
   enabled: true
+  # Debian PG17 image used by the run-local evaluator on restricted-v2.
+  # Keep the PVC at /var/lib/postgresql so initdb can own the data subdirectory.
+  image:
+    repository: docker.io/pgvector/pgvector
+    tag: pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
   # Chart defaults (secret pgvector / rag_blueprint) match the ogx-ai
   # run-config env fallbacks; dev credentials for a cluster-local service.
   secret:
@@ -563,8 +588,6 @@ embedding:
     # -- vLLM args after --model/--runner pooling/--served-model-name
     # (rendered from embedding.modelId).
     args:
-      - --max-model-len
-      - "8192"
       - --gpu-memory-utilization
       - "0.9"
       # HF snapshot lands on the persistent cache PVC.
@@ -589,6 +612,9 @@ embedding:
 # ─── Subchart: ogx-ai ───────────────────────────────────────────
 ogx-ai:
   enabled: true
+  image:
+    repository: quay.io/opendatahub/odh-ogx-core
+    tag: rhoai-v3.5-ea1-latest
   pgvector:
     enabled: true
   route:

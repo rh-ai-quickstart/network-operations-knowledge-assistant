@@ -148,6 +148,9 @@ setup:
 .PHONY: up preflight
 
 up preflight: export NOKA_ENV_FILE := $(value ENV_FILE)
+ifeq ($(origin NAMESPACE),command line)
+up preflight: export NOKA_NAMESPACE_OVERRIDE := $(value NAMESPACE)
+endif
 up: export NOKA_CONTAINER_TOOL := $(CONTAINER_TOOL)
 
 ## up: reconcile deployment, wait for verified serving and print the chatbot URL

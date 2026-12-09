@@ -359,3 +359,54 @@ def test_pending_helm_recovery_blocks_rollback_until_terminal_release(tmp_path, 
     controller._recover_helm(helm, 4, state)
     release.assert_called_once_with(controller.cluster, RUN_ID)
     controller._rollback_and_verify.assert_called_once_with(4, URI)
+
+
+def test_teacher_release_is_saved_after_drain_and_ack(tmp_path, monkeypatch):
+    operations = Mock()
+    controller = deploy.Orchestrator(
+        _gpu_config(tmp_path), operations.cluster, Mock(), retry_failed=False
+    )
+    controller._apply_phase = operations.apply_phase
+    monkeypatch.setattr(deploy, "_wait_for_pods", operations.wait_for_pods)
+    state = operations.state
+    state.values = {}
+    operations.cluster.apply.side_effect = UpError("ack failed")
+    with pytest.raises(UpError, match="ack failed"):
+        controller._release_teacher(operations.storage, state, RUN_ID)
+    state.save.assert_not_called()
+
+    operations.cluster.apply.side_effect = None
+    operations.reset_mock()
+    assert controller._release_teacher(operations.storage, state, RUN_ID)
+    assert [call[0] for call in operations.mock_calls] == [
+        "storage.has",
+        "apply_phase",
+        "wait_for_pods",
+        "cluster.apply",
+        "state.save",
+    ]
+    state.save.assert_called_once_with(teacher_released=True)
+
+
+def test_corpus_extensions_match_bootstrap(tmp_path):
+    # Read the parser's dispatch without importing its optional Docling stack.
+    import ast
+
+    from common.corpus_formats import INGESTED_EXTENSIONS
+    from noka_cli.storage import local_documents
+
+    parser = ROOT / "packages/bootstrap/src/bootstrap/docling_parse.py"
+    assignments = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in ast.parse(parser.read_text()).body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in {"MARKDOWN_EXTENSIONS", "CONVERTER_EXTENSIONS"}
+    }
+    assert (
+        INGESTED_EXTENSIONS
+        == assignments["MARKDOWN_EXTENSIONS"] + assignments["CONVERTER_EXTENSIONS"]
+    )
+    for suffix in (*INGESTED_EXTENSIONS, ".htm", ".txt"):
+        (tmp_path / f"corpus{suffix.upper()}").touch()
+    assert {path.suffix.lower() for path in local_documents(tmp_path)} == set(INGESTED_EXTENSIONS)

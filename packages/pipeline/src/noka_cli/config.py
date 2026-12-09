@@ -23,6 +23,8 @@ GPU_PROFILES = {
     "l40s-48gb": "NVIDIA-L40S",
     "custom": "",
 }
+A100_80GB_OSFT_NODES = 4
+A100_80GB_OSFT_MEMORY = "80Gi"
 GPU_PRODUCT_LABEL = "nvidia.com/gpu.product"
 GPU_TAINT_KEY = "nvidia.com/gpu"
 S4_SECRET = "s4-credentials"
@@ -41,6 +43,7 @@ SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 RUN_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PINNED_IMAGE = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
+TAGGED_IMAGE = re.compile(r"[A-Za-z0-9._:-]+(?:/[A-Za-z0-9._-]+)+:[A-Za-z0-9._-]+")
 STORAGE_QUANTITY = re.compile(r"[1-9][0-9]*(?:Ki|Mi|Gi|Ti)")
 EVAL_IMAGES = {
     "bootstrap": "EVAL_BOOTSTRAP_IMAGE",
@@ -285,13 +288,18 @@ def configure_gpu(values: dict, env: dict[str, str], profile: str) -> None:
         ] = selector.copy()
         values["sdg"]["teacher"]["nodeSelector"] = selector.copy()
         values["embedding"]["vllm"]["nodeSelector"] = selector.copy()
-    configure_osft_resources(values["osft"], env)
+    osft = values["osft"]
+    if profile == "a100-80gb":
+        osft["numNodes"] = A100_80GB_OSFT_NODES
+        for allocation in ("requests", "limits"):
+            osft["resources"][allocation]["memory"] = A100_80GB_OSFT_MEMORY
+    configure_osft_resources(osft, env)
     apply_gpu_taint(values, GPU_TAINT_KEY)
     apply_gpu_taint(values, env.get("GPU_TAINT_KEY", ""))
 
 
 def configure_osft_resources(osft: dict, env: dict[str, str]) -> None:
-    osft["numNodes"] = integer(env, "OSFT_NUM_NODES", 1)
+    osft["numNodes"] = integer(env, "OSFT_NUM_NODES", osft["numNodes"])
     osft["epochs"] = integer(env, "OSFT_EPOCHS", osft["epochs"])
     osft["effectiveBatchSize"] = integer(
         env, "OSFT_EFFECTIVE_BATCH_SIZE", osft["effectiveBatchSize"]
@@ -574,9 +582,15 @@ def configure_training(
         osft["reuseCheckpointRunId"] = reuse
     if run and dataset:
         osft["trainDataS3Key"] = dataset
-    values["pipelines"]["enabled"] = run
+    pipelines = values["pipelines"]
+    pipelines["enabled"] = run
+    pipelines["sdgMaxCompletionsPerPrompt"] = integer(
+        env, "SDG_MAX_COMPLETIONS_PER_PROMPT", pipelines["sdgMaxCompletionsPerPrompt"], minimum=0
+    )
     values["mlflow"]["enabled"] = boolean(env, "ENABLE_MLFLOW", run)
-    values["mlflow"]["rbac"]["create"] = boolean(env, "MLFLOW_CREATE_RBAC", False)
+    create_rbac = boolean(env, "MLFLOW_CREATE_RBAC", False)
+    values["mlflow"]["rbac"]["create"] = create_rbac
+    pipelines["rbac"]["create"] = create_rbac
     values["mlflow"]["trackingUrl"] = public_url(
         env, "MLFLOW_TRACKING_URI", values["mlflow"]["trackingUrl"]
     )
@@ -616,6 +630,13 @@ def _typed(env: dict[str, str], option: str, pattern: re.Pattern) -> str:
     return value
 
 
+def _eval_image(env: dict[str, str], option: str) -> str:
+    image = env.get(option) or ""
+    if image and not (PINNED_IMAGE.fullmatch(image) or TAGGED_IMAGE.fullmatch(image)):
+        raise ValueError(f"Invalid image reference for {option}")
+    return image
+
+
 def configure_comparison_profile(values: dict, env: dict[str, str]) -> None:
     pipelines = values["pipelines"]
     pipelines["evalQualityProfile"] = choice(
@@ -628,13 +649,11 @@ def configure_comparison_profile(values: dict, env: dict[str, str]) -> None:
     values["osft"]["baseRevision"] = _typed(env, "OSFT_BASE_REVISION", COMMIT_SHA)
     pipelines["evalMcqRevision"] = _typed(env, "EVAL_MCQ_REVISION", COMMIT_SHA)
     pipelines["evalImages"] = {
-        key: image
-        for key, option in EVAL_IMAGES.items()
-        if (image := _typed(env, option, PINNED_IMAGE))
+        key: image for key, option in EVAL_IMAGES.items() if (image := _eval_image(env, option))
     }
     if vllm := pipelines["evalImages"].get("vllm"):
         pipelines["evalVllmImage"] = vllm
-    embedding_url = env.get("EVAL_EMBEDDING_URL")
+    embedding_url = env.get("EVAL_EMBEDDING_URL") or RUN_LOCAL_EMBEDDING
     pipelines.setdefault("evalEmbedding", {}).update(
         url=(
             RUN_LOCAL_EMBEDDING
@@ -649,18 +668,28 @@ def configure_comparison_profile(values: dict, env: dict[str, str]) -> None:
             (pipelines.get("evalEmbedding") or {}).get("allowSharedIngress", False),
         ),
     )
-    pipelines.setdefault("evalRag", {}).update(
-        ogxImage=_typed(env, "EVAL_OGX_IMAGE", PINNED_IMAGE),
-        databaseImage=_typed(env, "EVAL_PGVECTOR_IMAGE", PINNED_IMAGE),
-        ogxStorage=_typed(env, "EVAL_OGX_STORAGE", STORAGE_QUANTITY),
-        databaseStorage=_typed(env, "EVAL_PGVECTOR_STORAGE", STORAGE_QUANTITY),
-        retrievalProbeQuery=env.get("EVAL_RETRIEVAL_PROBE_QUERY", ""),
+    rag = pipelines["evalRag"]
+    defaults = values["orchestration"]["evalDefaults"]
+    rag.update(
+        ogxImage=_eval_image(env, "EVAL_OGX_IMAGE"),
+        databaseImage=_eval_image(env, "EVAL_PGVECTOR_IMAGE"),
+        ogxStorage=_typed(env, "EVAL_OGX_STORAGE", STORAGE_QUANTITY)
+        or rag["ogxStorage"]
+        or defaults["ogxStorage"],
+        databaseStorage=_typed(env, "EVAL_PGVECTOR_STORAGE", STORAGE_QUANTITY)
+        or rag["databaseStorage"]
+        or defaults["databaseStorage"],
+        retrievalProbeQuery=env.get("EVAL_RETRIEVAL_PROBE_QUERY")
+        or rag["retrievalProbeQuery"]
+        or defaults["retrievalProbeQuery"],
     )
     _configure_eval_gpu_storage(values, env)
 
 
 def _configure_eval_gpu_storage(values: dict, env: dict[str, str]) -> None:
     base = _typed(env, "EVAL_BASE_GPU_STORAGE", STORAGE_QUANTITY)
+    if not base and values["serving"]["device"] == "gpu":
+        base = values["orchestration"]["evalDefaults"]["baseGpuStorage"]
     candidate = _typed(env, "EVAL_CANDIDATE_GPU_STORAGE", STORAGE_QUANTITY)
     if not (base or candidate):
         return
@@ -758,8 +787,10 @@ def validate_inputs(env: dict[str, str], mode: str, run: bool, checkpoint: str) 
     return manifest_uri, manifest_sha256.lower()
 
 
-def resolve(root: Path, env_file: Path) -> Config:
+def resolve(root: Path, env_file: Path, *, namespace_override: str | None = None) -> Config:
     env = read_env(env_file)
+    if namespace_override is not None:
+        env["NAMESPACE"] = namespace_override
     chart = root / "chart"
     mode = choice("DEPLOYMENT_MODE", alias(env, "DEPLOYMENT_MODE", "SERVING_DEVICE", "cpu"), MODES)
     namespace = name_for_cluster(env, "NAMESPACE", 63)
