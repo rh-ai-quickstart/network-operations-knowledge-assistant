@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import re
+import unicodedata
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
@@ -51,17 +53,35 @@ BLOCKED_REPLY = (
     "Please rephrase the question without those values and retry."
 )
 
-BLOCKED_OUTPUT_REPLY = "The answer was blocked by the chat moderation policy."
 OFF_TOPIC_RAIL = "check_network_operations_topic"
 OFF_TOPIC_REPLY = (
     "This assistant covers network operations only. "
     "Please rephrase your question around a network operations issue."
 )
 CITATION_TEXT_FIELDS = ("filename", "quote")
+REDACTED = "[REDACTED]"
+
+# Keep output matching aligned with chart/files/guardrails/actions.py.
+SENSITIVE_DATA_PATTERNS = {
+    "email_address": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    # E.164 international phone / MSISDN format only.
+    "phone_number": re.compile(r"(?<![\d])\+[1-9]\d{7,14}(?![\d])"),
+    "imsi_or_imei": re.compile(r"(?i:\b(?:IMSI|IMEI)\b)[^.!?\n\d]{0,15}?(?:\d[ -]?){14}\d(?!\d)"),
+    "supi": re.compile(r"(?i:\bimsi-\d{5,15}\b|\bsupi\s*[:=]\s*[^\s,;]+)"),
+    "guti": re.compile(r"(?i:\b(?:5g-)?guti\s*[:=]\s*[0-9a-f][0-9a-f:-]{7,}\b)"),
+    "credential": re.compile(
+        r"""(?ix)
+        \bauthorization\s*:\s*(?:bearer|basic)\s+[^\s,;]+
+        |\b(?:api[_-]?key|access[_-]?token|password)["']?\s*[:=]\s*["']?[^\s"',;}{]+
+        |\bhttps?://[^\s/:@]+:[^\s/@]+@
+        """
+    ),
+    "credit_card_number": re.compile(r"(?<![\d])\d{16}(?![\d])"),
+}
 
 
 class ModerationBlockedError(Exception):
-    """The moderation policy blocked input or output."""
+    """The moderation policy blocked input."""
 
 
 def build_deps(checks: dict[str, bool]) -> dict:
@@ -152,25 +172,24 @@ class ChatService:
                     yield event
             return
 
-        # Keepalives continue during buffering and review. The first model
-        # text is sent only after the moderator approves the entire reply.
+        # Buffer until completion so PII split across deltas can be redacted
+        # before any text is published. Keepalives continue during collection.
         async with asyncio.timeout(self._settings.model_timeout_seconds):
             try:
                 answer, citations, contexts = await self._collect_output(messages, eval_request_id)
             except OgxGenerationError:
                 logger.info("Retrying failed OGX generation before publishing any reply")
                 answer, citations, contexts = await self._collect_output(messages, eval_request_id)
-        citation_text = _citation_text(citations)
-        candidate = "\n".join([answer, *citation_text])
-        approved = await self._guardrails.moderate_text(candidate)
-        # The legacy text-only contract can't map a combined rewrite back to each field.
-        if approved is None or (citation_text and approved != candidate):
-            raise ModerationBlockedError(BLOCKED_OUTPUT_REPLY)
-        approved_answer = answer if citation_text else approved
-        if _utf8_size(approved_answer) > MAX_GUARDED_OUTPUT_BYTES:
-            raise GuardrailsUnavailableError("approved reply exceeds output budget")
+        approved_answer = _redact_sensitive_data(answer)
+        citations = [_redact_citation(citation) for citation in citations]
         if eval_request_id:
-            await self._approve_contexts(contexts)
+            contexts = self._approve_contexts(contexts)
+        approved_bytes = sum(
+            _utf8_size(value) + 1
+            for value in [approved_answer, *_citation_text(citations), *(contexts or [])]
+        )
+        if approved_bytes - 1 > MAX_GUARDED_OUTPUT_BYTES:
+            raise OgxUnavailableError("redacted reply exceeds output budget")
         if approved_answer:
             yield {"type": EVENT_DELTA, "text": approved_answer}
         if citations:
@@ -182,14 +201,11 @@ class ChatService:
                 "retrieved_contexts": contexts,
             }
 
-    async def _approve_contexts(self, contexts: list[str] | None) -> None:
+    @staticmethod
+    def _approve_contexts(contexts: list[str] | None) -> list[str]:
         if contexts is None:
             raise OgxUnavailableError("OGX returned no evaluation retrieval telemetry")
-        if not contexts:
-            return
-        payload = "\n".join(contexts)
-        if await self._guardrails.moderate_text(payload) != payload:
-            raise GuardrailsUnavailableError("retrieval evidence was not approved verbatim")
+        return [_redact_sensitive_data(context) for context in contexts]
 
     async def _collect_output(
         self, messages: list[dict], eval_request_id: str | None
@@ -292,6 +308,36 @@ def _done_event(
     if request_id:
         event.update(request_id=request_id, eval_status=status)
     return event
+
+
+def _redact_sensitive_data(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text)
+    spans = sorted(
+        match.span()
+        for pattern in SENSITIVE_DATA_PATTERNS.values()
+        for match in pattern.finditer(normalized)
+    )
+    if not spans:
+        return text
+    parts = []
+    cursor = 0
+    for start, end in spans:
+        if start >= cursor:
+            parts.extend((normalized[cursor:start], REDACTED))
+        cursor = max(cursor, end)
+    parts.append(normalized[cursor:])
+    return "".join(parts)
+
+
+def _redact_citation(citation: dict) -> dict:
+    return {
+        **citation,
+        **{
+            field: _redact_sensitive_data(citation[field])
+            for field in CITATION_TEXT_FIELDS
+            if citation[field]
+        },
+    }
 
 
 def _citation_text(citations: list[dict]) -> list[str]:

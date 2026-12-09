@@ -4,9 +4,8 @@
 # actions.py): checks are deterministic and need no model access; the
 # main model entry below is a placeholder these flows never call.
 #
-# OGX forwards BOTH user prompts and model output through the same
-# moderation call, so the input rails below act as input and output
-# filters: they run on whatever text OGX submits for checking.
+# The BFF applies these rails to user input. It redacts sensitive data
+# from the completed answer, citations, and evaluation evidence locally.
 #
 # The main model literal is the packaged default (gpt-oss-20b): the
 # chart rewrites it at render time to serving.modelId's short name

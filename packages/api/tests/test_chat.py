@@ -262,17 +262,23 @@ def test_chat_persists_citations_on_the_assistant_message(client):
 
 
 @respx.mock
-def test_chat_returns_session_history_on_followup(client):
-    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
-    first = client.post("/api/chat", json={"message": "first question"})
-    session_id = parse_sse(first.text)[0]["session_id"]
-
+def test_chat_keeps_history_and_allows_followup_without_forced_search(client):
     route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
-    client.post("/api/chat", json={"message": "second question", "session_id": session_id})
+    first = client.post("/api/chat", json={"message": "How do I check for BGP flaps?"})
+    session_id = parse_sse(first.text)[0]["session_id"]
+    first_body = json.loads(route.calls.last.request.content)
+
+    message = "Turn that into a bash snippet"
+    client.post("/api/chat", json={"message": message, "session_id": session_id})
 
     sent_body = json.loads(route.calls.last.request.content)
     roles = [m["role"] for m in sent_body["input"]]
     assert roles == ["system", "user", "assistant", "user"]
+    assert sent_body["input"][-1]["content"] == message
+    assert first_body["tool_choice"] == {"type": "file_search"}
+    assert sent_body["tool_choice"] == "auto"
+    assert sent_body["tools"] == first_body["tools"]
+    assert "Use file search for new facts" in sent_body["input"][0]["content"]
 
 
 def test_chat_degrades_when_ogx_unreachable(client):

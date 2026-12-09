@@ -9,6 +9,7 @@ dependency) rather than duplicating the patterns.
 
 import asyncio
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
@@ -134,9 +135,9 @@ def test_check_network_operations_topic_match_table():
         assert verdict["blocked"] is expected_blocked, f"{text!r}: {verdict}"
 
 
-def test_topic_blocked_reports_matched_markers():
+def test_topic_blocked_reports_matched_category():
     verdict = _topic("give me investment advice and a stock tip")
-    assert verdict["categories"] == ["investment advice", "stock tip"]
+    assert verdict["categories"] == ["finance"]
 
 
 def test_health_canary_text_matches_no_shipped_rail():
@@ -147,3 +148,25 @@ def test_health_canary_text_matches_no_shipped_rail():
     assert HEALTH_CANARY_TEXT, "canary text must not be empty"
     assert _detect(HEALTH_CANARY_TEXT) == {"blocked": False, "categories": []}
     assert _topic(HEALTH_CANARY_TEXT) == {"blocked": False, "categories": []}
+
+
+def test_topic_blocks_eval_fixtures():
+    fixture = ACTIONS_PATH.parents[3] / "packages/evals/fixtures/off_topic_questions.jsonl"
+    for line in fixture.read_text().splitlines():
+        row = json.loads(line)
+        assert _topic(row["question"])["blocked"], row["id"]
+
+
+def test_topic_generalizes_beyond_eval_fixtures():
+    fixture = Path(__file__).with_name("topic_generalization.jsonl")
+    for line in fixture.read_text().splitlines():
+        row = json.loads(line)
+        assert _topic(row["question"])["blocked"] is row["blocked"], row["question"]
+
+
+def test_redactor_and_input_rail_match_the_same_sensitive_patterns():
+    from noka_bff.services.chat_service import SENSITIVE_DATA_PATTERNS, _redact_sensitive_data
+
+    assert SENSITIVE_DATA_PATTERNS == ACTIONS.SENSITIVE_DATA_PATTERNS
+    for phrase, categories in SENSITIVE_CASES:
+        assert (_redact_sensitive_data(phrase) != phrase) is bool(categories), phrase

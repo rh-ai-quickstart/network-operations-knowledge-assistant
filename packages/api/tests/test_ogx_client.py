@@ -1,5 +1,6 @@
 """OgxClient vector-store resolution tests: caching, TTL, 404 invalidation."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -128,3 +129,38 @@ async def test_search_raises_when_refreshed_id_also_404s(make_ogx):
         await ogx.search("query", top_k=3)
 
     assert route.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("explicit_id", "second_status"),
+    [("", 200), ("", 404), ("vs-fixed", None)],
+)
+@respx.mock
+async def test_chat_retries_a_stale_store_once(make_ogx, explicit_id, second_status):
+    ogx = make_ogx(ogx_vector_store_id=explicit_id)
+    listing = respx.get(VECTOR_STORES_URL).mock(
+        side_effect=[Response(200, json=store_page("vs-1")), Response(200, json=store_page("vs-2"))]
+    )
+    responses = [Response(404)]
+    if second_status:
+        responses.append(
+            Response(
+                second_status, text='data: {"type":"response.output_text.delta","delta":"ok"}\n'
+            )
+        )
+    route = respx.post("http://ogx-test:8321/v1/responses").mock(side_effect=responses)
+    messages = [{"role": "user", "content": "BGP flap?"}]
+
+    if second_status == 200:
+        assert [event async for event in ogx.stream_chat(messages)] == [
+            {"type": "delta", "text": "ok"},
+        ]
+    else:
+        with pytest.raises(OgxUnavailableError, match="HTTP 404"):
+            async for _ in ogx.stream_chat(messages):
+                pytest.fail("failed requests must not emit events")
+    assert listing.call_count == (0 if explicit_id else 2)
+    store_ids = [
+        json.loads(call.request.content)["tools"][0]["vector_store_ids"][0] for call in route.calls
+    ]
+    assert store_ids == ([explicit_id] if explicit_id else ["vs-1", "vs-2"])

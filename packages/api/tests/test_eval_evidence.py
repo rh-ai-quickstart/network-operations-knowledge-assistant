@@ -16,7 +16,8 @@ from respx import mock
 from tests.conftest import parse_sse
 
 OGX_URL = "http://eval-ogx:8321"
-PASSAGE = "Identify the flapping BGP peer."
+PASSAGE = "Hotel configuration recipe. Contact editor@3gpp.org."
+REDACTED_PASSAGE = "Hotel configuration recipe. Contact [REDACTED]."
 ANSWER = "Check the BGP peer."
 
 
@@ -67,7 +68,8 @@ async def test_eval_evidence_uses_completed_response_and_private_opt_in():
         )
     )
     moderation = app.state.guardrails
-    moderation.moderate_text = AsyncMock(side_effect=lambda value: value)
+    moderation.healthy = AsyncMock(return_value=(True, ""))
+    moderation.moderate_text = AsyncMock(side_effect=AssertionError("input rail called on output"))
     moderation.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
     request_id = str(uuid4())
     async with app.router.lifespan_context(app):
@@ -89,19 +91,21 @@ async def test_eval_evidence_uses_completed_response_and_private_opt_in():
     assert events[-2] == {
         "type": "eval_evidence",
         "request_id": request_id,
-        "retrieved_contexts": [PASSAGE],
+        "retrieved_contexts": [REDACTED_PASSAGE],
     }
     assert events[-1]["request_id"] == request_id
     assert events[-1]["eval_status"] == "ok"
-    assert PASSAGE not in normal_response.text
-    moderation.moderate_text.assert_any_await(PASSAGE)
+    assert "editor@3gpp.org" not in eval_response.text
+    assert REDACTED_PASSAGE not in normal_response.text
+    assert moderation.moderate_with_rail.await_count == 2
+    moderation.moderate_text.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
     "part", [{"type": "output_text", "text": ANSWER}, {"type": "refusal", "refusal": ANSWER}, None]
 )
 @mock
-async def test_guarded_completion_only_output_is_moderated_or_fails_closed(part):
+async def test_guarded_completion_only_output_is_published_if_present(part):
     completion = _ogx_completion(
         [{"text": PASSAGE}], stream_text=False, content=[part] if part else []
     )
@@ -118,7 +122,8 @@ async def test_guarded_completion_only_output_is_moderated_or_fails_closed(part)
         )
     )
     moderation = app.state.guardrails
-    moderation.moderate_text = AsyncMock(side_effect=lambda value: value)
+    moderation.healthy = AsyncMock(return_value=(True, ""))
+    moderation.moderate_text = AsyncMock(side_effect=AssertionError("input rail called on output"))
     moderation.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -130,9 +135,8 @@ async def test_guarded_completion_only_output_is_moderated_or_fails_closed(part)
     assert upstream.call_count == (1 if part else 2)
     assert events[-1]["eval_status"] == ("ok" if part else "error")
     assert (ANSWER in reply.text) is bool(part)
-    if part:
-        moderation.moderate_text.assert_any_await(ANSWER)
-    else:
+    moderation.moderate_text.assert_not_awaited()
+    if not part:
         assert not any(event["type"] == "eval_evidence" for event in events)
 
 
@@ -171,34 +175,3 @@ async def test_input_refusal_matches_the_blocking_rail(rail, expected_reply):
     assert events[-2] == {"type": "delta", "text": expected_reply}
     assert events[-1]["model"] is None
     assert events[-1]["eval_status"] == "policy_refusal"
-
-
-@mock
-async def test_eval_evidence_moderation_blocks_publication_of_the_draft():
-    mock.post(f"{OGX_URL}/v1/responses").mock(
-        return_value=Response(200, text=_ogx_completion([{"text": PASSAGE}]))
-    )
-    app = create_app(
-        Settings(
-            ogx_base_url=OGX_URL,
-            ogx_model="candidate",
-            ogx_vector_store_id="store",
-            guardrails_enabled=True,
-            eval_evidence_enabled=True,
-        )
-    )
-    app.state.guardrails.moderate_text = AsyncMock(
-        side_effect=lambda value: None if value == PASSAGE else value
-    )
-    app.state.guardrails.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
-    async with app.router.lifespan_context(app):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            reply = await client.post(
-                "/api/chat", json={"message": "BGP"}, headers={EVAL_REQUEST_HEADER: str(uuid4())}
-            )
-    assert PASSAGE not in reply.text
-    assert ANSWER not in reply.text
-    assert parse_sse(reply.text)[-1]["deps"] == {
-        "status": "degraded",
-        "unavailable": ["guardrails"],
-    }

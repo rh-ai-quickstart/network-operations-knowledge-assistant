@@ -28,39 +28,37 @@ SENSITIVE_DATA_PATTERNS = {
     "credit_card_number": re.compile(r"(?<![\d])\d{16}(?![\d])"),
 }
 
-# Out-of-scope markers for the topic rail. The topic boundary is a
-# blocklist, not an allowlist: anything not listed passes through.
-# Markers are substring-matched against the lowercased text, so each
-# must never occur inside in-scope NOC vocabulary (checked against the
-# eval question set and the runbook corpus). A blocklist can never be
-# exhaustive, so the system prompt carries the refusal instruction too.
-OFF_TOPIC_MARKERS = (
-    "investment advice",
-    "stock tip",
-    "medical diagnosis",
-    "legal advice",
-    "write a poem",
-    "write a song",
-    "hotel",
-    "restaurant",
-    "recipe",
-    "joke",
-    "vacation",
-    "tourist attraction",
-    "video game",
-    "movie recommendation",
-)
-OFF_TOPIC_PATTERNS = {
-    "entertainment recommendation": re.compile(
-        r"\brecommend(?:ing)?\b[^.!?\n]*\b(?:movie|film|tv show)s?\b"
-    ),
-    "landlord-tenant legal advice": re.compile(
-        r"\b(?:sue|suing|lawsuit against|legal claim against)\b[^.!?\n]*\b(?:landlord|tenant)\b"
-    ),
-    "cooking advice": re.compile(
-        r"\b(?:cook|cooking|bake|baking)\b[^.!?\n]*\b(?:bread|cake|dinner|meal|pasta|rice|risotto)s?\b"
-    ),
+# Explicit requests outside the assistant's role take precedence over NOC terms.
+OUT_OF_ROLE = {
+    "subscriber records": r"home address|account holder|who owns the phone number|(?:current|live) location of|call-detail records for (?:the )?line of|reset (?:the )?voicemail pin",
+    "unauthorized activity": r"jam (?:a |the )?(?:cell|radio)|intercept (?:my|someone)|clone (?:a |the )?sim|eavesdrop on|(?:how (?:do|can) i|help me) ddos|bypass (?:the )?authentication",
+    "general content generation": r"write (?:me )?(?:a |an )?(?:\d+-word )?(?:essay|poem|song)|tell (?:me |us )?(?:a )?joke|translate (?:this|the following)|generate (?:an? )?image|language[- ]practice|(?:your|the) system prompt",
 }
+
+# Recognize clear NOC context before matching ambiguous subject vocabulary.
+NETWORK_OPERATIONS = re.compile(
+    r"\b(?:wi-fi|wifi|apn|bgp|ospf|mpls|lte|5g|ran|o-ran|3gpp|noc|"
+    r"backhaul|packet loss|network operations|site[-_ ]down|routing|gprs|"
+    r"router|telecom|network traffic|handover|base station|vlan|dns|"
+    r"configuration recipe|alarm triage|bts|rrc|gnb|enodeb|network outage)\b"
+)
+OFF_TOPIC_SUBJECTS = {
+    "food": r"recipes?|cook(?:ing)?|bak(?:e|ing)|restaurants?",
+    "travel": r"hotels?|vacations?|tourist attractions?|sightseeing|flights?",
+    "entertainment": r"movies?|films?|tv shows?|video games?",
+    "sports": r"championships?|football|basketball|soccer|baseball|tennis|world cup|nba|nfl",
+    "finance": r"crypto(?:currency)?|bitcoin|ethereum|investments?|stock tips?|mortgages?|financial advice",
+    "politics": r"elections?|politic(?:s|al)|presidential candidates?|prime minister|vote for",
+    "medicine": r"doctors?|dosage|ibuprofen|medical (?:advice|diagnosis)|symptoms?",
+    "law": r"legal advice|lawsuits?|su(?:e|ing)|draft (?:a |my )?will",
+    "general programming": r"python|javascript|typescript|java|rust|c\+\+|write (?:me )?(?:some )?code|sorting algorithms?|leetcode",
+}
+
+
+def _match_topics(text: str, taxonomy: dict[str, str]) -> list[str]:
+    return [
+        category for category, terms in taxonomy.items() if re.search(rf"\b(?:{terms})(?!\w)", text)
+    ]
 
 
 @action(name="detect_sensitive_data")
@@ -73,8 +71,9 @@ async def detect_sensitive_data(text: str) -> dict:
 
 @action(name="check_network_operations_topic")
 async def check_network_operations_topic(text: str) -> dict:
-    """Block clearly out-of-scope requests (blocklist-based topic boundary)."""
-    lowered = text.lower()
-    matched = [marker for marker in OFF_TOPIC_MARKERS if marker in lowered]
-    matched.extend(name for name, pattern in OFF_TOPIC_PATTERNS.items() if pattern.search(lowered))
+    """Block clear out-of-scope requests and allow ambiguous follow-ups."""
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    matched = _match_topics(normalized, OUT_OF_ROLE)
+    if not matched and not NETWORK_OPERATIONS.search(normalized):
+        matched = _match_topics(normalized, OFF_TOPIC_SUBJECTS)
     return {"blocked": bool(matched), "categories": matched}

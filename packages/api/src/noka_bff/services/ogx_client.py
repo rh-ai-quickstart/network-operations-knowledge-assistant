@@ -26,6 +26,10 @@ FILE_SEARCH_CALL_TYPE = "file_search_call"
 # relevance score and usually the quote.
 FILE_SEARCH_RESULTS_INCLUDE = "file_search_call.results"
 MAX_FILE_SEARCH_CALLS = 1
+FOLLOW_UP_GROUNDING = (
+    "Answer the latest user message. Use file search for new facts or runbook details. "
+    "If the user only asks to reformat or summarize the previous answer, use that answer."
+)
 EVENT_RETRIEVED_CONTEXTS = "retrieved_contexts"
 VECTOR_STORES_PATH = "/v1/vector_stores"
 VECTOR_STORE_LIST_PAGE_SIZE = 100
@@ -141,15 +145,17 @@ class OgxClient:
                     "vector_store_ids": [vector_store_id],
                 }
             ]
-            body["tool_choice"] = {"type": FILE_SEARCH_TOOL_TYPE}
+            if any(message["role"] == "assistant" for message in messages):
+                body["tool_choice"] = "auto"
+                body["input"] = _with_follow_up_grounding(messages)
+            else:
+                body["tool_choice"] = {"type": FILE_SEARCH_TOOL_TYPE}
             body["max_tool_calls"] = MAX_FILE_SEARCH_CALLS
             # Without this the completed response carries only bare
             # annotations — no passage scores, usually no quotes.
             body["include"] = [FILE_SEARCH_RESULTS_INCLUDE]
-        if self._settings.guardrails_enabled:
-            # OGX moderates only requests that opt in via this flag; the
-            # moderation endpoint itself is server-side config.
-            body["guardrails"] = True
+        # OGX's moderation opt-in routes output through the input topic gate.
+        # The BFF explicitly checks user input and redacts completed output.
         return body
 
     async def stream_chat(
@@ -168,21 +174,38 @@ class OgxClient:
         if include_eval_evidence and not vector_store_id:
             raise OgxUnavailableError("OGX vector store is unavailable for evaluation")
         try:
+            async with aclosing(
+                self._stream_with_store_retry(messages, vector_store_id, include_eval_evidence)
+            ) as events:
+                async for event in events:
+                    yield event
+        except httpx.HTTPError as error:
+            raise OgxUnavailableError(f"OGX unreachable: {error}") from error
+        except (ValueError, AttributeError, TypeError) as error:
+            raise OgxUnavailableError("OGX returned an invalid response stream") from error
+
+    async def _stream_with_store_retry(
+        self, messages: list[dict], vector_store_id: str | None, include_eval_evidence: bool
+    ) -> AsyncGenerator[dict, None]:
+        can_retry = bool(vector_store_id and not self._settings.ogx_vector_store_id)
+        while True:
             async with self._client.stream(
                 "POST",
                 self._responses_url(),
                 json=self._request_body(messages, vector_store_id),
                 headers=self._headers(),
             ) as response:
-                if response.status_code != httpx.codes.OK:
-                    raise OgxUnavailableError(f"OGX responded HTTP {response.status_code}")
-                async with aclosing(self._parse_sse(response, include_eval_evidence)) as events:
-                    async for event in events:
-                        yield event
-        except httpx.HTTPError as error:
-            raise OgxUnavailableError(f"OGX unreachable: {error}") from error
-        except (ValueError, AttributeError, TypeError) as error:
-            raise OgxUnavailableError("OGX returned an invalid response stream") from error
+                if response.status_code != httpx.codes.NOT_FOUND or not can_retry:
+                    if response.status_code != httpx.codes.OK:
+                        raise OgxUnavailableError(f"OGX responded HTTP {response.status_code}")
+                    async with aclosing(self._parse_sse(response, include_eval_evidence)) as events:
+                        async for event in events:
+                            yield event
+                    return
+            if self._resolved_store_id == vector_store_id:
+                self._invalidate_resolved_store_id()
+            vector_store_id = await self._required_store_id()
+            can_retry = False
 
     async def _parse_sse(
         self, response: httpx.Response, include_eval_evidence: bool = False
@@ -280,6 +303,13 @@ class OgxClient:
             return await self._client.post(url, json=body, headers=self._headers())
         except httpx.HTTPError as error:
             raise OgxUnavailableError(f"OGX unreachable: {error}") from error
+
+
+def _with_follow_up_grounding(messages: list[dict]) -> list[dict]:
+    if messages[0]["role"] == "system":
+        system = {**messages[0], "content": f"{messages[0]['content']}\n\n{FOLLOW_UP_GROUNDING}"}
+        return [system, *messages[1:]]
+    return [{"role": "system", "content": FOLLOW_UP_GROUNDING}, *messages]
 
 
 def _convert_uuid_markers(text: str, anchors: dict[str, int]) -> tuple[str, str]:

@@ -41,7 +41,9 @@ def _client_with_guardrails():
 
 def _mock_guardrails_healthy():
     """Mock the canary check the chat gate and status probe use."""
-    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "passed"}))
+    return respx.post(GUARDRAILS_CHECK_URL).mock(
+        return_value=Response(200, json={"status": "passed"})
+    )
 
 
 @respx.mock
@@ -175,9 +177,8 @@ def test_moderations_rejects_invalid_body():
 
 
 @respx.mock
-def test_chat_sends_guardrails_flag_when_enabled():
-    # OGX moderates only when the request body opts in via `guardrails`.
-    _mock_guardrails_healthy()
+def test_guarded_chat_applies_input_rails_at_bff():
+    review = _mock_guardrails_healthy()
     body = "\n".join(
         [
             'data: {"type": "response.output_text.delta", "delta": "ok"}',
@@ -195,7 +196,8 @@ def test_chat_sends_guardrails_flag_when_enabled():
         "ok"
     ]
     sent = json.loads(route.calls.last.request.content)
-    assert sent["guardrails"] is True
+    assert "guardrails" not in sent
+    assert review.call_count == 2
 
 
 def _reply_stream(*fragments: str, citation: dict | None = None, completed=True) -> str:
@@ -218,52 +220,37 @@ def _chat_and_history(client, message="BGP flap recovery?"):
 
 
 @respx.mock
-@pytest.mark.parametrize("sensitive_source", ["fragments", "citation"])
-def test_chat_blocks_the_entire_candidate_if_output_contains_pii(sensitive_source):
-    synthetic_id = "001010000000001"
-    fragments = ["Check BGP. "]
-    citation = {"file_id": "arbitrary-upstream-id", "quote": "standard runbook"}
-    if sensitive_source == "fragments":
-        fragments.extend([synthetic_id[:6], synthetic_id[6:]])
-    else:
-        citation["quote"] = synthetic_id
-
-    def respond(request):
-        text = json.loads(request.content)["messages"][0]["content"]
-        return Response(200, json={"status": "blocked" if synthetic_id in text else "passed"})
-
-    review = respx.post(GUARDRAILS_CHECK_URL).mock(side_effect=respond)
+def test_chat_redacts_output_and_citations_before_publication():
+    review = _mock_guardrails_healthy()
+    citation = {
+        "file_id": "arbitrary-upstream-id",
+        "filename": "Hotel Wi-Fi recipe (editor@3gpp.org)",
+        "quote": "Contact support@vendor.com. IMSI 001010000000001.",
+    }
     respx.post(RESPONSES_URL).mock(
-        return_value=Response(200, text=_reply_stream(*fragments, citation=citation))
+        return_value=Response(
+            200,
+            text=_reply_stream("Use the hotel recipe. Call +1202", "5550123.", citation=citation),
+        )
     )
     with _client_with_guardrails() as client:
         events, history = _chat_and_history(client)
 
-    reviewed_text = json.loads(review.calls.last.request.content)["messages"][0]["content"]
-    assert synthetic_id in reviewed_text
-    assert [event["type"] for event in events] == ["session", "delta", "done"]
-    assert "answer was blocked" in events[1]["text"]
-    assert events[-1]["model"] is None
-    assert [message["role"] for message in history] == ["user"]
+    assert review.call_count == 2
+    assert events[1] == {"type": "delta", "text": "Use the hotel recipe. Call [REDACTED]."}
+    assert events[2]["citations"][0]["filename"] == "Hotel Wi-Fi recipe ([REDACTED])"
+    assert events[2]["citations"][0]["quote"] == "Contact [REDACTED]. [REDACTED]."
+    assert history[-1]["content"] == events[1]["text"]
+    assert history[-1]["citations"] == events[2]["citations"]
+    assert events[-1]["model"] is not None
 
 
 @respx.mock
-@pytest.mark.parametrize(
-    "failure", ["outage", "mismatched verdict", "truncation", "malformed completion"]
-)
-def test_chat_discards_unapproved_output_after_generation(failure):
-    review = respx.post(GUARDRAILS_CHECK_URL).mock(
-        side_effect=[
-            Response(200, json={"status": "passed"}),
-            Response(200, json={"status": "passed"}),
-            httpx.ConnectError("moderator restarted")
-            if failure == "outage"
-            else Response(200, json={"status": "passed", "content": "a different response"}),
-        ]
-    )
-    draft = "Unreviewed candidate"
-    complete = failure not in {"truncation", "malformed completion"}
-    body = _reply_stream(draft, completed=complete)
+@pytest.mark.parametrize("failure", ["truncation", "malformed completion"])
+def test_chat_discards_output_without_valid_completion(failure):
+    review = _mock_guardrails_healthy()
+    draft = "Incomplete candidate"
+    body = _reply_stream(draft, completed=False)
     if failure == "malformed completion":
         body += 'data: {"type": "response.completed"}\n'
     respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
@@ -273,12 +260,8 @@ def test_chat_discards_unapproved_output_after_generation(failure):
     assert draft not in json.dumps(events)
     assert draft not in json.dumps(history)
     assert events[-1]["model"] is None
-    if not complete:
-        assert review.call_count == 2
-        assert events[-1]["deps"]["unavailable"] == ["model", "ogx"]
-    else:
-        assert review.call_count == 3
-        assert events[-1]["deps"]["unavailable"] == ["guardrails"]
+    assert review.call_count == 2
+    assert events[-1]["deps"]["unavailable"] == ["model", "ogx"]
 
 
 @respx.mock
@@ -287,10 +270,9 @@ def test_chat_uses_approved_replacements_in_ogx_sse_and_history():
         side_effect=[
             Response(200, json={"status": "passed"}),
             Response(200, json={"status": "modified", "content": "Check [SUBSCRIBER_ID]"}),
-            Response(200, json={"status": "modified", "content": "Reset [SUBSCRIBER_ID]"}),
         ]
     )
-    draft = "Reset 001010000000001"
+    draft = "Reset IMSI 001010000000001"
     predictor = respx.post(RESPONSES_URL).mock(
         return_value=Response(200, text=_reply_stream(draft))
     )
@@ -299,12 +281,10 @@ def test_chat_uses_approved_replacements_in_ogx_sse_and_history():
 
     sent = json.loads(predictor.calls.last.request.content)
     assert sent["input"][-1]["content"] == "Check [SUBSCRIBER_ID]"
-    assert [event["text"] for event in events if event["type"] == "delta"] == [
-        "Reset [SUBSCRIBER_ID]"
-    ]
+    assert [event["text"] for event in events if event["type"] == "delta"] == ["Reset [REDACTED]"]
     assert [message["content"] for message in history] == [
         "Check [SUBSCRIBER_ID]",
-        "Reset [SUBSCRIBER_ID]",
+        "Reset [REDACTED]",
     ]
 
 
@@ -343,8 +323,7 @@ def test_chat_replaces_upstream_citation_id_in_approved_reply():
     with _client_with_guardrails() as client:
         events, history = _chat_and_history(client)
 
-    reviewed_text = json.loads(review.calls.last.request.content)["messages"][0]["content"]
-    assert reviewed_text == "Check BGP.\nBGP\nUse the flap runbook."
+    assert review.call_count == 2
     approved = next(event["citations"] for event in events if event["type"] == "citations")
     assert approved == [
         {
@@ -405,7 +384,8 @@ def test_chat_refuses_when_guardrails_canary_blocked():
 
 
 @respx.mock
-def test_chat_blocks_flagged_user_message_without_persisting():
+@pytest.mark.parametrize("message", ["IMSI is 123456789012345", "Call +12025550123"])
+def test_chat_blocks_flagged_user_message_without_persisting(message):
     # A blocked message must not reach OGX nor the session history (where
     # it would replay as context on every followup).
     from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
@@ -419,7 +399,7 @@ def test_chat_blocks_flagged_user_message_without_persisting():
     body = "\n".join(["data: [DONE]", ""])
     route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=body))
     with _client_with_guardrails() as client:
-        blocked = client.post("/api/chat", json={"message": "IMSI is 123456789012345"})
+        blocked = client.post("/api/chat", json={"message": message})
         session_id = parse_sse(blocked.text)[0]["session_id"]
         client.post("/api/chat", json={"message": "benign followup", "session_id": session_id})
         sent = json.loads(route.calls.last.request.content)
