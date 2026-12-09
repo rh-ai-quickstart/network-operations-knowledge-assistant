@@ -10,11 +10,12 @@ from urllib.error import URLError
 from botocore.exceptions import BotoCoreError, ClientError
 from noka_pipeline.up_pipeline import PipelineError
 
-from .checks import INFRA_TIMEOUT
+from .checks import INFRA_TIMEOUT, check_served_hotel_wifi
 from .cluster import HELM_TIMEOUT, Cluster, UpError, command, request, wait_for
-from .config import resolve, validate_comparison_profile
+from .config import name_for_cluster, read_env, resolve, validate_comparison_profile
 from .deploy import Orchestrator, compile_deployment
 from .eval_pins import resolve_comparison_pins
+from .judge_discovery import discover_judge
 from .release import Release
 
 COMPOSE_URL = "http://127.0.0.1:8080"
@@ -54,6 +55,7 @@ def _parser() -> argparse.ArgumentParser:
     up = subcommands.add_parser("up")
     up.add_argument("--retry-failed", action="store_true")
     subcommands.add_parser("preflight")
+    subcommands.add_parser("chat-smoke")
     compile_command = subcommands.add_parser("compile")
     compile_command.add_argument(
         "--output", type=Path, default=Path("artifacts/pipeline-manifest.yaml")
@@ -80,9 +82,25 @@ def main() -> int:
         return 130
 
 
+def _smoke(env_file: Path) -> int:
+    env = read_env(env_file)
+    if namespace := os.environ.get("NOKA_NAMESPACE_OVERRIDE"):
+        env["NAMESPACE"] = namespace
+    cluster = Cluster(name_for_cluster(env, "NAMESPACE", 63), env.get("KUBE_CONTEXT", ""))
+    check_served_hotel_wifi(cluster, name_for_cluster(env, "HELM_RELEASE", 53))
+    return 0
+
+
 def _run(args: argparse.Namespace, root: Path) -> int:
+    if args.action == "chat-smoke":
+        return _smoke(args.env_file)
     config = resolve(
-        root, args.env_file, namespace_override=os.environ.get("NOKA_NAMESPACE_OVERRIDE")
+        root,
+        args.env_file,
+        namespace_override=os.environ.get("NOKA_NAMESPACE_OVERRIDE"),
+        judge_lookup=lambda namespace, context, experiment, judge: discover_judge(
+            Cluster(namespace, context), experiment, judge
+        ),
     )
     if config.run_finetune:
         resolve_comparison_pins(config.values)

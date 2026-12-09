@@ -11,6 +11,17 @@ from .release import service_name
 PREDICTOR_TIMEOUT = 30 * 60
 INFRA_TIMEOUT = 15 * 60
 CHAT_TIMEOUT = 300
+HOTEL_WIFI_QUESTION = (
+    "I’m connected to the hotel Wi-Fi, but the sign-in page won’t open. How can I troubleshoot it?"
+)
+WIFI_TROUBLESHOOTING_TERMS = (
+    "reconnect",
+    "forget the network",
+    "http://",
+    "disable your vpn",
+    "clear dhcp cache",
+    "renew the dhcp lease",
+)
 GPU_RESOURCE = "nvidia.com/gpu"
 DEPLOYMENT_REVISION = "deployment.kubernetes.io/revision"
 KSERVE_LABEL = "serving.kserve.io/inferenceservice"
@@ -376,3 +387,30 @@ def _test_chat(url: str) -> None:
     )
     if not _chat_completed(answer):
         raise UpError("Chat verification returned no completed answer with healthy dependencies.")
+
+
+def check_served_hotel_wifi(cluster: Cluster, release: str) -> None:
+    values = json.loads(cluster.helm("get", "values", release, "--all", "-o", "json"))
+    ui = service_name(values, release, "ui")
+    if values["ui"]["route"]["enabled"]:
+        _check_hotel_wifi(f"https://{cluster.get('route', ui)['spec']['host']}")
+    else:
+        with cluster.forward(f"service/{ui}", 8080) as endpoint:
+            _check_hotel_wifi(endpoint)
+    print("Hotel Wi-Fi smoke check passed.")
+
+
+def _check_hotel_wifi(url: str) -> None:
+    answer = request(url + "/api/chat", {"message": HOTEL_WIFI_QUESTION}, timeout=CHAT_TIMEOUT)
+    events = (
+        json.loads(line[6:]) for line in answer.decode().splitlines() if line.startswith("data: ")
+    )
+    reply = "".join(event.get("text", "") for event in events if event.get("type") == "delta")
+    if "this assistant covers network operations only" in reply.casefold():
+        raise UpError("The chatbot refused the in-scope hotel Wi-Fi question.")
+    if not _chat_completed(answer):
+        raise UpError("Hotel Wi-Fi smoke check did not produce an answer from the model.")
+    if not any(term in reply.casefold() for term in WIFI_TROUBLESHOOTING_TERMS):
+        raise UpError(
+            "Hotel Wi-Fi smoke check returned no concrete captive-portal troubleshooting."
+        )

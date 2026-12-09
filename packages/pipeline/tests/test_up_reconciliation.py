@@ -410,3 +410,29 @@ def test_corpus_extensions_match_bootstrap(tmp_path):
     for suffix in (*INGESTED_EXTENSIONS, ".htm", ".txt"):
         (tmp_path / f"corpus{suffix.upper()}").touch()
     assert {path.suffix.lower() for path in local_documents(tmp_path)} == set(INGESTED_EXTENSIONS)
+
+
+@pytest.mark.parametrize(
+    ("reply", "model", "error"),
+    [
+        ("Forget the network, reconnect, and open a plain HTTP site.", "noka", ""),
+        ("Clear DHCP cache and reset the client.", "noka", ""),
+        ("This assistant covers network operations only.", None, "refused"),
+        ("A captive portal is a sign-in page.", "noka", "no concrete"),
+    ],
+)
+def test_hotel_wifi_requires_a_served_troubleshooting_answer(monkeypatch, reply, model, error):
+    events = [
+        {"type": "delta", "text": reply},
+        {"type": "done", "model": model, "deps": {"status": "ok"}},
+    ]
+    request = Mock(
+        return_value="".join(f"data: {json.dumps(event)}\n" for event in events).encode()
+    )
+    monkeypatch.setattr(checks, "request", request)
+    if error:
+        with pytest.raises(UpError, match=error):
+            checks._check_hotel_wifi("https://chat.test")
+    else:
+        checks._check_hotel_wifi("https://chat.test")
+    assert request.call_args.args[1] == {"message": checks.HOTEL_WIFI_QUESTION}

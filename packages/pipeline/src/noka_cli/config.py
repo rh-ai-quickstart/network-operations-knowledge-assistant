@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -600,7 +601,9 @@ def configure_training(
     return teacher_mode
 
 
-def configure_evaluation(values: dict, env: dict[str, str], run: bool) -> None:
+def configure_evaluation(
+    values: dict, env: dict[str, str], run: bool, lookup: Callable | None = None
+) -> None:
     job = values["evals"]["job"]
     job["enabled"] = False
     judge = job["judge"]
@@ -608,6 +611,13 @@ def configure_evaluation(values: dict, env: dict[str, str], run: bool) -> None:
     judge["model"] = env.get("EVAL_JUDGE_MODEL", "")
     judge["revision"] = env.get("EVAL_JUDGE_REVISION", "")
     judge["secretName"] = JUDGE_SECRET if env.get("EVAL_JUDGE_API_KEY") else ""
+    if run and lookup and not all(judge[field] for field in ("url", "model", "revision")):
+        discovered = lookup(job["experimentName"], judge)
+        for field, value in discovered.items():
+            if not judge[field]:
+                judge[field] = value
+                if field != "secretName":
+                    print(f"Resolved EVAL_JUDGE_{field.upper()}={value}", flush=True)
     if bool(judge["url"]) != bool(judge["model"]):
         raise ValueError("EVAL_JUDGE_URL and EVAL_JUDGE_MODEL must be supplied together")
     if run and not (judge["url"] and judge["model"] and judge["revision"]):
@@ -787,7 +797,13 @@ def validate_inputs(env: dict[str, str], mode: str, run: bool, checkpoint: str) 
     return manifest_uri, manifest_sha256.lower()
 
 
-def resolve(root: Path, env_file: Path, *, namespace_override: str | None = None) -> Config:
+def resolve(
+    root: Path,
+    env_file: Path,
+    *,
+    namespace_override: str | None = None,
+    judge_lookup: Callable | None = None,
+) -> Config:
     env = read_env(env_file)
     if namespace_override is not None:
         env["NAMESPACE"] = namespace_override
@@ -804,7 +820,16 @@ def resolve(root: Path, env_file: Path, *, namespace_override: str | None = None
     if mode == "gpu":
         configure_gpu(values, env, profile)
     teacher_mode = configure_training(values, env, run, mode, dataset)
-    configure_evaluation(values, env, run)
+    lookup = (
+        (
+            lambda experiment, judge: judge_lookup(
+                namespace, env.get("KUBE_CONTEXT", ""), experiment, judge
+            )
+        )
+        if judge_lookup
+        else None
+    )
+    configure_evaluation(values, env, run, lookup)
     configure_comparison_profile(values, env)
     validate_evaluation_policy(values, env, run)
     pgvector_fields = configure_pgvector(values, env)
@@ -823,7 +848,7 @@ def resolve(root: Path, env_file: Path, *, namespace_override: str | None = None
         teacher_mode=teacher_mode,
         corpus_custom_dir=local_path(env_file.parent, env, "CORPUS_CUSTOM_DIR", directory=True),
         dataset_s3_key=dataset,
-        judge_revision=env.get("EVAL_JUDGE_REVISION", ""),
+        judge_revision=values["evals"]["job"]["judge"]["revision"],
         corpus_manifest_uri=manifest_uri,
         corpus_manifest_sha256=manifest_sha256,
         kfp_ca_file=local_path(env_file.parent, env, "KFP_CA_FILE", directory=False),

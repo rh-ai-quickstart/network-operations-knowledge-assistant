@@ -19,7 +19,7 @@ IMAGE_TAG ?= 0.1.0
 ENV_FILE ?= .env
 # The orchestrator parses dotenv itself. Do not interpret it as Make input
 # when running its entry points.
-ifeq ($(filter up preflight pipelines-compile,$(MAKECMDGOALS)),)
+ifeq ($(filter up preflight chat-smoke pipelines-compile,$(MAKECMDGOALS)),)
 -include $(ENV_FILE)
 endif
 
@@ -145,11 +145,11 @@ setup:
 	uv sync --all-packages --extra sdg
 	pnpm install
 
-.PHONY: up preflight
+.PHONY: up preflight chat-smoke
 
-up preflight: export NOKA_ENV_FILE := $(value ENV_FILE)
+up preflight chat-smoke: export NOKA_ENV_FILE := $(value ENV_FILE)
 ifeq ($(origin NAMESPACE),command line)
-up preflight: export NOKA_NAMESPACE_OVERRIDE := $(value NAMESPACE)
+up preflight chat-smoke: export NOKA_NAMESPACE_OVERRIDE := $(value NAMESPACE)
 endif
 up: export NOKA_CONTAINER_TOOL := $(CONTAINER_TOOL)
 
@@ -160,6 +160,10 @@ up:
 ## preflight: validate the selected deployment profile and its cluster capabilities
 preflight:
 	uv run --package noka-pipeline python -m noka_cli preflight
+
+## chat-smoke: check the existing chatbot answers the hotel Wi-Fi support question
+chat-smoke:
+	uv run --package noka-pipeline python -m noka_cli chat-smoke
 
 ## lint: ruff (Python) + eslint (UI)
 lint:
