@@ -4,13 +4,8 @@ import os
 from datetime import timedelta
 from types import SimpleNamespace
 
-import torch
+import pytest
 from noka_osft import worker
-from torch import distributed as dist
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Shard, distribute_tensor
-from torch.multiprocessing import spawn
-from torch.nn import Module, Parameter
 
 WORLD_SIZE = 2
 TENSOR_LENGTH = 8
@@ -19,6 +14,10 @@ GIB_BYTES = 1024**3
 
 
 def _sharded_model(mesh):
+    import torch
+    from torch.distributed.tensor import Shard, distribute_tensor
+    from torch.nn import Module, Parameter
+
     model = Module()
     model.orig_param_registry = {}
     for name, role in (("first", "ordinary"), ("second", "ordinary"), ("adapter", "osft_target")):
@@ -30,7 +29,11 @@ def _sharded_model(mesh):
 
 
 def _compare_state_loads(rank, rendezvous):
+    import torch
     from mini_trainer import osft_utils
+    from torch import distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.nn import Module
 
     dist.init_process_group(
         "gloo",
@@ -63,6 +66,8 @@ def _compare_state_loads(rank, rendezvous):
 
 
 def _assert_weights_match(stock_model, chunked_model, weights, rank):
+    import torch
+
     for name, parameter in chunked_model.named_parameters():
         local_shard = parameter.to_local()
         stock_shard = stock_model.get_parameter(name).to_local()
@@ -74,6 +79,10 @@ def _assert_weights_match(stock_model, chunked_model, weights, rank):
 
 
 def test_chunked_broadcast_matches_stock_on_every_rank(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("mini_trainer.osft_utils")
+    from torch.multiprocessing import spawn
+
     spawn(
         _compare_state_loads,
         args=((tmp_path / "rendezvous").as_uri(),),

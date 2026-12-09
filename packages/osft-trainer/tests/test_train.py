@@ -492,8 +492,8 @@ class TestChunkedStateSync:
         assert chunks == [["small"], ["huge"], ["tail"]]
 
     def test_patch_gates_on_env(self, monkeypatch):
-        import mini_trainer.osft_utils as osft_utils
-        import mini_trainer.setup_model_for_training as setup_module
+        osft_utils = pytest.importorskip("mini_trainer.osft_utils")
+        setup_module = pytest.importorskip("mini_trainer.setup_model_for_training")
 
         stock = osft_utils.create_osft_model_class
         monkeypatch.delenv("NOKA_OSFT_SYNC_CHUNK_GIB", raising=False)

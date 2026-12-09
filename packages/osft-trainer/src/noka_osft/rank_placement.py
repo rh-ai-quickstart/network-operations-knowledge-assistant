@@ -26,14 +26,17 @@ launch-readiness after its model and data are local, and no pod
 launches torchrun until the whole fleet has signaled.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import os
 from datetime import timedelta
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
-from torch.distributed import TCPStore
+if TYPE_CHECKING:
+    from torch.distributed import TCPStore
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +135,8 @@ def exchange_node_memory(
     pods pin nothing — they need no store after this call — but every
     pod records the server address for later coordination.
     """
+    from torch.distributed import TCPStore
+
     global _COORDINATION_STORE, _COORD_SERVER
     timeout = timedelta(seconds=timeout_seconds)
     store = TCPStore(
@@ -240,6 +245,8 @@ def coordinate_training_launch() -> None:
     # fresh client connection to the coordination server.
     store = _COORDINATION_STORE
     if store is None:
+        from torch.distributed import TCPStore
+
         host, port = _COORD_SERVER
         store = TCPStore(host, port, is_master=False, timeout=timedelta(seconds=timeout_seconds))
     # PET_NODE_RANK was rewritten to the planned torchrun rank, which is

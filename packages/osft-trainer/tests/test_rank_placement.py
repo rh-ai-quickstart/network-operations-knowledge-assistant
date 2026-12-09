@@ -30,6 +30,7 @@ def _fresh_coordination_store():
 
 
 def free_port() -> int:
+    pytest.importorskip("torch.distributed")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
