@@ -180,21 +180,41 @@ def _chunk_tokenizer():
     cluster, offline dev loop) the whitespace-counting WordTokenizer
     keeps the seed running with approximate token counts — loudly: the
     fallback degrades every chunk boundary, so it logs at ERROR and can
-    never pass unnoticed in the job logs again.
+    never pass unnoticed in the job logs again. ``CHUNK_TOKENIZER_STRICT``
+    (env, opt-in) turns that fallback into a hard seed failure for
+    deployments that refuse silently-degraded chunk boundaries.
     """
     model = os.environ.get("CHUNK_TOKENIZER_MODEL", DEFAULT_CHUNK_TOKENIZER_MODEL)
     if os.environ.get("HF_HUB_OFFLINE") == "1":
-        logger.error("HF_HUB_OFFLINE=1: chunk token counts fall back to whitespace")
-        return WordTokenizer(max_tokens=DEFAULT_CHUNK_MAX_TOKENS)
+        return _whitespace_tokenizer_fallback(model, "HF_HUB_OFFLINE=1")
     try:
         return hf_chunk_tokenizer(model, DEFAULT_CHUNK_MAX_TOKENS)
     except Exception as error:  # noqa: BLE001 - best effort by contract
-        logger.error(
-            "chunk tokenizer %r unavailable (%s); chunk token counts fall back to whitespace",
-            model,
-            error,
+        return _whitespace_tokenizer_fallback(model, str(error))
+
+
+def _whitespace_tokenizer_fallback(model: str, reason: str):
+    """The WordTokenizer fallback — or a SeedError when strict mode is on.
+
+    ``CHUNK_TOKENIZER_STRICT`` (``1``/``true``) is the opt-in for
+    deployments where whitespace-counted chunks are worse than no seed
+    at all (air-gapped clusters without a Hub mirror): the seed fails
+    with the reason instead of degrading. Default off — exactly the
+    historical fallback.
+    """
+    if os.environ.get("CHUNK_TOKENIZER_STRICT", "").strip().lower() in {"1", "true"}:
+        raise SeedError(
+            f"chunk tokenizer {model!r} unavailable ({reason}) and CHUNK_TOKENIZER_STRICT "
+            f"is set: refusing to seed with whitespace token counts. Point "
+            f"CHUNK_TOKENIZER_MODEL at a tokenizer already in the image/HF "
+            f"cache, or unset CHUNK_TOKENIZER_STRICT to allow the fallback"
         )
-        return WordTokenizer(max_tokens=DEFAULT_CHUNK_MAX_TOKENS)
+    logger.error(
+        "chunk tokenizer %r unavailable (%s); chunk token counts fall back to whitespace",
+        model,
+        reason,
+    )
+    return WordTokenizer(max_tokens=DEFAULT_CHUNK_MAX_TOKENS)
 
 
 def _wait_for_ogx(ogx: OgxClient, timeout_seconds: int | None = None) -> None:

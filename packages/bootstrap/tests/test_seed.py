@@ -664,6 +664,40 @@ def test_chunk_tokenizer_falls_back_to_whitespace_offline(caplog):
     assert any(record.levelno == logging.ERROR for record in caplog.records)
 
 
+def test_chunk_tokenizer_strict_zero_keeps_the_fallback(monkeypatch):
+    """CHUNK_TOKENIZER_STRICT=0 is exactly today's behavior: whitespace fallback."""
+    from bootstrap.docling_parse import WordTokenizer
+
+    monkeypatch.setenv("CHUNK_TOKENIZER_STRICT", "0")
+
+    tokenizer = _chunk_tokenizer()
+
+    assert isinstance(tokenizer, WordTokenizer)
+
+
+def test_chunk_tokenizer_strict_raises_when_hf_offline(monkeypatch):
+    """CHUNK_TOKENIZER_STRICT=1 + HF_HUB_OFFLINE=1: the seed must fail, not degrade."""
+    monkeypatch.setenv("CHUNK_TOKENIZER_STRICT", "1")
+
+    with pytest.raises(SeedError, match="HF_HUB_OFFLINE=1"):
+        _chunk_tokenizer()
+
+
+def test_chunk_tokenizer_strict_raises_when_hf_load_fails(monkeypatch):
+    """CHUNK_TOKENIZER_STRICT=true + tokenizer load error: hard failure."""
+    import bootstrap.seed_corpus as seed_module
+
+    def unavailable(model_name, max_tokens):
+        raise RuntimeError("no egress to the Hub")
+
+    monkeypatch.setattr(seed_module, "hf_chunk_tokenizer", unavailable)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setenv("CHUNK_TOKENIZER_STRICT", "true")
+
+    with pytest.raises(SeedError, match="no egress to the Hub"):
+        _chunk_tokenizer()
+
+
 def test_chunk_tokenizer_default_matches_the_served_embedding_model():
     """The chunker's token counts must come from the tokenizer family of
     the embedding model the chart actually serves (embedding.modelId),

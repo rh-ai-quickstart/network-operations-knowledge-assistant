@@ -44,6 +44,13 @@ spec:
             # vllm path registers the model under embedding-vllm.
             - name: EMBEDDING_MODEL
               value: {{ printf "%s/%s" (include "noka.embeddingProviderId" .) .Values.embedding.modelId | quote }}
+            # HybridChunker token counting must use the tokenizer of the
+            # model that actually embeds the chunks, so the seed defaults
+            # to embedding.modelId instead of the process default —
+            # overriding the embedding model (e.g. the 600M vllm-pooling
+            # one) re-targets the chunker tokenizer with it.
+            - name: CHUNK_TOKENIZER_MODEL
+              value: {{ .Values.embedding.modelId | quote }}
             - name: EMBEDDING_DIMENSION
               value: {{ .Values.embedding.dimension | quote }}
             {{- include "noka.s4Env" . | nindent 12 }}
