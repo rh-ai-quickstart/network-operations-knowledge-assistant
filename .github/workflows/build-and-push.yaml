@@ -253,16 +253,21 @@ jobs:
             if [ "${NEEDED}" != "true" ]; then
               # Inspect errors mean "tag absent" (fall back to the moving tag)
               # or "registry unreachable/quota/auth blip" (must fail loudly).
-              # Confirmed absence has a concrete shape: containerd discards the
-              # registry's 404 body and buildx reports "<ref>: not found", so
-              # match the probed ref itself; anything else fails loudly.
+              # Confirmed absence has one observable shape: containerd
+              # resolves the manifest itself and discards the registry's 404
+              # body, so buildx imagetools inspect reports absence as
+              # "<ref>: not found" for exactly the probed ref. Match that
+              # literal substring (grep -F: no patterns, no glob expansion);
+              # any other error text — auth, quota, network, proxy — means
+              # the inspect failed and the step must fail loudly, never
+              # silently fall back.
               INSPECT_RC=0
               INSPECT_ERR="$(docker buildx imagetools inspect "${IMAGE}:${SOURCE_TAG}" 2>&1 >/dev/null)" || INSPECT_RC=$?
               if [ "${INSPECT_RC}" -eq 0 ]; then
                 : # primary tag exists; mirror it
-              elif [ "${INSPECT_ERR}" = *"${IMAGE}:${PRIMARY_TAG}: not found"* ]; then
-                # Confirmed absence: the registry resolved the ref and reported
-                # it as not found ("<ref>: not found" from containerd/buildx).
+              elif grep -Fq "${IMAGE}:${PRIMARY_TAG}: not found" <<<"${INSPECT_ERR}"; then
+                # Confirmed absence: the probe of this exact ref reported
+                # the containerd not-found shape.
                 echo "::warning::Primary tag ${IMAGE}:${PRIMARY_TAG} confirmed absent (inspect: ${INSPECT_ERR}); falling back to ${MOVING_TAG}"
                 SOURCE_TAG="${MOVING_TAG}"
               else
