@@ -197,15 +197,45 @@ def _resolve_model_source(config: TrainConfig, work_dir: Path, settings: S4Setti
     return config.base_model
 
 
+PARENT_PLAN_FIELDS = ("unfreeze_rank_ratio", "target_patterns")
+
+
 def _verify_parent(parent: Path, config: TrainConfig) -> None:
-    if not config.base_revision:
+    metadata_path = parent / METADATA_FILENAME
+    if not metadata_path.is_file():
+        logger.warning(
+            "parent checkpoint has no %s; skipping parent verification", METADATA_FILENAME
+        )
         return
-    metadata = json.loads((parent / METADATA_FILENAME).read_bytes())
-    if (metadata.get("base_model"), metadata.get("base_revision")) != (
-        config.base_model,
-        config.base_revision,
-    ):
-        raise ValueError("parent checkpoint does not match the pinned training base")
+    metadata = json.loads(metadata_path.read_bytes())
+    # The base model must always match; the revision only when this run pins one.
+    if metadata.get("base_model") != config.base_model:
+        raise ValueError(
+            f"parent checkpoint base model {metadata.get('base_model')!r} does not match "
+            f"this run's base model {config.base_model!r}"
+        )
+    if config.base_revision and metadata.get("base_revision") != config.base_revision:
+        raise ValueError(
+            f"parent checkpoint base revision {metadata.get('base_revision')!r} does not "
+            f"match the pinned {config.base_revision!r}"
+        )
+    # A plan derived from a mismatched parent silently trains the wrong
+    # weights, so refuse resumes that would change the training plan.
+    current_plan = {
+        "unfreeze_rank_ratio": config.unfreeze_rank_ratio,
+        "target_patterns": _target_patterns(config),
+    }
+    for field in PARENT_PLAN_FIELDS:
+        if field not in metadata:
+            logger.warning(
+                "parent checkpoint metadata does not record %r; skipping that check", field
+            )
+            continue
+        if metadata[field] != current_plan[field]:
+            raise ValueError(
+                f"parent checkpoint {field}={metadata[field]!r} differs from this run's "
+                f"{current_plan[field]!r}; resuming would produce a different training plan"
+            )
 
 
 def _prepare_dataset(model_path: str, samples_path: Path, data_path: Path, limit: int) -> int:
@@ -287,7 +317,13 @@ def _publish_checkpoint(
     _check_training_metrics(work_dir)
     checkpoint = checkpoints[0]
     _normalize_checkpoint(checkpoint)
-    metadata = {**asdict(config), "samples": sample_count}
+    # target_patterns comes from env/model defaults, not the config dataclass;
+    # record it so a resumed run can verify its plan against this parent.
+    metadata = {
+        **asdict(config),
+        "samples": sample_count,
+        "target_patterns": _target_patterns(config),
+    }
     (checkpoint / METADATA_FILENAME).write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
@@ -340,6 +376,7 @@ def _strip_rotary_buffers(shard: Path) -> int:
 def _check_training_metrics(work_dir: Path) -> None:
     # mini_trainer/train.py logs each optimizer step's all-reduced loss
     # and grad norm into training_metrics_<node_rank>.jsonl.
+    parsed_steps = 0
     with (work_dir / "training_metrics_0.jsonl").open(encoding="utf-8") as metrics:
         for line in metrics:
             step_metrics = json.loads(line)
@@ -348,6 +385,11 @@ def _check_training_metrics(work_dir: Path) -> None:
                     f"non-finite training metrics at step {step_metrics['step']}; "
                     "refusing to publish checkpoint"
                 )
+            parsed_steps += 1
+    if parsed_steps == 0:
+        raise RuntimeError(
+            "training metrics file has no recorded steps; refusing to publish checkpoint"
+        )
 
 
 def _upload_or_keep_local(config: TrainConfig, settings: S4Settings, output_dir: Path) -> None:

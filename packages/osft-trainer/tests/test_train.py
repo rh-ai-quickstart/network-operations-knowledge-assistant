@@ -229,6 +229,19 @@ def test_nonfinite_training_metrics_prevent_upload(config, configure_upload, tra
     upload.assert_not_called()
 
 
+def test_empty_training_metrics_prevent_upload(config, configure_upload, training_hub):
+    def write_no_steps(**kwargs):
+        work_dir = Path(kwargs["ckpt_output_dir"])
+        save_final_checkpoint(work_dir)
+        (work_dir / "training_metrics_0.jsonl").write_text("", encoding="utf-8")
+
+    _, upload = configure_upload
+    training_hub.side_effect = write_no_steps
+    with pytest.raises(RuntimeError, match="no recorded steps"):
+        train.run_training(config)
+    upload.assert_not_called()
+
+
 def test_refuses_missing_upload_settings_before_training(config):
     with pytest.raises(CheckpointUploadError, match="--upload-required"):
         train.run_training(replace(config, upload_required=True))
@@ -393,6 +406,89 @@ def test_reshard_all_blocks_patch_gates_on_env(monkeypatch):
     setup_model_for_training.fully_shard(object(), reshard_after_forward=False)
     setup_model_for_training.fully_shard(object(), mesh=None)
     assert [call["reshard_after_forward"] for call in calls[-2:]] == [True, True]
+
+
+class TestVerifyParent:
+    @staticmethod
+    def write_parent(tmp_path, metadata):
+        parent = tmp_path / "parent"
+        parent.mkdir()
+        (parent / train.METADATA_FILENAME).write_text(json.dumps(metadata) + "\n", encoding="utf-8")
+        return parent
+
+    def test_base_model_mismatch_rejected_without_pinned_revision(self, config, tmp_path):
+        parent = self.write_parent(tmp_path, {"base_model": "Qwen/Qwen3-4B", "base_revision": ""})
+        with pytest.raises(ValueError, match="does not match this run's base model"):
+            train._verify_parent(parent, config)
+
+    def test_base_revision_mismatch_rejected(self, config, tmp_path):
+        parent = self.write_parent(tmp_path, {"base_model": BASE_MODEL, "base_revision": "a" * 40})
+        pinned = replace(config, base_revision="b" * 40)
+        with pytest.raises(ValueError, match="does not match the pinned"):
+            train._verify_parent(parent, pinned)
+
+    def test_matching_parent_passes(self, config, tmp_path):
+        parent = self.write_parent(
+            tmp_path,
+            {
+                "base_model": BASE_MODEL,
+                "base_revision": "",
+                "unfreeze_rank_ratio": config.unfreeze_rank_ratio,
+                "target_patterns": train.GPT_OSS_TARGETS,
+            },
+        )
+        train._verify_parent(parent, config)
+
+    def test_mismatched_unfreeze_rank_ratio_rejected(self, config, tmp_path):
+        parent = self.write_parent(
+            tmp_path,
+            {
+                "base_model": BASE_MODEL,
+                "base_revision": "",
+                "unfreeze_rank_ratio": 0.25,
+                "target_patterns": train.GPT_OSS_TARGETS,
+            },
+        )
+        differing = replace(config, unfreeze_rank_ratio=0.5)
+        with pytest.raises(ValueError, match="unfreeze_rank_ratio=0.25"):
+            train._verify_parent(parent, differing)
+
+    def test_mismatched_target_patterns_rejected(self, config, tmp_path, monkeypatch):
+        parent = self.write_parent(
+            tmp_path,
+            {
+                "base_model": BASE_MODEL,
+                "base_revision": "",
+                "unfreeze_rank_ratio": config.unfreeze_rank_ratio,
+                "target_patterns": ["self_attn.q_proj"],
+            },
+        )
+        monkeypatch.setenv("OSFT_TARGET_PATTERNS", "self_attn.q_proj, self_attn.v_proj")
+        with pytest.raises(ValueError, match="target_patterns="):
+            train._verify_parent(parent, config)
+
+    def test_parent_without_plan_fields_warns_and_proceeds(self, config, tmp_path, caplog):
+        parent = self.write_parent(tmp_path, {"base_model": BASE_MODEL, "base_revision": ""})
+        with caplog.at_level("WARNING", logger="noka_osft.train"):
+            train._verify_parent(parent, config)
+        warnings = [
+            record.message for record in caplog.records if "does not record" in record.message
+        ]
+        assert len(warnings) == 2
+
+    def test_parent_without_metadata_warns_and_proceeds(self, config, tmp_path, caplog):
+        parent = tmp_path / "parent"
+        parent.mkdir()
+        with caplog.at_level("WARNING", logger="noka_osft.train"):
+            train._verify_parent(parent, config)
+        assert any("no train_metadata.json" in record.message for record in caplog.records)
+
+    def test_publish_records_target_patterns(self, config, configure_upload, training_hub):
+        train.run_training(config)
+        metadata = json.loads(
+            (Path(config.output_dir) / train.METADATA_FILENAME).read_text(encoding="utf-8")
+        )
+        assert metadata["target_patterns"] == train.GPT_OSS_TARGETS
 
 
 class TestTargetPatterns:
