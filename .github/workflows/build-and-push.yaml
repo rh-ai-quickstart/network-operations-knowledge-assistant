@@ -253,13 +253,20 @@ jobs:
             if [ "${NEEDED}" != "true" ]; then
               # Inspect errors mean "tag absent" (fall back to the moving tag)
               # or "registry unreachable/quota/auth blip" (must fail loudly).
-              # Distinguish by the registry's error text, never by exit code.
+              # Distinguish by manifest-scoped absence wording in the
+              # registry's error text, never by exit code alone.
               INSPECT_RC=0
               INSPECT_ERR="$(docker buildx imagetools inspect "${IMAGE}:${SOURCE_TAG}" 2>&1 >/dev/null)" || INSPECT_RC=$?
-              ABSENT_PATTERN='(manifest unknown|not found|404)'
               if [ "${INSPECT_RC}" -eq 0 ]; then
                 : # primary tag exists; mirror it
-              elif grep -Eqi "${ABSENT_PATTERN}" <<<"${INSPECT_ERR}"; then
+              elif grep -Eqi '(manifest_unknown|manifest[ _-]?unknown)' <<<"${INSPECT_ERR}"; then
+                # Manifest-scoped absence wording (docker/registry emit
+                # "manifest unknown"; buildx prints "manifest_unknown").
+                echo "::warning::Primary tag ${IMAGE}:${PRIMARY_TAG} confirmed absent (inspect: ${INSPECT_ERR}); falling back to ${MOVING_TAG}"
+                SOURCE_TAG="${MOVING_TAG}"
+              elif grep -Eqi '(not found|404)' <<<"${INSPECT_ERR}" && grep -Eqi '(manifest|reference|tag)' <<<"${INSPECT_ERR}"; then
+                # 404/not-found is only absence when scoped to the manifest
+                # or reference; a bare 404 (proxy, token endpoint) is not.
                 echo "::warning::Primary tag ${IMAGE}:${PRIMARY_TAG} confirmed absent (inspect: ${INSPECT_ERR}); falling back to ${MOVING_TAG}"
                 SOURCE_TAG="${MOVING_TAG}"
               else
