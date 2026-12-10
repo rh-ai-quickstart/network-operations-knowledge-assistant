@@ -16,12 +16,12 @@ EXIT_BY_VERDICT = {"pass": 0, "reject": 1, "error": 1}
 RUN_ID_ENV = "NOKA_PIPELINE_RUN_ID"
 
 
-def _log_report(report: dict) -> bool:
-    """Log the report to MLflow; return False when configured tracking failed."""
+def _log_report(report: dict) -> int:
+    """Log the report to MLflow; return 1 when configured tracking failed, else 0."""
     experiment = os.environ.get("MLFLOW_EXPERIMENT")
     run_id = report.get("run_id")
     if not (experiment and run_id and os.environ.get("MLFLOW_TRACKING_URI")):
-        return True
+        return 0
     metrics = {"gate.passed": float(report["passed"])}
     if report.get("composite") is not None:
         metrics["gate.composite"] = report["composite"]
@@ -47,8 +47,8 @@ def _log_report(report: dict) -> bool:
             f"The comparison report was saved. MLflow tracking failed: {error}",
             file=sys.stderr,
         )
-        return False
-    return True
+        return 1
+    return 0
 
 
 def _mirror_report(report: dict, payload: bytes) -> None:
@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, KeyError, BotoCoreError, ClientError) as error:
         print(f"Could not publish comparison verdict: {error}", file=sys.stderr)
         return 1
-    return 0 if _log_report(report) else 1
+    return _log_report(report)
 
 
 if __name__ == "__main__":
