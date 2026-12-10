@@ -141,7 +141,6 @@ spec:
             - --cookie-secret=$(OAUTH_COOKIE_SECRET)
             - --cookie-secure=true
             - --email-domain=*
-            - --skip-provider-button
             - --openshift-service-account=noka-oauth-proxy
             - --proxy-prefix=/oauth2
             - --redirect-url=https://{{ .Values.ui.route.host }}/oauth2/callback

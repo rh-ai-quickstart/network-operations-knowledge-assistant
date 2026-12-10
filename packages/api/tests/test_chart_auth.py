@@ -88,6 +88,9 @@ def test_auth_profile_fronts_the_bff_with_the_oauth_proxy():
     # HTTPS listener must be disabled: its :8443 default collides with the
     # HTTP port and log.Fatalf's without --tls-cert/--tls-key.
     assert "--https-address=" in args
+    # --skip-provider-button makes oauth-proxy ignore the `rd` parameter, so
+    # the post-login redirect lands back on /oauth2/start and loops forever.
+    assert "--skip-provider-button" not in args
     assert proxy["ports"][0]["containerPort"] == 8443
 
     (service,) = [
