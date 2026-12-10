@@ -38,6 +38,16 @@ spec:
               value: {{ $teacherUrl | quote }}
             - name: TEACHER_MODEL
               value: {{ .Values.sdg.teacherModel | quote }}
+            {{- /* Keyed external teacher: mount TEACHER_API_KEY from the
+                   configured Secret; absent when unset so the runner's
+                   auth-free "EMPTY" default applies. */}}
+            {{- if .Values.sdg.teacherSecret }}
+            - name: TEACHER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.sdg.teacherSecret | quote }}
+                  key: TEACHER_API_KEY
+            {{- end }}
             - name: SDG_TEACHER_CONTEXT_TOKENS
               value: {{ .Values.sdg.teacherContextTokens | quote }}
             - name: SDG_TEACHER_TOKEN_BUDGET
