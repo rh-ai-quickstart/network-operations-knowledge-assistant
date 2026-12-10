@@ -6,6 +6,15 @@
 {{- $proxyUpstream := printf "proxy_pass http://bff:%d;" (int .Values.auth.proxyPort) }}
 {{- $nginxConf = $nginxConf | replace "proxy_pass http://bff:8000;" $proxyUpstream }}
 {{- $nginxConf = $nginxConf | replace "^/(api|ready|health)" "^/(api|ready|health|oauth2)" }}
+{{- /* Authenticate the SPA document itself. Without this the browser loads
+       index.html anonymously and its /api fetches hit the proxy's 302 to
+       /oauth2/start, which fetch() follows cross-origin and surfaces as a
+       CORS "request failed" — the viewer never reaches the login page. The
+       auth subrequest is served by the oauth-proxy via the ^/(…|oauth2)
+       location, returning 202 when a session cookie is present and 401 (→
+       login) when it is not. */}}
+{{- $documentGate := "    auth_request /oauth2/auth;\n    error_page 401 = /oauth2/start?rd=$request_uri;\n    try_files $uri $uri/ /index.html;" }}
+{{- $nginxConf = $nginxConf | replace "    try_files $uri $uri/ /index.html;" $documentGate }}
 {{- end }}
 {{- $nginxConf = include "noka.rewriteServiceUrls" (dict "root" . "url" $nginxConf) }}
 # The UI's nginx location conf, rendered with the BFF upstream pointing

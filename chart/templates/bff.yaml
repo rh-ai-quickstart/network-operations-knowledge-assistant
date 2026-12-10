@@ -128,6 +128,11 @@ spec:
           args:
             - --provider=openshift
             - --http-address=0.0.0.0:{{ .Values.auth.proxyPort }}
+            # Disable the HTTPS listener: the upstream default (:8443) would
+            # both collide with the HTTP listener above and log.Fatalf without
+            # --tls-cert/--tls-key, crash-looping the sidecar. nginx reaches
+            # the proxy over plain HTTP on the cluster network.
+            - --https-address=
             - --upstream=http://127.0.0.1:8000/
             - --client-id={{ .Values.auth.clientId }}
             # Kubernetes expands $(VAR) in args from the env above, so the

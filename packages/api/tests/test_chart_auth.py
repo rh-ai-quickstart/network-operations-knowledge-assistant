@@ -58,6 +58,16 @@ def test_default_render_has_no_auth_wiring():
         item for item in by_kind(rendered, "Service") if item["metadata"]["name"] == "bff"
     ]
     assert service["spec"]["ports"][0]["port"] == 8000
+    assert "auth_request /oauth2/auth;" not in nginx_conf(rendered)
+
+
+def nginx_conf(rendered):
+    (conf,) = [
+        item
+        for item in by_kind(rendered, "ConfigMap")
+        if item["metadata"]["name"] == "ui-nginx-conf"
+    ]
+    return conf["data"]["noka.conf"]
 
 
 def test_auth_profile_fronts_the_bff_with_the_oauth_proxy():
@@ -75,6 +85,9 @@ def test_auth_profile_fronts_the_bff_with_the_oauth_proxy():
     assert "--client-id=noka" in args
     assert "--redirect-url=https://noka.apps.example.com/oauth2/callback" in args
     assert "--openshift-service-account=noka-oauth-proxy" in args
+    # HTTPS listener must be disabled: its :8443 default collides with the
+    # HTTP port and log.Fatalf's without --tls-cert/--tls-key.
+    assert "--https-address=" in args
     assert proxy["ports"][0]["containerPort"] == 8443
 
     (service,) = [
@@ -82,14 +95,12 @@ def test_auth_profile_fronts_the_bff_with_the_oauth_proxy():
     ]
     assert service["spec"]["ports"][0]["port"] == 8443
 
-    (nginx,) = [
-        item
-        for item in by_kind(rendered, "ConfigMap")
-        if item["metadata"]["name"] == "ui-nginx-conf"
-    ]
-    conf = nginx["data"]["noka.conf"]
+    conf = nginx_conf(rendered)
     assert "proxy_pass http://bff:8443;" in conf
     assert "oauth2" in conf
+    # The SPA document is auth-gated so navigation triggers the OAuth login.
+    assert "auth_request /oauth2/auth;" in conf
+    assert "error_page 401 = /oauth2/start?rd=$request_uri;" in conf
 
 
 def test_auth_profile_prefixed_names_follow_the_service_rename():
