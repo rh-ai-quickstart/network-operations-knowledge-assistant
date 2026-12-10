@@ -59,7 +59,10 @@ spec:
 {{- $modelPeers = append $modelPeers $evalJob }}
 {{- end }}
 
-{{- include "noka.ingressPolicy" (dict "name" "bff" "labels" (dict $app "bff") "port" 8000 "peers" $bffPeers) }}
+{{- /* With auth enabled the Service fronts the oauth-proxy sidecar, so the
+       allowlisted in-cluster callers reach the proxy port, not the BFF. */}}
+{{- $bffPort := ternary .Values.auth.proxyPort 8000 .Values.auth.enabled }}
+{{- include "noka.ingressPolicy" (dict "name" "bff" "labels" (dict $app "bff") "port" $bffPort "peers" $bffPeers) }}
 {{- $moderation := include "noka.serviceName" (dict "root" . "name" "guardrails") }}
 {{- include "noka.ingressPolicy" (dict "name" "guardrails" "labels" (dict $app $moderation) "port" 8000 "peers" (list $bff $evalBff)) }}
 {{- if and .Values.pgvector.enabled (not .Values.pgvector.externalDatabase.enabled) }}

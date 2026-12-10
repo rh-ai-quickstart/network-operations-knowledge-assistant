@@ -205,6 +205,24 @@ make deploy HELM_SET="--set guardrails.enabled=true"
 
 Keep the Helm setting in your gitignored `.env` to apply it on subsequent deploys. When enabled, the BFF checks input before forwarding it and buffers the complete model reply and citations until output approval. A rejection blocks the content. An unavailable moderator or invalid verdict returns an error without releasing the content. The Services status check uses a moderation canary.
 
+#### Authentication (optional per-user chat history)
+
+By default the chatbot is anonymous and every viewer shares one chat history. For a shared deployment, set `auth.enabled: true` to put an OpenShift `oauth-proxy` sidecar in front of the BFF: viewers log in with their cluster account and each user sees only the conversations they created. Reading or deleting another user's session returns 404. The BFF trusts the identity headers only on the proxy's loopback hop.
+
+Enabling it has three install prerequisites, enforced loudly at render or install time:
+
+1. Set an explicit `ui.route.host` — the OAuth redirect URL is derived from it (`https://<host>/oauth2/callback`).
+2. Provide an `OAuthClient` named `auth.clientId` with that redirect URI.
+3. Provide a Secret (default name `noka-oauth-proxy`) with `client-secret` and `cookie-secret` keys matching it.
+
+Creating the cluster-scoped `OAuthClient` needs elevated permissions. Either pre-provision it and keep `auth.createResources: false` (the default), or have a cluster admin install with `auth.createResources: true` plus `auth.clientSecret`/`auth.cookieSecret` — the chart then renders the Secret and OAuthClient too:
+
+```bash
+make deploy HELM_SET="--set auth.enabled=true --set ui.route.host=noka.apps.example.com --set auth.clientId=noka --set auth.createResources=true --set auth.clientSecret=<secret> --set auth.cookieSecret=<32-byte-secret>"
+```
+
+An authenticated deployment is not compatible with the in-cluster eval job or pipeline legs, which call the BFF without a browser session; keep `auth.enabled: false` there.
+
 ### Validating the deployment
 
 `make up` already verifies the deployment it reconciles: it waits for verified serving, sends an end-to-end chat request, and prints the chatbot URL. The standalone smoke test below applies to `make deploy` runs where the chatbot is actually running — a pinned `SERVING_CHECKPOINT_URI` or `serving.requirePromotedCheckpoint=false` (see the `make deploy` caveat above; on a bare deploy the chatbot workloads are scaled to zero and the check fails by design):

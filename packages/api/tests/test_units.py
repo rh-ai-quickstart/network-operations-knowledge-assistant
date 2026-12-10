@@ -239,16 +239,17 @@ def test_normalize_chunks_falls_back_to_file_id_without_filename():
 
 def test_session_store_caps_history_and_evicts_oldest():
     store = SessionStore(max_sessions=2, max_messages=3)
-    first = store.create()
-    second = store.create()
-    third = store.create()
-    assert not store.exists(first)
-    assert store.exists(second)
-    assert store.exists(third)
+    owner = "user-1"
+    first = store.create(owner)
+    second = store.create(owner)
+    third = store.create(owner)
+    assert not store.exists(owner, first)
+    assert store.exists(owner, second)
+    assert store.exists(owner, third)
 
     for index in range(5):
-        store.append(third, {"role": "user", "content": f"m{index}"})
-    history = store.history(third)
+        store.append(owner, third, {"role": "user", "content": f"m{index}"})
+    history = store.history(owner, third)
     assert [m["content"] for m in history] == ["m2", "m3", "m4"]
 
 

@@ -415,22 +415,25 @@ async def test_chat_emits_keepalive_pings_during_generation_gaps(monkeypatch):
         def __init__(self):
             self.history_store = {}
 
-        def create(self):
+        def create(self, owner):
             session_id = "s1"
             self.history_store[session_id] = []
             return session_id
 
-        def history(self, session_id):
+        def exists(self, owner, session_id):
+            return session_id in self.history_store
+
+        def history(self, owner, session_id):
             return self.history_store[session_id]
 
-        def append(self, session_id, message):
+        def append(self, owner, session_id, message):
             self.history_store[session_id].append(message)
 
     settings = SimpleNamespace(
         ogx_model="test-model", chat_system_prompt="system", guardrails_enabled=False
     )
     service = ChatService(
-        settings=settings, sessions=MemorySessions(), ogx=SlowOgx(), guardrails=None
+        settings=settings, sessions=MemorySessions(), ogx=SlowOgx(), guardrails=None, owner="user"
     )
 
     events = [event async for event in service.stream_chat_events("BGP flap?", None)]

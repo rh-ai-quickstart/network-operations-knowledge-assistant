@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     # STATUS_TLS_VERIFY=true when every probe URL presents a trusted CA.
     status_tls_verify: bool = False
     cors_origins: str = DEFAULT_CORS_ORIGINS
+    # When true the BFF scopes chat sessions to the user identity the
+    # oauth-proxy sidecar injects (X-Forwarded-User, trusted only from the
+    # sidecar's loopback hop). False keeps the shared anonymous demo path.
+    auth_enabled: bool = False
     max_sessions: int = 100
     max_history_messages: int = 20
 

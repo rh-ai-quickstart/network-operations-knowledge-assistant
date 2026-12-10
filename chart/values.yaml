@@ -150,6 +150,37 @@ ui:
       cpu: 500m
       memory: 256Mi
 
+# ─── OpenShift authentication (oauth-proxy) ─────────────────────
+# Per-user chat-history isolation on a shared deployment. When enabled, an
+# oauth-proxy sidecar on the BFF pod authenticates users against the
+# cluster's OAuth server and forwards the identity the BFF scopes sessions
+# by. The BFF trusts those headers only on the proxy's loopback hop.
+#
+# Install prerequisites (documented, never silent):
+#   * an explicit ui.route.host — the OAuth redirect URL is derived from it;
+#   * an OAuthClient named auth.clientId with redirect URI
+#     https://<ui.route.host>/oauth2/callback and a client secret;
+#   * that client secret and a cookie secret in the auth.secretName Secret.
+# Creating the cluster-scoped OAuthClient needs elevated permissions: either
+# pre-provision it (createResources: false) or set createResources: true and
+# let a cluster-admin install the release. Disabled by default: the
+# anonymous single-user demo path and Kind CI (no OAuth server) are unchanged.
+auth:
+  enabled: false
+  # -- OAuthClient name the proxy authenticates with; required when enabled.
+  clientId: ""
+  # -- Existing Secret with client-secret and cookie-secret keys.
+  secretName: noka-oauth-proxy
+  # -- Render the Secret (from the values below) and the cluster-scoped
+  # OAuthClient. false = both are pre-provisioned out of band.
+  createResources: false
+  # -- Only used with createResources: true.
+  clientSecret: ""
+  cookieSecret: ""
+  # -- oauth-proxy sidecar image; pin a version for production.
+  proxyImage: quay.io/openshift/origin-oauth-proxy:latest
+  proxyPort: 8443
+
 bootstrap:
   image: noka-bootstrap
   bucket: noka-artifacts

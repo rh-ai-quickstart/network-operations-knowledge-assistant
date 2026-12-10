@@ -19,6 +19,13 @@ the setup section covers the pre-demo checks, not a from-scratch install.
    terminal with the `verify-deploy` output visible — it is good evidence
    that the stack is live.
 
+   If the demo deployment was installed with `auth.enabled=true`, opening the
+   route sends every viewer to the cluster login page first, and each viewer
+   gets their own chat history in the sidebar (no cross-viewer conversations).
+   Without auth — the default — the UI is anonymous and all viewers share one
+   history. Confirm which mode you are demoing before the session: in auth
+   mode every presenter needs a cluster account on the demo cluster.
+
 3. Have this repository's README open at the architecture diagram for the
    architecture callout later.
 

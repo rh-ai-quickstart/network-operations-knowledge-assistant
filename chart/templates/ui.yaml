@@ -1,4 +1,13 @@
-{{- $nginxConf := include "noka.rewriteServiceUrls" (dict "root" . "url" (.Files.Get "files/ui-nginx.conf")) }}
+{{- $nginxConf := .Files.Get "files/ui-nginx.conf" }}
+{{- if .Values.auth.enabled }}
+{{- /* Authenticated deploys route the API and the oauth-proxy's own
+       /oauth2 endpoints (login, callback, sign-out) to the proxy sidecar on
+       the BFF Service, which injects the user identity the BFF trusts. */}}
+{{- $proxyUpstream := printf "proxy_pass http://bff:%d;" (int .Values.auth.proxyPort) }}
+{{- $nginxConf = $nginxConf | replace "proxy_pass http://bff:8000;" $proxyUpstream }}
+{{- $nginxConf = $nginxConf | replace "^/(api|ready|health)" "^/(api|ready|health|oauth2)" }}
+{{- end }}
+{{- $nginxConf = include "noka.rewriteServiceUrls" (dict "root" . "url" $nginxConf) }}
 # The UI's nginx location conf, rendered with the BFF upstream pointing
 # at the (possibly release-prefixed) bff Service. The same file is baked
 # into the UI image for compose/local use; this ConfigMap is mounted

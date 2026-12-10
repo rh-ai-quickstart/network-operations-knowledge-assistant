@@ -23,6 +23,9 @@ spec:
         noka.io/helm-revision: {{ .Release.Revision | quote }}
     spec:
       {{- include "noka.waitForPromotedPredictor" . | nindent 6 }}
+      {{- if .Values.auth.enabled }}
+      serviceAccountName: noka-oauth-proxy
+      {{- end }}
       containers:
         - name: bff
           {{- $image := include "noka.image" (dict "root" . "component" .Values.bff) }}
@@ -57,6 +60,12 @@ spec:
             {{- end }}
             - name: OGX_VECTOR_STORE_NAME
               value: {{ .Values.bff.ogxVectorStoreName | quote }}
+            {{- if .Values.auth.enabled }}
+            # Sessions are scoped to the identity the oauth-proxy sidecar
+            # injects; the BFF trusts the forwarded headers only on loopback.
+            - name: AUTH_ENABLED
+              value: "true"
+            {{- end }}
             - name: MODEL_HEALTH_URL
               value: {{ $modelHealthUrl | quote }}
             - name: MODEL_TIMEOUT_SECONDS
@@ -93,6 +102,55 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.bff.resources | nindent 12 }}
+        {{- if .Values.auth.enabled }}
+        # Authenticates the browser against the cluster OAuth server and
+        # forwards to the BFF over loopback, injecting X-Forwarded-User.
+        # The UI nginx proxies /api, /oauth2, /health and /ready here.
+        - name: oauth-proxy
+          image: {{ .Values.auth.proxyImage | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - containerPort: {{ .Values.auth.proxyPort }}
+              protocol: TCP
+          env:
+            - name: OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.secretName }}
+                  key: client-secret
+            - name: OAUTH_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.secretName }}
+                  key: cookie-secret
+          args:
+            - --provider=openshift
+            - --http-address=0.0.0.0:{{ .Values.auth.proxyPort }}
+            - --upstream=http://127.0.0.1:8000/
+            - --client-id={{ .Values.auth.clientId }}
+            # Kubernetes expands $(VAR) in args from the env above, so the
+            # secrets stay out of the rendered Deployment spec.
+            - --client-secret=$(OAUTH_CLIENT_SECRET)
+            - --cookie-secret=$(OAUTH_COOKIE_SECRET)
+            - --cookie-secure=true
+            - --email-domain=*
+            - --skip-provider-button
+            - --openshift-service-account=noka-oauth-proxy
+            - --proxy-prefix=/oauth2
+            - --redirect-url=https://{{ .Values.ui.route.host }}/oauth2/callback
+            # Liveness/readiness proxied from the UI stay reachable without
+            # a browser session.
+            - --skip-auth-regex=^/(health|ready)$
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -105,8 +163,11 @@ metadata:
 spec:
   type: ClusterIP
   ports:
-    - port: 8000
-      targetPort: 8000
+    {{- /* Authenticated deploys front the BFF with the oauth-proxy sidecar:
+           in-cluster callers (the UI nginx) reach the proxy, never the BFF
+           directly. */}}
+    - port: {{ ternary .Values.auth.proxyPort 8000 .Values.auth.enabled }}
+      targetPort: {{ ternary .Values.auth.proxyPort 8000 .Values.auth.enabled }}
       protocol: TCP
       name: http
   selector:

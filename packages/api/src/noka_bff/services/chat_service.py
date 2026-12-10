@@ -94,19 +94,20 @@ def build_deps(checks: dict[str, bool]) -> dict:
 class ChatService:
     """Streams chat events for one request, managing history and degradation."""
 
-    def __init__(self, settings, sessions, ogx, guardrails) -> None:
+    def __init__(self, settings, sessions, ogx, guardrails, owner: str) -> None:
         self._settings = settings
         self._sessions = sessions
         self._ogx = ogx
         self._guardrails = guardrails
+        self._owner = owner
 
     async def stream_chat_events(
         self, message: str, session_id: str | None, eval_request_id: str | None = None
     ) -> AsyncGenerator[dict, None]:
-        if not session_id or (
-            self._settings.guardrails_enabled and not self._sessions.exists(session_id)
-        ):
-            session_id = self._sessions.create()
+        # A session id the caller does not own is treated as unknown: never
+        # write into (or continue) someone else's conversation.
+        if not session_id or not self._sessions.exists(self._owner, session_id):
+            session_id = self._sessions.create(self._owner)
         yield {"type": EVENT_SESSION, "session_id": session_id}
 
         checks = {
@@ -137,7 +138,7 @@ class ChatService:
     ) -> AsyncGenerator[dict, None]:
         if self._settings.guardrails_enabled:
             message = await self._approved_input(message)
-        self._sessions.append(session_id, {"role": ROLE_USER, "content": message})
+        self._sessions.append(self._owner, session_id, {"role": ROLE_USER, "content": message})
         if not checks[DEP_MODEL]:
             for event in self._terminal_reply(checks, FALLBACK_REPLY, eval_request_id, EVAL_ERROR):
                 yield event
@@ -160,7 +161,7 @@ class ChatService:
                 "content": "".join(assistant_text),
                 "citations": citations,
             }
-            self._sessions.append(session_id, answer)
+            self._sessions.append(self._owner, session_id, answer)
         yield _done_event(checks, self._settings.ogx_model, eval_request_id, EVAL_OK)
 
     async def _response_events(
@@ -241,7 +242,7 @@ class ChatService:
         return answer, citations, contexts
 
     def _messages(self, session_id: str) -> list[dict]:
-        history = self._sessions.history(session_id)
+        history = self._sessions.history(self._owner, session_id)
         messages = [{"role": "system", "content": self._settings.chat_system_prompt}]
         messages.extend({"role": m["role"], "content": m["content"]} for m in history)
         return messages

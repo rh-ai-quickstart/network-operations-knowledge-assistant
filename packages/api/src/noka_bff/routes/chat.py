@@ -12,6 +12,7 @@ from starlette.types import Send
 
 from noka_bff.schemas.chat import ChatRequest
 from noka_bff.services.chat_service import ChatService
+from noka_bff.services.identity import current_user
 
 router = APIRouter(prefix="/api")
 
@@ -39,6 +40,7 @@ async def chat(chat_request: ChatRequest, request: Request) -> StreamingResponse
         sessions=request.app.state.sessions,
         ogx=request.app.state.ogx,
         guardrails=request.app.state.guardrails,
+        owner=current_user(request),
     )
     events = chat_service.stream_chat_events(
         message=chat_request.message,
