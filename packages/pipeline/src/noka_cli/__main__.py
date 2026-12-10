@@ -91,6 +91,42 @@ def _smoke(env_file: Path) -> int:
     return 0
 
 
+def _attempt(label: str, operation) -> bool:
+    """Run one preflight stage, reporting a failure instead of aborting the rest."""
+    try:
+        operation()
+        return True
+    except (OSError, UpError, PipelineError, ValueError) as error:
+        print(f"{label} failed: {error}", file=sys.stderr)
+        return False
+
+
+def _resolve_pins(config) -> None:
+    resolve_comparison_pins(config.values)
+    validate_comparison_profile(config.values)
+
+
+def _preflight(config, cluster: Cluster, root: Path) -> int:
+    """Check cluster readiness and comparison pins independently.
+
+    Pins need local binaries and external networks (skopeo, Hugging Face);
+    the cluster checks need OpenShift access. Reporting one must not hide
+    the other, so each stage runs and reports even when the other fails.
+    """
+    checks_passed = False
+    with TemporaryDirectory(prefix="noka-up-") as workdir:
+        release = Release(cluster, config.release, root, Path(workdir))
+        orchestrator = Orchestrator(config, cluster, release, retry_failed=False)
+        checks_passed = _attempt("Cluster check", orchestrator.check)
+    pins_passed = not config.run_finetune or _attempt(
+        "Comparison pin resolution", lambda: _resolve_pins(config)
+    )
+    if checks_passed and pins_passed:
+        print("Preflight passed.")
+        return 0
+    return 1
+
+
 def _run(args: argparse.Namespace, root: Path) -> int:
     if args.action == "chat-smoke":
         return _smoke(args.env_file)
@@ -102,9 +138,8 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             Cluster(namespace, context), experiment, judge
         ),
     )
-    if config.run_finetune:
-        resolve_comparison_pins(config.values)
-        validate_comparison_profile(config.values)
+    if config.run_finetune and args.action != "preflight":
+        _resolve_pins(config)
     if args.action == "compile":
         compiled = compile_deployment(config, args.output, require_promotion=False)
         print(f"Compiled {compiled.version_name} to {args.output}")
@@ -113,16 +148,14 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         _compose(root, args.env_file, args.action == "up")
         return 0
     cluster = Cluster(config.namespace, config.context)
+    if args.action == "preflight":
+        return _preflight(config, cluster, root)
     with TemporaryDirectory(prefix="noka-up-") as workdir:
         release = Release(cluster, config.release, root, Path(workdir))
         orchestrator = Orchestrator(
             config, cluster, release, retry_failed=getattr(args, "retry_failed", False)
         )
-        if args.action == "preflight":
-            orchestrator.check()
-            print("Preflight passed.")
-        else:
-            print(f"Chatbot ready: {orchestrator.run()}")
+        print(f"Chatbot ready: {orchestrator.run()}")
     return 0
 
 
