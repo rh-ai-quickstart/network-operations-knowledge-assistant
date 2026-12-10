@@ -30,4 +30,8 @@ COPY chart/files/ui-nginx.conf /opt/app-root/etc/nginx.default.d/noka.conf
 
 EXPOSE 8080
 
+# The UBI nginx base already runs as 1001; state it explicitly so the
+# image does not depend on the base default under runAsNonRoot.
+USER 1001
+
 CMD ["nginx", "-g", "daemon off;"]

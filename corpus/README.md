@@ -59,10 +59,11 @@ python -m bootstrap upload-documents path/to/my-docs
 Organize the tree in domain subdirectories
 (`documents/<domain>/<name>.md`) — the first segment becomes the corpus
 domain, like `runbooks/`. Uploads are idempotent (ETag vs MD5), so
-re-running after edits re-uploads only changed files. Only markdown is
-ingested today; other formats (PDF, DOCX) are skipped with a warning —
-wiring the full Docling converter for them is tracked as remaining
-work (see APPENG-7092).
+re-running after edits re-uploads only changed files. The seed
+ingests `.md`, `.pdf`, `.docx`, `.html`, and `.pptx` — markdown goes
+through the pinned parser, the other formats through the Docling
+converter (`INGESTED_EXTENSIONS` in `packages/bootstrap`). Files with
+any other extension are skipped with a warning.
 
 ## GSMA subsets in-cluster
 
@@ -93,7 +94,8 @@ each dataset card before shipping derived artifacts).
 - `python -m bootstrap fetch-gsma` adds GSMA subsets to the same prefix
   (`GSMA_SOURCES` / `GSMA_PER_SOURCE` env knobs);
 - the seed job (`python -m bootstrap seed-corpus`, chart `seed.yaml`)
-  parses every markdown object under `corpus/` and `documents/` once
+  parses every ingested object (`.md`/`.pdf`/`.docx`/`.html`/`.pptx`)
+  under `corpus/` and `documents/`
   with Docling, embeds the HybridChunker chunks into the OGX
   vector store (`OTel-Embedding-109M` by default — see the chart's
   `embedding.*` values —, 768-dim pgvector), and writes

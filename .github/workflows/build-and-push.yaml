@@ -212,8 +212,9 @@ jobs:
         if: steps.osft-check.outputs.needed == 'true'
         uses: docker/setup-buildx-action@v3
 
+      # Login is also needed on the skip path: the retag step below
+      # authenticates to Quay to mirror the existing primary tag.
       - name: Log in to Quay.io
-        if: steps.osft-check.outputs.needed == 'true'
         uses: docker/login-action@v3
         with:
           registry: quay.io
@@ -233,16 +234,28 @@ jobs:
           IFS=' ' read -ra VERSIONS <<< "${{ needs.build-and-push.outputs.versions }}"
           VERSION="${VERSIONS[0]}" make push-osft-images CONTAINER_TOOL=docker
 
-      - name: Tag pushed trainer image
-        if: steps.osft-check.outputs.needed == 'true'
+      # On both paths the SHA-suffixed tags must exist: deployments pin
+      # IMAGE_TAG to the commit SHA. When the build ran, mirror the just-pushed
+      # primary tag; when it was skipped, mirror the existing primary (the
+      # trainer image from the last training-path change), falling back to the
+      # moving tag if the primary was never pushed for this base version.
+      - name: Tag trainer image
         env:
           IMAGE_TAGS: ${{ needs.build-and-push.outputs.versions }}
+          NEEDED: ${{ steps.osft-check.outputs.needed }}
         run: |
           IFS=' ' read -ra VERSIONS <<< "${IMAGE_TAGS}"
           PRIMARY_TAG="${VERSIONS[0]}"
+          MOVING_TAG="${VERSIONS[-1]}"
           for IMAGE in ${OSFT_IMAGE_REPOSITORIES}; do
+            SOURCE_TAG="${PRIMARY_TAG}"
+            if [ "${NEEDED}" != "true" ] && \
+               ! docker buildx imagetools inspect "${IMAGE}:${SOURCE_TAG}" >/dev/null 2>&1; then
+              echo "Primary tag ${IMAGE}:${PRIMARY_TAG} not found; falling back to ${MOVING_TAG}"
+              SOURCE_TAG="${MOVING_TAG}"
+            fi
             for TAG in "${VERSIONS[@]:1}"; do
-              echo "Tagging ${IMAGE}:${PRIMARY_TAG} as ${IMAGE}:${TAG}"
-              docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:${PRIMARY_TAG}"
+              echo "Tagging ${IMAGE}:${SOURCE_TAG} as ${IMAGE}:${TAG}"
+              docker buildx imagetools create --tag "${IMAGE}:${TAG}" "${IMAGE}:${SOURCE_TAG}"
             done
           done
