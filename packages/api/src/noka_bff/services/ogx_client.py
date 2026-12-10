@@ -40,6 +40,15 @@ UUID_MARKER_LENGTH = len("<|00000000-0000-0000-0000-000000000000|>")
 UUID_MARKER_PATTERN = re.compile(
     r"<\|(?P<file_id>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\|>", re.IGNORECASE
 )
+# The OSFT fine-tune sometimes emits a fabricated citation marker: a
+# random alphanumeric id in <|...|> that matches no retrieved chunk and
+# can never be rendered as a real citation (APPENG-7234). Observed ids
+# are 20-23 base62 chars; real <|uuid|> markers always contain hyphens,
+# so pure-alnum ids in this range are safe to strip — plus the space
+# that usually precedes the marker.
+BOGUS_CITATION_PATTERN = re.compile(r" ?<\|[A-Za-z0-9]{18,32}\|>")
+# Truncated tail of the same marker when the stream ends mid-token.
+DEAD_MARKER_PATTERN = re.compile(r"<\|[A-Za-z0-9]{18,32}\|?")
 # Seeder-stamped filenames carry a chunk suffix
 # ("ran/gnb#chunk-0003-1a2b3c4d.md") — strip it so users see the source
 # runbook name. Mirrors bootstrap.docling_parse.chunk_filename.
@@ -236,8 +245,10 @@ class OgxClient:
                         if text:
                             yield {"type": "delta", "text": _substitute_anchors(text, anchors)}
                 if pending_text:
-                    yield {"type": "delta", "text": pending_text}
+                    flushed = _flush_pending(pending_text)
                     pending_text = ""
+                    if flushed:
+                        yield {"type": "delta", "text": flushed}
                 citations = extract_citations(completed, list(anchors))
                 if citations:
                     yield {"type": "citations", "citations": citations}
@@ -264,7 +275,9 @@ class OgxClient:
         if self._settings.guardrails_enabled:
             raise OgxUnavailableError("OGX closed the stream before response completion")
         if pending_text:
-            yield {"type": "delta", "text": pending_text}
+            flushed = _flush_pending(pending_text)
+            if flushed:
+                yield {"type": "delta", "text": flushed}
 
     async def search(self, query: str, top_k: int) -> list[dict]:
         """Vector search over the configured OGX vector store.
@@ -317,10 +330,15 @@ def _convert_uuid_markers(text: str, anchors: dict[str, int]) -> tuple[str, str]
 
     The model cites passages by stamping the retrieved chunk's file_id as
     a ``<|uuid|>`` marker; converting (not stripping) them lets the UI
-    render inline reference anchors. Returns the visible text plus a
-    trailing suffix that may complete into a marker in the next delta
-    (markers can split across stream deltas).
+    render inline reference anchors. Fabricated ``<|[A-Za-z0-9]{20}|>``
+    markers map to nothing and are stripped instead. Returns the visible
+    text plus a trailing suffix that may complete into a marker in the
+    next delta (markers can split across stream deltas).
     """
+    # Strip complete bogus markers first: without this, a bogus marker at
+    # the end of the text would be mistaken for an in-progress marker and
+    # held in the suffix (then flushed raw at stream end).
+    text = BOGUS_CITATION_PATTERN.sub("", text)
     # Find the suffix before substituting complete markers so text on
     # either side of a marker cannot turn into a new marker across deltas.
     marker_start = text.rfind(UUID_MARKER_START[0])
@@ -335,6 +353,9 @@ def _convert_uuid_markers(text: str, anchors: dict[str, int]) -> tuple[str, str]
 
 def _substitute_anchors(text: str, anchors: dict[str, int]) -> str:
     """Anchor numbers are keyed by the marker's inner file_id, 1-based."""
+    # Also covers the no-streamed-text fallback (_completed_assistant_text),
+    # which never passes through _convert_uuid_markers.
+    text = BOGUS_CITATION_PATTERN.sub("", text)
 
     def to_anchor(match: re.Match) -> str:
         file_id = match.group("file_id")
@@ -343,6 +364,18 @@ def _substitute_anchors(text: str, anchors: dict[str, int]) -> str:
         return f"[{anchors[file_id]}]"
 
     return UUID_MARKER_PATTERN.sub(to_anchor, text)
+
+
+def _flush_pending(pending: str) -> str:
+    """Final stream tail: drop a truncated fabricated marker, keep the rest.
+
+    Once the stream ends, a partial ``<|[A-Za-z0-9]{20}`` tail can no
+    longer complete into anything meaningful — but shorter fragments stay
+    untouched (``Keep <|example`` may yet be ordinary text).
+    """
+    if DEAD_MARKER_PATTERN.fullmatch(pending):
+        return ""
+    return pending
 
 
 def _validate_completed_response(response: object) -> None:
