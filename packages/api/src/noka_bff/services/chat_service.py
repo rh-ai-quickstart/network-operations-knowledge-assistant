@@ -353,20 +353,23 @@ def _citation_text(citations: list[dict]) -> list[str]:
 def _safe_citations(raw_citations: list[dict], offset: int) -> list[dict]:
     if offset + len(raw_citations) > MAX_GUARDED_CITATIONS:
         raise OgxUnavailableError("OGX reply exceeds citation budget")
-    return [
-        _safe_citation(citation, index)
-        for index, citation in enumerate(raw_citations, start=offset + 1)
-    ]
+    return [_safe_citation(citation) for citation in raw_citations]
 
 
-def _safe_citation(citation: dict, index: int) -> dict:
+def _safe_citation(citation: dict) -> dict:
+    # Keep the real OGX file_id: the UI de-dupes citation cards and re-indexes
+    # inline [n] anchors per distinct (file_id, quote), so a synthetic id
+    # breaks dedup and misaligns anchors when one file is cited repeatedly.
+    file_id = citation.get("file_id")
     text_fields = {field: citation.get(field) for field in CITATION_TEXT_FIELDS}
+    if not isinstance(file_id, str) or not file_id:
+        raise OgxUnavailableError("OGX returned an invalid citation")
     if any(value is not None and not isinstance(value, str) for value in text_fields.values()):
         raise OgxUnavailableError("OGX returned an invalid citation")
     score = citation.get("score")
     if type(score) not in (int, float) or not 0 <= score <= 1:
         score = None
-    return {"file_id": f"citation-{index}", **text_fields, "score": score}
+    return {"file_id": file_id, **text_fields, "score": score}
 
 
 def _utf8_size(value: str) -> int:

@@ -238,6 +238,7 @@ def test_chat_redacts_output_and_citations_before_publication():
 
     assert review.call_count == 2
     assert events[1] == {"type": "delta", "text": "Use the hotel recipe. Call [REDACTED]."}
+    assert events[2]["citations"][0]["file_id"] == "arbitrary-upstream-id"
     assert events[2]["citations"][0]["filename"] == "Hotel Wi-Fi recipe ([REDACTED])"
     assert events[2]["citations"][0]["quote"] == "Contact [REDACTED]. [REDACTED]."
     assert history[-1]["content"] == events[1]["text"]
@@ -308,7 +309,7 @@ def test_chat_discards_invalid_replacement_before_persisting(replacement):
 
 
 @respx.mock
-def test_chat_replaces_upstream_citation_id_in_approved_reply():
+def test_chat_keeps_upstream_citation_id_in_approved_reply():
     review = respx.post(GUARDRAILS_CHECK_URL).mock(
         return_value=Response(200, json={"status": "passed"})
     )
@@ -327,13 +328,34 @@ def test_chat_replaces_upstream_citation_id_in_approved_reply():
     approved = next(event["citations"] for event in events if event["type"] == "citations")
     assert approved == [
         {
-            "file_id": "citation-1",
+            "file_id": "arbitrary-upstream-id",
             "filename": "BGP",
             "quote": "Use the flap runbook.",
             "score": None,
         }
     ]
     assert history[-1]["citations"] == approved
+
+
+@respx.mock
+@pytest.mark.parametrize("file_id", [None, 123, ""])
+def test_chat_discards_reply_when_citation_file_id_is_invalid(file_id):
+    # The real OGX file_id flows to the UI, so it must be a non-empty
+    # string — anything else means OGX serialization is broken.
+    respx.post(GUARDRAILS_CHECK_URL).mock(return_value=Response(200, json={"status": "passed"}))
+    citation = {"file_id": file_id, "filename": "BGP", "quote": "Use the flap runbook."}
+    route = respx.post(RESPONSES_URL).mock(
+        return_value=Response(200, text=_reply_stream("Check BGP.", citation=citation))
+    )
+    with _client_with_guardrails() as client:
+        events, history = _chat_and_history(client)
+
+    done = [e for e in events if e["type"] == "done"][0]
+    assert done["deps"]["status"] == "degraded"
+    assert done["deps"]["unavailable"] == ["model", "ogx"]
+    assert not any(e["type"] == "citations" for e in events)
+    assert [m["role"] for m in history] == ["user"]  # no assistant reply persisted
+    assert route.calls.call_count == 1  # OgxUnavailableError is not retried
 
 
 @respx.mock
