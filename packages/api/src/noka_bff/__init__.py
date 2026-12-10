@@ -72,7 +72,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 app = create_app()
 
 
+def build_uvicorn_config(
+    app: FastAPI, *, host: str = "0.0.0.0", port: int = 8000
+) -> uvicorn.Config:
+    """Uvicorn config for the BFF, with proxy-header rewriting disabled.
+
+    ``proxy_headers=False`` is load-bearing for authentication. The app trusts
+    ``X-Forwarded-User`` only when the request arrives from the oauth-proxy
+    sidecar's loopback hop (see ``services.identity``), and that check reads
+    ``request.client``. With uvicorn's default proxy-header handling the trusted
+    loopback peer's ``X-Forwarded-For`` rewrites ``request.client`` to the
+    upstream UI-nginx pod IP, so every authenticated request would 401. Leaving
+    it off keeps ``request.client`` the true socket peer (127.0.0.1 from the
+    sidecar) — and an in-cluster caller on any other address cannot forge it.
+    """
+    return uvicorn.Config(app, host=host, port=port, log_level="info", proxy_headers=False)
+
+
 def main() -> None:
-    config = uvicorn.Config("noka_bff:app", host="0.0.0.0", port=8000, log_level="info")
-    server = uvicorn.Server(config)
-    server.run()
+    uvicorn.Server(build_uvicorn_config(app)).run()
