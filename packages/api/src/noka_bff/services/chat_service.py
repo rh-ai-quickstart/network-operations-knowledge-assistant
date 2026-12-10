@@ -61,6 +61,21 @@ OFF_TOPIC_REPLY = (
 CITATION_TEXT_FIELDS = ("filename", "quote")
 REDACTED = "[REDACTED]"
 
+# The fine-tuned model occasionally self-refuses an on-topic question with
+# an apology opener ("I'm sorry, I can't help with that.") even though the
+# guardrails did not flag the input. Matched only at the start of a reply so
+# legitimate answers that merely contain an apology never trip it.
+MODEL_SELF_REFUSAL = re.compile(
+    r"""(?xi)
+    ^[\s>*\-#"']*
+    (?:
+        i['’]m\s+(?:very\s+|so\s+|truly\s+)?(?:sorry|afraid)[\s,!.;\-—]+(?:but[,.]?\s+)?
+      | i\s+apologize[,!.]?\s+(?:but[,.]?\s+)?
+    )?
+    i\s+(?:cannot|can['’]t)\s+(?:help|assist)\s+(?:you\s+)?with\s+(?:that|this)
+    """
+)
+
 # Keep output matching aligned with chart/files/guardrails/actions.py.
 SENSITIVE_DATA_PATTERNS = {
     "email_address": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
@@ -176,11 +191,7 @@ class ChatService:
         # Buffer until completion so PII split across deltas can be redacted
         # before any text is published. Keepalives continue during collection.
         async with asyncio.timeout(self._settings.model_timeout_seconds):
-            try:
-                answer, citations, contexts = await self._collect_output(messages, eval_request_id)
-            except OgxGenerationError:
-                logger.info("Retrying failed OGX generation before publishing any reply")
-                answer, citations, contexts = await self._collect_output(messages, eval_request_id)
+            answer, citations, contexts = await self._generate_answer(messages, eval_request_id)
         approved_answer = _redact_sensitive_data(answer)
         citations = [_redact_citation(citation) for citation in citations]
         if eval_request_id:
@@ -201,6 +212,29 @@ class ChatService:
                 "request_id": eval_request_id,
                 "retrieved_contexts": contexts,
             }
+
+    async def _generate_answer(
+        self, messages: list[dict], eval_request_id: str | None
+    ) -> tuple[str, list[dict], list[str] | None]:
+        try:
+            answer, citations, contexts = await self._collect_output(messages, eval_request_id)
+        except OgxGenerationError:
+            logger.info("Retrying failed OGX generation before publishing any reply")
+            answer, citations, contexts = await self._collect_output(messages, eval_request_id)
+        # A model self-refusal ("I'm sorry, I can't help with that.") is not
+        # an answer: regenerate. Sampling variance makes an intermittent
+        # self-refusal succeed on retry with the same prompt.
+        for retries_done in range(self._settings.self_refusal_max_retries + 1):
+            if not MODEL_SELF_REFUSAL.match(answer):
+                break
+            if retries_done == self._settings.self_refusal_max_retries:
+                raise OgxGenerationError("model self-refused a guarded reply after retries")
+            logger.warning(
+                "Model self-refused a guarded reply; regenerating (reply starts %r)",
+                answer[:80],
+            )
+            answer, citations, contexts = await self._collect_output(messages, eval_request_id)
+        return answer, citations, contexts
 
     @staticmethod
     def _approve_contexts(contexts: list[str] | None) -> list[str]:

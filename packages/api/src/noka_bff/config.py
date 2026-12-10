@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     # restart.
     ogx_vector_store_ttl_seconds: float = 300.0
     model_timeout_seconds: float = 60.0
+    # The fine-tuned gpt-oss-20b intermittently self-refuses on-topic NOC
+    # questions ("I'm sorry, I can't help with that."). When guardrails are
+    # enabled the reply is buffered before publishing, so a detected
+    # self-refusal is regenerated this many extra times before degrading.
+    self_refusal_max_retries: int = 2
     chat_system_prompt: str = DEFAULT_SYSTEM_PROMPT
     # Services-status probes (GET /api/status); an empty URL skips the probe.
     model_health_url: str = DEFAULT_MODEL_HEALTH_URL
