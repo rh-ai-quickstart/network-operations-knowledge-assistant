@@ -238,7 +238,8 @@ jobs:
       # IMAGE_TAG to the commit SHA. When the build ran, mirror the just-pushed
       # primary tag; when it was skipped, mirror the existing primary (the
       # trainer image from the last training-path change), falling back to the
-      # moving tag if the primary was never pushed for this base version.
+      # moving tag only if the primary is confirmed absent for this base
+      # version; a transient inspect failure fails the step instead.
       - name: Tag trainer image
         env:
           IMAGE_TAGS: ${{ needs.build-and-push.outputs.versions }}
@@ -249,10 +250,22 @@ jobs:
           MOVING_TAG="${VERSIONS[-1]}"
           for IMAGE in ${OSFT_IMAGE_REPOSITORIES}; do
             SOURCE_TAG="${PRIMARY_TAG}"
-            if [ "${NEEDED}" != "true" ] && \
-               ! docker buildx imagetools inspect "${IMAGE}:${SOURCE_TAG}" >/dev/null 2>&1; then
-              echo "Primary tag ${IMAGE}:${PRIMARY_TAG} not found; falling back to ${MOVING_TAG}"
-              SOURCE_TAG="${MOVING_TAG}"
+            if [ "${NEEDED}" != "true" ]; then
+              # Inspect errors mean "tag absent" (fall back to the moving tag)
+              # or "registry unreachable/quota/auth blip" (must fail loudly).
+              # Distinguish by the registry's error text, never by exit code.
+              INSPECT_RC=0
+              INSPECT_ERR="$(docker buildx imagetools inspect "${IMAGE}:${SOURCE_TAG}" 2>&1 >/dev/null)" || INSPECT_RC=$?
+              ABSENT_PATTERN='(manifest unknown|not found|404)'
+              if [ "${INSPECT_RC}" -eq 0 ]; then
+                : # primary tag exists; mirror it
+              elif grep -Eqi "${ABSENT_PATTERN}" <<<"${INSPECT_ERR}"; then
+                echo "::warning::Primary tag ${IMAGE}:${PRIMARY_TAG} confirmed absent (inspect: ${INSPECT_ERR}); falling back to ${MOVING_TAG}"
+                SOURCE_TAG="${MOVING_TAG}"
+              else
+                echo "::error::Could not inspect ${IMAGE}:${PRIMARY_TAG} (exit ${INSPECT_RC}): ${INSPECT_ERR}"
+                exit 1
+              fi
             fi
             for TAG in "${VERSIONS[@]:1}"; do
               echo "Tagging ${IMAGE}:${SOURCE_TAG} as ${IMAGE}:${TAG}"
