@@ -3,6 +3,11 @@
 # Layered on chart/values.yaml:  -f chart/values-gpu.yaml
 serving:
   device: gpu
+  # No static promotedNodeSelector here: the promoted (BF16) checkpoint only
+  # fits a >=48GB GPU, and which one it lands on is decided at render time by
+  # GPU_PROFILE (make up sets serving.promotedNodeSelector /
+  # llm-service models nodeSelector in memory). A chart-level pin would
+  # exclude larger GPUs this cluster may offer.
 
 llm-service:
   device: gpu
@@ -22,6 +27,9 @@ llm-service:
         - key: g6e-gpu
           effect: NoSchedule
           operator: Exists
+      # No nodeSelector: placement is decided at render time via GPU_PROFILE
+      # (e.g. l40s-48gb for a >=48GB checkpoint). A chart pin would exclude
+      # larger GPUs.
       # Helm replaces arg lists wholesale — the base CPU args are restated
       # plus the GPU ones.
       args:
@@ -73,6 +81,9 @@ osft:
       memory: 56Gi
   tolerations:
     - key: nvidia.com/gpu
+      effect: NoSchedule
+      operator: Exists
+    - key: g5-gpu
       effect: NoSchedule
       operator: Exists
     - key: g6e-gpu

@@ -760,8 +760,9 @@ llm-service:
     # Durable default: the API rejects shrink patches, so this must stay
     # >= any claim this release ever grew (model snapshots accumulate;
     # gp3-csi supports online expansion). `noka_cli up` additionally
-    # raises rendered sizes to grown claims automatically.
-    size: 60Gi
+    # raises rendered sizes to grown claims automatically. Grown live to
+    # 100Gi on 2026-12-10 after the claim filled up crash debris.
+    size: 100Gi
   # Full override of the subchart's env list (Helm replaces lists
   # wholesale, so HOME/HF_HUB_OFFLINE/VLLM_SKIP_WARMUP are re-declared):
   # HF_TOKEN moves off the subchart's huggingface-secret (which this chart
