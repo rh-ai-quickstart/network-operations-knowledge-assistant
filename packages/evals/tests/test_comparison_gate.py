@@ -260,6 +260,61 @@ def test_pipeline_publishes_rejection_for_its_failure_branch(bundle, monkeypatch
         assert not mirrors
 
 
+class FailingMlflowClient:
+    """Stands in for MlflowEvalsClient; every log attempt fails."""
+
+    @classmethod
+    def from_env(cls):
+        return cls()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def log_finished_run(self, *_args, **_kwargs):
+        raise OSError("tracking unavailable")
+
+
+def publish(bundle):
+    report_path = bundle / "gate.json"
+    verdict_path = bundle / "verdict"
+    exit_code = gate_publish.main(
+        [
+            "--comparison-dir",
+            str(bundle),
+            "--output",
+            str(report_path),
+            "--verdict-output",
+            str(verdict_path),
+        ]
+    )
+    return exit_code, report_path, verdict_path
+
+
+def test_mlflow_failure_fails_publish_after_verdict_is_written(bundle, monkeypatch, capsys):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example")
+    monkeypatch.setenv("MLFLOW_EXPERIMENT", "evals")
+    monkeypatch.setattr(gate_publish, "MlflowEvalsClient", FailingMlflowClient)
+
+    exit_code, report_path, verdict_path = publish(bundle)
+    assert exit_code == 1
+    assert json.loads(report_path.read_bytes())["status"] == "pass"
+    assert verdict_path.read_text() == "pass"
+    assert "MLflow tracking failed" in capsys.readouterr().err
+
+
+def test_missing_tracking_uri_keeps_publish_successful(bundle, monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.setenv("MLFLOW_EXPERIMENT", "evals")
+
+    exit_code, report_path, verdict_path = publish(bundle)
+    assert exit_code == 0
+    assert json.loads(report_path.read_bytes())["status"] == "pass"
+    assert verdict_path.read_text() == "pass"
+
+
 def test_duplicate_score_is_error_even_with_updated_digest(bundle):
     path = bundle / "osft-rag" / "ragas.json"
     scores = json.loads(path.read_text(encoding="utf-8"))
