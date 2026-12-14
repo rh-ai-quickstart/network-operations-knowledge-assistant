@@ -48,7 +48,10 @@ def test_default_render_has_no_auth_wiring():
     rendered = resources()
     pod = bff_deployment(rendered)
     assert [container["name"] for container in pod["containers"]] == ["bff"]
-    assert "serviceAccountName" not in pod
+    # Explicitly the default account, never omitted: an omitted field
+    # lets a live object's stale OAuth-era value survive every upgrade
+    # (helm's three-way merge only patches rendered fields).
+    assert pod["serviceAccountName"] == "default"
     env_names = [entry["name"] for entry in pod["containers"][0]["env"]]
     assert "AUTH_ENABLED" not in env_names
     assert by_kind(rendered, "OAuthClient") == []
