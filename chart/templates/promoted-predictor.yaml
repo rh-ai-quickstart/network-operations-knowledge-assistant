@@ -23,6 +23,9 @@
 {{- $prefix = printf "s3://[^/]+/%s/%s/[^/]+$" (regexQuoteMeta $root.Values.osft.checkpointS3Prefix) (regexQuoteMeta (replace "/" "_" $root.Values.serving.modelId)) }}
 {{- end }}
 {{- if not (regexMatch (printf "^%s" $prefix) .) }}
+{{- if $root.Values.serving.rawCheckpoint }}
+{{- fail (printf "serving.promotedCheckpointUri must identify a raw checkpoint under %s/%s/" $root.Values.osft.checkpointS3Prefix (replace "/" "_" $root.Values.serving.modelId)) }}
+{{- end }}
 {{- fail "serving.promotedCheckpointUri must identify a promoted checkpoint under models/<serving.modelId>/osft/" }}
 {{- end }}
 {{- if ge (int $root.Values.bff.promotedMaxOutputTokens) (int $root.Values.serving.promotedMaxModelLen) }}

@@ -29,6 +29,9 @@ DATASET_URL = (
 # Every leg and cached base score must use the same draw.
 SAMPLE_SEED = "noka-telecom-qa-five-v1"
 ANSWER_PATTERN = re.compile(r"\s*([A-Z])(?:[.)])?\s*")
+RAG_ANSWER_PATTERN = re.compile(
+    r"\s*(?:(?:[Tt]he )?[Aa]nswer(?: is\s+|:\s*))?([A-Z])(?=[.)](?:\s|$)|[ \t]*(?:\n|$))"
+)
 DIRECT_PROMPT = "Answer the multiple-choice question. Reply with the letter of one option only."
 REQUEST_TIMEOUT_SECONDS = 300
 CONNECT_TIMEOUT_SECONDS = 10
@@ -61,10 +64,11 @@ def score_questions(client, questions, endpoint, model_name, transport) -> int:
         prompt = question_prompt(question)
         if transport == "rag":
             reply = _rag_chat(client, {"bff_url": endpoint}, prompt, str(number))
+            answer = RAG_ANSWER_PATTERN.match(reply["answer"])
         else:
             endpoints = {"model_url": endpoint, "model_name": model_name}
             reply = _direct_chat(client, endpoints, DIRECT_PROMPT, prompt, str(number))
-        answer = ANSWER_PATTERN.fullmatch(reply["answer"])
+            answer = ANSWER_PATTERN.fullmatch(reply["answer"])
         if answer and answer[1] == string.ascii_uppercase[question["answer"]]:
             correct += 1
     return correct

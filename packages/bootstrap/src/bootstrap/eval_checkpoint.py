@@ -10,7 +10,7 @@ from uuid import UUID
 
 from botocore.exceptions import BotoCoreError, ClientError
 from common.chat_prompt import DEFAULT_SYSTEM_PROMPT
-from common.checkpoint_manifest import MANIFEST_NAME, read_manifest
+from common.checkpoint_manifest import MANIFEST_NAME, SHA256_PATTERN, read_manifest
 from common.s4 import S4Settings, mirror_pipeline_receipt, s4_client
 
 from bootstrap.checkpoint_sync import (
@@ -135,6 +135,14 @@ def candidate_record(client, uri: str, run_id: str, inputs: dict) -> dict:
 def resolve_candidate(client, args) -> None:
     if str(UUID(args.run_id)) != args.run_id:
         raise ValueError("expected a canonical pipeline run ID")
+    if args.require_corpus_manifest:
+        if not args.corpus_manifest_uri or not SHA256_PATTERN.fullmatch(
+            args.corpus_manifest_sha256
+        ):
+            raise ValueError(
+                "Enforce mode requires a corpus manifest URI and lowercase SHA-256 digest"
+            )
+        parse_s3_uri(args.corpus_manifest_uri)
     inputs = {
         "schema_version": 1,
         "run_id": args.run_id,
@@ -197,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     resolve.add_argument("--run-id", required=True)
     resolve.add_argument("--base-model", required=True)
     resolve.add_argument("--base-revision", required=True)
+    resolve.add_argument("--require-corpus-manifest", action="store_true")
     resolve.add_argument("--corpus-manifest-uri", default="")
     resolve.add_argument("--corpus-manifest-sha256", default="")
     resolve.add_argument("--uri-output", type=Path)

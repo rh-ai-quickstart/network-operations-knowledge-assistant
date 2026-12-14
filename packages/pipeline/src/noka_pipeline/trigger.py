@@ -40,10 +40,11 @@ def trigger(
     run_name: str,
     *,
     display_name: str = PIPELINE_DISPLAY_NAME,
+    ca_file: str | None = None,
 ) -> dict:
     """Submit one run; returns the run's id and resource references."""
     gate = display_name == GATE_DISPLAY_NAME
-    client = Client(host=host, existing_token=token, verify_ssl=gate)
+    client = Client(host=host, existing_token=token, verify_ssl=True, ssl_ca_cert=ca_file)
     # get_pipeline_id filters on display name and, without namespace=,
     # searches only shared pipelines — the namespaced CR needs the namespace.
     pipeline_id = client.get_pipeline_id(display_name, namespace=namespace)
@@ -55,7 +56,7 @@ def trigger(
             " compiled PipelineVersion)?"
         )
     if gate:
-        run_id = Pipeline(host, token, namespace).submit(
+        run_id = Pipeline(host, token, namespace, ca_file=ca_file).submit(
             run_name, PipelineVersion(pipeline_id), params, disable_native_mlflow=True
         )
         return {"run_id": run_id, "run_name": run_name}
@@ -124,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
         " regardless of this value.",
     )
     parser.add_argument("--leg", choices=("train", "gate"), default="train")
+    parser.add_argument("--ca-file", help="CA bundle for the DSPA route")
     args = parser.parse_args(argv)
 
     default_name = (
@@ -139,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         namespace=args.namespace,
         params=parse_params(args.param),
         run_name=run_name,
+        ca_file=args.ca_file,
         **({"display_name": GATE_DISPLAY_NAME} if args.leg == "gate" else {}),
     )
     print(f"submitted run {result['run_name']} (id {result['run_id']})")

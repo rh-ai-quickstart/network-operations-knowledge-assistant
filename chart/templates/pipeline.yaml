@@ -11,6 +11,9 @@
 {{- end }}
 {{- if hasSuffix "pipeline-gate-manifest.yaml" $file }}
   {{- $gate := $.Values.pipelines.gate }}
+  {{- if ne (regexMatch "(?m)^ *- name: MLFLOW_TRACKING_URI$" $manifest) $.Values.mlflow.enabled }}
+    {{- fail "recompile the candidate gate with the configured mlflow.enabled" }}
+  {{- end }}
   {{- if not (regexMatch (printf "(?m)^ *mode:\\n *runtimeValue:\\n *constant: %s$" ($gate.mode | default "enforce")) $manifest) }}
     {{- fail "recompile the candidate gate with the configured pipelines.gate.mode" }}
   {{- end }}

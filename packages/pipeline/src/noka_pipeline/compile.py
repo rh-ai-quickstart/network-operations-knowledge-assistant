@@ -580,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output = DEFAULT_OUTPUT.with_name(GATE_MANIFEST if args.gate else TRAIN_MANIFEST)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     compile_pipeline(config, values, args.output, gate=args.gate, train=args.train)
-    print(f"compiled {config.name} -> {args.output}")
+    print(f"compiled {GATE_NAME if args.gate else config.name} -> {args.output}")
     return 0
 
 

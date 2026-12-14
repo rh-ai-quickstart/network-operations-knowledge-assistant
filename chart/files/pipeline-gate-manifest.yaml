@@ -669,6 +669,10 @@ spec:
             - NOKA_EVAL_HUB_PROVIDER_ID
             - --candidate
             - '{{$.inputs.artifacts[''candidate''].path}}'
+            - --serving-runtime
+            - '{"image": "vllm/vllm-openai:v0.35.0", "args": ["--tool-call-parser",
+              "openai", "--enable-auto-tool-choice", "--max-model-len", "8192", "--override-generation-config",
+              "{\"temperature\": 0}"]}'
             - --key-output
             - '{{$.outputs.parameters[''cached_key''].output_file}}'
             - --score-output
@@ -1185,6 +1189,7 @@ spec:
             - openai/gpt-oss-20b
             - --base-revision
             - ''
+            - --require-corpus-manifest
             - --corpus-manifest-uri
             - '{{$.inputs.parameters[''corpus_manifest_uri'']}}'
             - --corpus-manifest-sha256

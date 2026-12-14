@@ -1,5 +1,7 @@
 """Build the standalone Eval Hub evaluation and promotion pipeline."""
 
+import json
+
 from common.s4 import PIPELINE_RECEIPT_PREFIX, PIPELINE_RECEIPT_PREFIX_ENV
 from kfp import dsl
 
@@ -65,6 +67,7 @@ def build_candidate_gate(config: PipelineConfig, namespace: str):
             inputs,
             candidate,
             (
+                "--require-corpus-manifest",
                 "--corpus-manifest-uri",
                 corpus_manifest_uri,
                 "--corpus-manifest-sha256",
@@ -91,8 +94,7 @@ def build_candidate_gate(config: PipelineConfig, namespace: str):
                 config.eval_hub_provider_id,
                 "--serving-namespace",
                 namespace,
-                "--experiment",
-                config.gate_experiment,
+                *(["--experiment", config.gate_experiment] if config.mlflow_tracking_uri else []),
                 "--endpoints",
                 endpoint_record.path,
                 "--timeout",
@@ -134,6 +136,8 @@ def build_candidate_gate(config: PipelineConfig, namespace: str):
                 config.eval_hub_provider_id,
                 "--candidate",
                 candidate.path,
+                "--serving-runtime",
+                json.dumps({"image": config.images.vllm, "args": config.vllm_args or []}),
                 "--key-output",
                 cached_key,
                 "--score-output",
@@ -219,7 +223,8 @@ def build_candidate_gate(config: PipelineConfig, namespace: str):
             _s4_env(job, config.bucket)
         configure_task(job, config.step_timeouts.evals, config.executor_tolerations)
         configure_eval(job, config)
-        _mlflow_env(job, config)
+        if config.mlflow_tracking_uri:
+            _mlflow_env(job, config)
         return job
 
     def publish(candidate, osft, **kwargs):

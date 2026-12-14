@@ -520,3 +520,19 @@ def test_parse_gate_report_rejects_bool_composite():
     # bool is an int subclass, but a bare true is not a composite score.
     with pytest.raises(CheckpointGateError, match="no composite score"):
         parse_gate_report({"composite": True, "passed": True, "threshold": 0.8})
+
+
+@pytest.mark.parametrize("scores", [None, {}, {"base": {}, "rag": {}, "candidate": {}}])
+def test_parse_gate_report_wraps_malformed_telecom_scores(scores):
+    from common.telecom_gate import POLICY
+
+    with pytest.raises(CheckpointGateError, match="scores are malformed"):
+        parse_gate_report(
+            {
+                "policy": POLICY,
+                "mode": "enforce",
+                "status": "pass",
+                "passed": True,
+                "scores": scores,
+            }
+        )

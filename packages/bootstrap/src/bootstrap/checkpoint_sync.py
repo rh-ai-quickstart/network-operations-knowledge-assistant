@@ -106,8 +106,13 @@ def parse_gate_report(report: dict) -> float:
             report.get("mode") != "enforce"
             or report.get("passed") is not True
             or report.get("status") != "pass"
-            or gate_status(report["scores"], "enforce") != "pass"
         ):
+            raise CheckpointGateError("Telecom QA gate did not pass")
+        try:
+            status = gate_status(report["scores"], "enforce")
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise CheckpointGateError("Telecom QA gate scores are malformed") from error
+        if status != "pass":
             raise CheckpointGateError("Telecom QA gate did not pass")
         return report["scores"]["rag"]["accuracy"]
     composite = report.get("composite")

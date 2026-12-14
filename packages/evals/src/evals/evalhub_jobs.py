@@ -19,6 +19,7 @@ PROVIDERS_PATH = "/api/v1/evaluations/providers"
 METRICS = ("accuracy", "correct_count", "sample_count")
 TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 JOB_TIMEOUT_SECONDS = 7200
+PROVIDER_REQUEST_TIMEOUT_SECONDS = 30
 
 
 def provider_definition(image: str) -> dict:
@@ -129,13 +130,16 @@ def main() -> None:
     cache = commands.add_parser("base-cache")
     cache.add_argument("--provider-id", required=True)
     cache.add_argument("--candidate", type=Path, required=True)
+    cache.add_argument("--serving-runtime", type=json.loads, required=True)
     cache.add_argument("--key-output", type=Path, required=True)
     cache.add_argument("--score-output", type=Path, required=True)
     args = parser.parse_args()
     token = os.environ.get("EVAL_HUB_TOKEN") or TOKEN_FILE.read_text().strip()
     if args.command != "evaluate":
         headers = {"Authorization": f"Bearer {token}", "X-Tenant": args.tenant}
-        with httpx.Client(base_url=args.url, headers=headers) as client:
+        with httpx.Client(
+            base_url=args.url, headers=headers, timeout=PROVIDER_REQUEST_TIMEOUT_SECONDS
+        ) as client:
             provider_command(client, args)
         return
     with SyncEvalHubClient(base_url=args.url, auth_token=token, tenant=args.tenant) as client:
@@ -176,7 +180,7 @@ def provider_command(client: httpx.Client, args) -> None:
     response = client.get(f"{PROVIDERS_PATH}/{args.provider_id}")
     response.raise_for_status()
     candidate = json.loads(args.candidate.read_bytes())
-    key, score = load_base(candidate, response.json())
+    key, score = load_base(candidate, response.json(), args.serving_runtime)
     write_output(args.key_output, key)
     write_output(args.score_output, score)
 

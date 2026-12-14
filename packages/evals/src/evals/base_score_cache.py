@@ -13,7 +13,7 @@ MISSING_OBJECT_CODES = {"404", "NoSuchKey", "NotFound"}
 CONDITIONAL_WRITE_CODES = {"412", "PreconditionFailed", "409", "ConditionalRequestConflict"}
 
 
-def cache_key(candidate: dict, provider: dict) -> str:
+def cache_key(candidate: dict, provider: dict, serving_runtime: dict) -> str:
     (benchmark,) = [entry for entry in provider["benchmarks"] if entry["id"] == BENCHMARK_ID]
     image = provider["runtime"]["k8s"]["image"]
     if "@sha256:" not in image:
@@ -25,6 +25,7 @@ def cache_key(candidate: dict, provider: dict) -> str:
         "num_samples": SAMPLE_COUNT,
         "provider_id": provider["resource"]["id"],
         "runtime": provider["runtime"],
+        "serving_runtime": serving_runtime,
     }
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return f"{PIPELINE_RECEIPT_PREFIX}/base-{BENCHMARK_ID}-{digest}.json"
@@ -44,9 +45,9 @@ def read_score(client, bucket: str, key: str) -> dict | None:
     return score
 
 
-def load_base(candidate: dict, provider: dict) -> tuple[str, str]:
+def load_base(candidate: dict, provider: dict, serving_runtime: dict) -> tuple[str, str]:
     settings = S4Settings.from_env()
-    key = cache_key(candidate, provider)
+    key = cache_key(candidate, provider, serving_runtime)
     score = read_score(s4_client(settings), settings.bucket, key)
     return key, json.dumps(score, sort_keys=True) if score else CACHE_MISS
 

@@ -192,7 +192,8 @@ fmt:
 test:
 	@for pkg in $(PY_PACKAGES); do \
 		echo ">> pytest $$pkg"; \
-		(cd $$pkg && uv run pytest) || exit 1; \
+		case $$pkg in packages/evals) set -- --group evalhub ;; *) set -- ;; esac; \
+		(cd $$pkg && uv run "$$@" pytest) || exit 1; \
 	done
 	pnpm test
 
@@ -1066,6 +1067,7 @@ evals-in-cluster: helm-dep
 PIPELINE_OUTPUT ?= artifacts/pipeline-manifest.yaml
 PIPELINE_PARAMS ?=
 PIPELINE_LEG ?= train
+PIPELINE_CA_FILE ?=
 pipelines-compile: export NOKA_ENV_FILE := $(value ENV_FILE)
 pipelines-compile: export NOKA_PIPELINE_OUTPUT := $(value PIPELINE_OUTPUT)
 
@@ -1085,7 +1087,8 @@ pipeline-run:
 	cd packages/pipeline && uv run python -m noka_pipeline.trigger \
 		--host https://$$(oc get route ds-pipeline-$(PIPELINES_NAME) -n $(NAMESPACE) -o jsonpath='{.spec.host}') \
 		--token $$(oc whoami -t) \
-		--namespace $(NAMESPACE) --leg "$(PIPELINE_LEG)" $(PIPELINE_PARAMS)
+		--namespace $(NAMESPACE) --leg "$(PIPELINE_LEG)" \
+		$(if $(strip $(PIPELINE_CA_FILE)),--ca-file "$(abspath $(PIPELINE_CA_FILE))") $(PIPELINE_PARAMS)
 
 ## dev-compose: full local stack via podman-compose (CPU path)
 dev-compose:

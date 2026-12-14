@@ -480,3 +480,39 @@ def test_split_submission_only_gate_disables_native_mlflow(tmp_path, monkeypatch
 
     assert run_id == RUN_ID
     assert pipeline.submit.call_args.kwargs == {"disable_native_mlflow": gate}
+
+
+@pytest.mark.parametrize("retained", ["", URI])
+def test_training_report_restores_drained_serving(tmp_path, monkeypatch, retained):
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    state = _state(verified_revision=3, training_serving_checkpoint=retained)
+    activation = deploy.Activation(URI, report_score=0.8)
+    controller._training_phase = Mock(return_value={})
+    controller._seed = Mock()
+    controller._storage = lambda: nullcontext(Mock())
+    controller._run_pipeline = Mock(return_value=activation)
+    controller._restore = Mock()
+    monkeypatch.setattr(deploy, "wait_moderation", Mock())
+
+    assert controller._train(state, URI, "seed", "training-config") == activation
+
+    if retained:
+        controller._restore.assert_not_called()
+    else:
+        controller._restore.assert_called_once_with(3, URI)
+    assert state.values["report_accuracy"] == 0.8
+
+
+def test_read_candidate_rejects_missing_raw_uri(tmp_path):
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    pipeline = Mock()
+    pipeline.read_record.return_value = {
+        "base_model": controller.config.values["serving"]["modelId"],
+        "manifest_sha256": "a" * 64,
+    }
+    storage = Mock()
+
+    with pytest.raises(deploy.RunFailed, match="usable candidate"):
+        controller._read_candidate(pipeline, storage, RUN_ID)
+
+    storage.read.assert_not_called()

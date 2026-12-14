@@ -496,6 +496,8 @@ class Orchestrator:
                 self._restore(previous, chosen)
             raise
         if activation.report_score is not None:
+            if previous and not state.values.get("training_serving_checkpoint"):
+                self._restore(previous, chosen)
             state.save(
                 verified_training_digest=activation.training_digest,
                 report_checkpoint=activation.checkpoint,
@@ -673,9 +675,15 @@ class Orchestrator:
         receipt = pipeline.read_record(run_id, "candidate.json") or {}
         sha = receipt.get("manifest_sha256", "")
         model = self.config.values["serving"]["modelId"]
-        if receipt.get("base_model") != model or not SHA256_PATTERN.fullmatch(sha):
+        uri = receipt.get("raw_uri")
+        if (
+            receipt.get("base_model") != model
+            or not isinstance(sha, str)
+            or not SHA256_PATTERN.fullmatch(sha)
+            or not isinstance(uri, str)
+            or not uri.startswith("s3://")
+        ):
             raise RunFailed(f"KFP run {run_id} did not publish a usable candidate.")
-        uri = receipt["raw_uri"]
         _check_staged_manifest(storage, uri, sha)
         return receipt
 

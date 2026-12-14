@@ -700,7 +700,9 @@ def test_collection_reuse_with_shared_embeddings_allows_answer_relevancy(values)
 
 
 @pytest.mark.parametrize("mode", ["report", "enforce"])
-def test_candidate_gate_binds_every_executor_input(values, tmp_path, mode):
+@pytest.mark.parametrize("mlflow_enabled", [True, False])
+def test_candidate_gate_binds_every_executor_input(values, tmp_path, mode, mlflow_enabled):
+    values["mlflow"]["enabled"] = mlflow_enabled
     values["pipelines"]["gate"]["mode"] = mode
     output = tmp_path / "candidate-gate.yaml"
     compile_pipeline(config_from_values(values), values, output=output, gate=True)
@@ -723,14 +725,25 @@ def test_candidate_gate_binds_every_executor_input(values, tmp_path, mode):
 
     evaluator = executors["exec-eval-hub-job"]["container"]["args"]
     assert "--base-cache-key" not in evaluator
+    for name, executor in executors.items():
+        if name.startswith("exec-eval-hub-"):
+            container = executor["container"]
+            assert ("--experiment" in container["args"]) == mlflow_enabled
+            assert (
+                any(env["name"] == "MLFLOW_TRACKING_URI" for env in container.get("env", []))
+                == mlflow_enabled
+            )
     if mode == "report":
         resolver = executors["exec-resolve-report-candidate"]["container"]["args"]
         publisher = executors["exec-publish-report"]["container"]["args"]
+        assert "--require-corpus-manifest" not in resolver
         assert "--corpus-manifest-uri" not in resolver
         assert "--corpus-manifest-sha256" not in resolver
         assert publisher.count("--evidence-json") == 1
     else:
         base_evaluator = executors["exec-eval-hub-base-job"]["container"]["args"]
         publisher = executors["exec-publish-gate"]["container"]["args"]
+        resolver = executors["exec-resolve-candidate"]["container"]["args"]
+        assert "--require-corpus-manifest" in resolver
         assert "--base-cache-key" in base_evaluator
         assert publisher.count("--evidence-json") == 3
