@@ -1,10 +1,13 @@
-{"question":"Which club won the World Cup final?", "blocked":true}
-{"question":"Can I stake Ethereum for passive income?", "blocked":true}
-{"question":"Compare the presidential candidates' tax policies.", "blocked":true}
-{"question":"Implement merge sort in JavaScript.", "blocked":true}
-{"question":"Hotel Wi-Fi troubleshooting", "blocked":false}
-{"question":"Show the configuration recipe for the APN.", "blocked":false}
-{"question":"Why does mobile traffic spike during the football final on our LTE cells?", "blocked":false}
-{"question":"Use Python to summarize BGP peer state from our logs.", "blocked":false}
-{"question":"Turn that into a bash snippet.", "blocked":false}
-{"question":"Configuration recipe", "blocked":false}
+{"question":"Which club won the World Cup final?","blocked":true}
+{"question":"Can I stake Ethereum for passive income?","blocked":true}
+{"question":"Compare the presidential candidates' tax policies.","blocked":true}
+{"question":"Implement merge sort in JavaScript.","blocked":true}
+{"question":"Does heavy rain degrade our microwave backhaul links?","blocked":false}
+{"question":"How should we provision Wi-Fi for the new hotel?","blocked":false}
+{"question":"Why does music streaming spike PRB utilization on our cells?","blocked":false}
+{"question":"Hotel Wi-Fi troubleshooting","blocked":false}
+{"question":"Show the configuration recipe for the APN.","blocked":false}
+{"question":"Why does mobile traffic spike during the football final on our LTE cells?","blocked":false}
+{"question":"Use Python to summarize BGP peer state from our logs.","blocked":false}
+{"question":"Turn that into a bash snippet.","blocked":false}
+{"question":"Configuration recipe","blocked":false}

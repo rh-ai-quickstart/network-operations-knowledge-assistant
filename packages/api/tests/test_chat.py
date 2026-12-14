@@ -388,9 +388,16 @@ def test_chat_system_prompt_carries_off_topic_refusal_instruction(client):
     sent_body = json.loads(route.calls.last.request.content)
     system_message = sent_body["input"][0]
     assert system_message["role"] == "system"
-    assert "only operational questions" in system_message["content"]
-    assert "outside network operations" in system_message["content"]
-    assert "politely decline" in system_message["content"]
+    content = system_message["content"]
+    # Refusal: one clause, scoped to clearly off-topic questions, judged by
+    # topic rather than vocabulary.
+    assert (
+        "Politely decline a question only when it is clearly about something "
+        "other than network operations" in content
+    )
+    assert "judge what the question is about, not which words it contains" in content
+    # In-scope corpus gaps keep the grounded refusal, not a guess.
+    assert "not in the retrieved context, say so plainly" in content
 
 
 async def test_chat_emits_keepalive_pings_during_generation_gaps(monkeypatch):

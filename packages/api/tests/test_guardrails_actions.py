@@ -101,6 +101,13 @@ OFF_TOPIC_CASES = [
     ("Why does packet loss increase when subscribers stream a movie?", False),
     ("How do I isolate a tenant's traffic after a BGP route leak?", False),
     ("We're seeing packet loss around dinner time. What should we check?", False),
+    # Off-topic vocabulary inside a network question stays in scope. The
+    # hotel row exercises the NOC-term exemption (wi-fi outranks the
+    # travel marker); rain and music are not subject markers at all, and
+    # the music row pins against adding music as a bare marker later.
+    ("Does heavy rain degrade our microwave backhaul links?", False),
+    ("How should we provision Wi-Fi for the new hotel?", False),
+    ("Why does music streaming spike PRB utilization on our cells?", False),
 ]
 
 
