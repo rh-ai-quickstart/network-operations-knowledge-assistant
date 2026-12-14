@@ -338,45 +338,26 @@ make up
 
 On OpenShift, `make up` reconciles the Helm release and seeds and verifies the corpus. In training mode it compiles the pipeline from resolved deployment values, submits the matching version to Data Science Pipelines, and monitors the run. It verifies the run-scoped `gate.json` and `promotion.json` receipts and the staged checkpoint before activating the GPU predictor. Failed comparisons stop promotion. After correcting a failed attempt, run `make up RETRY_FAILED=1` to retry it. The command prints the chatbot URL after readiness and chat verification.
 
-### Fine-tuning pipeline (Data Science Pipelines)
+### Fine-tuning pipelines
 
-`make pipelines-compile` resolves the same `.env` values as `make up`
-and writes `artifacts/pipeline-manifest.yaml` for inspection. To refresh
-the committed default-profile artifact, run
-`make pipelines-compile PIPELINE_COMPILE_DEFAULTS=1`.
+Set `SERVING_DEVICE=gpu` and `RUN_FINETUNE_PIPELINE=true` in `.env`. The cluster needs Data Science Pipelines, Kubeflow Trainer v2, an Eval Hub tenant, and MLflow. Set `EVAL_HUB_URL`, `EVAL_HUB_NAMESPACE`, and `EVAL_HUB_PROVIDER_ID` for the tenant that runs the benchmark jobs.
 
-For a standalone pipeline deployment, set `SERVING_DEVICE=gpu` in `.env`,
-then explicitly compile into the local chart before deploying:
+Build and push the `noka-evals` image. Register the digest-pinned image in Eval Hub with a token that can manage providers in the selected tenant. Use the returned provider ID in `.env`.
 
 ```bash
-make pipelines-compile PIPELINE_OUTPUT=chart/files/pipeline-manifest.yaml
-make deploy SERVING_DEVICE=gpu \
-  HELM_SET="--set pipelines.enabled=true --set osft.enabled=true --set osft.trainJob.enabled=false"
-make pipeline-run PIPELINE_PARAMS="--param epochs=5"
+EVAL_HUB_TOKEN="$(oc whoami -t)" uv run --package noka-evals --group evalhub \
+  python -m evals.evalhub_jobs --url "$EVAL_HUB_URL" --tenant "$EVAL_HUB_NAMESPACE" \
+  register --image "$NOKA_EVALS_IMAGE_DIGEST_REF"
 ```
 
-This path requires the Data Science Pipelines operator and installs the
-DSPA, Pipeline, PipelineVersion and run-pod RBAC.
+Run `make up` to start both pipelines. `noka-fine-tuning` generates or reuses SDG data, trains the OSFT checkpoint, verifies the manifest, and writes `candidate.json`. `noka-candidate-gate` accepts that checkpoint URI and runs the benchmark independently.
 
-The TrainJob uses Kubeflow Trainer v2 to launch Red Hat Training Hub across GPUs. Set `osft.numNodes`, `osft.resources`, and `osft.tolerations` for your cluster. The sequence length and per-GPU token budget both default to 1024. See the [trainer guide](packages/osft-trainer/README.md) for the estimated GPT-OSS 20B memory budget and configuration.
+- **Quickstart demo**. Set `PIPELINE_GATE_MODE=report` to score the candidate on five randomly sampled TeleQnA questions. `make up` prints the score, whether it met the demo target, and the checkpoint URI. The target defaults to two correct answers. Set `PIPELINE_DEMO_MIN_CORRECT` in `.env` or `pipelines.gate.demoMinCorrect` in Helm values to choose an integer from 0 to 5. To activate it manually in the same release, set `RUN_FINETUNE_PIPELINE=false` and `SERVING_CHECKPOINT_URI` to the reported URI in `.env`, then run `make up`.
+- **Gated retraining**. Set `PIPELINE_GATE_MODE=enforce` to compare the pinned base model, OSFT, and OSFT with RAG on the same seeded random sample of five TeleQnA questions. The RAG configuration must answer at least four correctly to meet the 70% floor. Both candidate configurations must match or exceed the base score. A passing run writes `gate.json`, stages and verifies the checkpoint, registers it in MLflow, and writes `promotion.json`. The base score is reused when the base revision and benchmark configuration match.
 
-#### Run one development epoch
+Use `make up RETRY_FAILED=1` to retry a failed leg. The trainer keeps the OSFT hyperparameters configured in the chart. For a standalone training run, pass per-run overrides through `make pipeline-run PIPELINE_LEG=train PIPELINE_PARAMS="--param epochs=1 --param dataset-s3-key=sdg/sdg_output.jsonl"`. To evaluate an existing checkpoint, run the gate leg with `--param checkpoint-uri=<s3-uri>` and, in enforce mode, the pinned corpus manifest URI and SHA-256.
 
-With the updated bootstrap image and pipeline version deployed, select an existing SDG JSONL key in the configured S4 bucket:
-
-```bash
-make pipeline-run PIPELINE_PARAMS="--param epochs=1 --param dataset-s3-key=sdg/sdg_output.jsonl"
-```
-
-The CPU dataset step validates the rows and logs the source URI and SHA-256 snapshot URI before the trainer is created. Development runs produce a run-scoped raw checkpoint and skip evaluation and promotion. Leave `dataset_s3_key` empty to run the full pipeline.
-
-The per-run hyperparameters include epochs, effective batch size, learning rate, and unfreeze ratio. A full run compares the pinned base model without retrieval, the OSFT candidate without retrieval, and the same candidate with an isolated RAG stack built from the frozen corpus. Judge checks cover correctness, off-topic refusal, and contrast questions across all three legs. Telecom-QA and ORANBench multiple-choice checks compare the base and OSFT-only legs. RAGAS measures the OSFT + RAG leg.
-
-The gate requires a four-percentage-point correctness improvement at each step, no regression on refusal or contrast, and no regression on either multiple-choice benchmark. It also enforces correctness of at least 0.75 for both candidate legs, off-topic refusal of at least 0.90 for OSFT + RAG, RAGAS faithfulness of at least 0.70, and a composite score of at least 0.70.
-
-The RAGAS metric set has no floors of its own beyond faithfulness — by design. `answer_relevancy`, `context_precision`, `context_recall`, and `faithfulness` feed a RAGAS mean, which is averaged with the multiple-choice mean to form the composite (`comparison_gate.py`), so a weak metric drags the composite rather than failing a named check. Likewise the per-step contrast/status-quo delta floors are intentionally 0 for every judge metric except correctness (+4pp): only correctness must strictly improve at each step. Missing or inconsistent evidence fails the gate. A passing run stages the checkpoint under `models/` and publishes run-scoped receipts. It registers the checkpoint when MLflow is enabled, which automatic activation requires. The pipeline cleans up the temporary evaluation endpoints through its exit handler. The static chart TrainJob remains available for manual training when pipelines are disabled.
-
-**Evaluation quality profile.** `EVAL_QUALITY_PROFILE` in `.env` selects the gate's rubric version. `strict` (default, rubric `noka-three-way-v1`) applies the hard thresholds above, including the improvement checks. `demo` (rubric `noka-three-way-demo-v2`) is for small-model smoke tests only: the improvement checks become advisory (recorded in the report, not gating) and the absolute floors drop — OSFT correctness 0.05, OSFT + RAG correctness 0.30, refusal 0.15, faithfulness 0.30, composite 0.45. A checkpoint promoted under `demo` is smoke-verified, not quality-verified.
+`make pipelines-compile` resolves the deployment profile from `.env`. `make pipelines-compile PIPELINE_COMPILE_DEFAULTS=1` refreshes the default chart artifacts. The standalone chart TrainJob is available when pipelines are disabled. `make evals-in-cluster` runs the nightly quality checks.
 
 #### Serve the promoted checkpoint
 
@@ -442,7 +423,6 @@ User-facing configuration lives in `.env` (see `.env.example`). The Makefile loa
 | `MODEL_PATH` / `MODEL_URL` | llama-server | GGUF location on the shared volume, or download URL when absent |
 | `CTX_SIZE` / `PORT` | llama-server | Context window (default 8192) and listen port |
 | `EVAL_MODEL_API_URL` / `EVAL_MODEL_NAME` | evals | OpenAI-compatible endpoint of the model under evaluation |
-| `EVAL_QUALITY_PROFILE` | evals/pipeline | Gate rubric: `strict` (default, `noka-three-way-v1` — hard improvement checks and the full thresholds) or `demo` (`noka-three-way-demo-v2` — advisory improvement checks and relaxed floors, small-model smoke tests only) |
 
 ### Security notes
 

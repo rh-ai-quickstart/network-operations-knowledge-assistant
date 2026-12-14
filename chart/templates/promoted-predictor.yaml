@@ -16,6 +16,12 @@
 {{- fail "serving.promotedCheckpointUri requires the matching llm-service model entry to have enabled=false" }}
 {{- end }}
 {{- $prefix := printf "s3://[^/]+/models/%s/osft/[^/]+$" (regexQuoteMeta $root.Values.serving.modelId) }}
+{{- if $root.Values.serving.rawCheckpoint }}
+{{- if not $digest }}
+{{- fail "manual candidate activation requires a verified checkpoint manifest digest" }}
+{{- end }}
+{{- $prefix = printf "s3://[^/]+/%s/%s/[^/]+$" (regexQuoteMeta $root.Values.osft.checkpointS3Prefix) (regexQuoteMeta (replace "/" "_" $root.Values.serving.modelId)) }}
+{{- end }}
 {{- if not (regexMatch (printf "^%s" $prefix) .) }}
 {{- fail "serving.promotedCheckpointUri must identify a promoted checkpoint under models/<serving.modelId>/osft/" }}
 {{- end }}

@@ -19,6 +19,7 @@ evals-score = "evals.score:main"
 evals-mlflow-log = "evals.mlflow_log:main"
 
 [dependency-groups]
+evalhub = ["eval-hub-sdk[adapter,client]>=1.1.1,<2"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.11",

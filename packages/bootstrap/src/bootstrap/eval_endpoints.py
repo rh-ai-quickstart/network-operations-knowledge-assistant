@@ -292,7 +292,15 @@ def _up_predictor(
     if phase == "candidate":
         peers += [{"app": run.name(role)} for role in ("ogx", "bff")]
     manifests = [
-        network_policy(svc_name, labels, selector, VLLM_PORT, peers),
+        network_policy(
+            svc_name,
+            labels,
+            selector,
+            VLLM_PORT,
+            peers,
+            eval_hub_namespace=args.eval_hub_namespace,
+            eval_hub_provider_id=args.eval_hub_provider_id,
+        ),
         service(svc_name, labels, selector, HTTP_PORT, VLLM_PORT),
         predictor_manifest(run, phase, inputs, candidate, _predictor_profile(args, phase)),
     ]
@@ -300,7 +308,9 @@ def _up_predictor(
     _wait(lambda: _predictor_ready(client, run, phase, inputs["base_model"]), deadline, phase)
 
 
-def _rag_network(run: EvalRun, role: str, port: int) -> list[dict]:
+def _rag_network(
+    run: EvalRun, role: str, port: int, eval_hub_namespace: str = "", eval_hub_provider_id: str = ""
+) -> list[dict]:
     peers = {
         "db": [{"app": run.name("ogx")}],
         "ogx": [{"app": run.name("bff")}, {RUNNER_LABEL: run.run_id}],
@@ -310,7 +320,15 @@ def _rag_network(run: EvalRun, role: str, port: int) -> list[dict]:
     selector = {"app": name}
     labels = run.labels("candidate")
     return [
-        network_policy(name, labels, selector, port, peers[role]),
+        network_policy(
+            name,
+            labels,
+            selector,
+            port,
+            peers[role],
+            eval_hub_namespace=eval_hub_namespace if role == "bff" else "",
+            eval_hub_provider_id=eval_hub_provider_id,
+        ),
         service(name, labels, selector, port, port),
     ]
 
@@ -458,7 +476,9 @@ def _up_rag(
     profile = _rag_profile(args, inputs)
     manifests = _rag_config(client, run, args.ogx_config_map)
     for role, port in RAG_ROLES.items():
-        manifests.extend(_rag_network(run, role, port))
+        manifests.extend(
+            _rag_network(run, role, port, args.eval_hub_namespace, args.eval_hub_provider_id)
+        )
     manifests.append(database_deployment(run, profile))
     _create_all(client, manifests, run, "candidate")
     _wait(lambda: _owned_deployment_ready(client, run, "db"), deadline, "eval database")
@@ -570,6 +590,8 @@ def _parser() -> argparse.ArgumentParser:
         choices=(*PREDICTOR_ROLES, CANDIDATE_PREDICTOR_PHASE, "trainer", "all"),
     )
     up.add_argument("--phase", required=True, choices=(*PREDICTOR_ROLES, "rag"))
+    up.add_argument("--eval-hub-namespace", default="")
+    up.add_argument("--eval-hub-provider-id", default="")
     up.add_argument("--inputs", required=True)
     up.add_argument("--output", required=True)
     up.add_argument("--candidate")

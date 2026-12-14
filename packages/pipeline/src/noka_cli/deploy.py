@@ -6,11 +6,21 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import URLError
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
+from common.checkpoint_manifest import SHA256_PATTERN
 from common.evaluation_policy import RUBRICS, STRICT_RUBRIC
 from common.k8s import evaluation_predictor_name
+from common.telecom_gate import (
+    DEFAULT_DEMO_MIN_CORRECT,
+    SAMPLE_COUNT,
+    gate_status,
+    validate_admission,
+)
+from common.telecom_gate import POLICY as TELECOM_POLICY
+from noka_pipeline.compile import GATE_MANIFEST, TRAIN_MANIFEST
 from noka_pipeline.up_pipeline import (
     CompiledPipeline,
     Pipeline,
@@ -32,7 +42,7 @@ from .checks import (
     wait_predictor,
 )
 from .cluster import Cluster, UpError, healthy, request, wait_for
-from .config import PGVECTOR_SECRET, Config, new_secret
+from .config import PGVECTOR_SECRET, Config, new_secret, raw_checkpoint_prefix
 from .release import Release, digest, job_name
 from .state import ReleaseState, release_lock
 from .storage import SEED_DATASET_KEY, Storage, corpus_digest, open_storage, secret_value
@@ -72,6 +82,7 @@ def phase_values(
     serving = phase["serving"]
     serving["promotedManifestSha256"] = manifest_sha256 if checkpoint else ""
     serving["holdChatbot"] = hold
+    serving["rawCheckpoint"] = bool(checkpoint and _is_raw_checkpoint(values, checkpoint))
     serving["promotedCheckpointUri"] = checkpoint
     phase["sdg"]["teacher"]["enabled"] = teacher
     if serving["device"] == "gpu" and checkpoint:
@@ -81,7 +92,7 @@ def phase_values(
 
 
 def compile_deployment(
-    config: Config, output: Path, *, require_promotion: bool
+    config: Config, output: Path, *, require_promotion: bool, leg: str = ""
 ) -> CompiledPipeline:
     return compile_for_up(
         config.values,
@@ -89,6 +100,7 @@ def compile_deployment(
         namespace=config.namespace,
         release=config.release,
         require_promotion=require_promotion,
+        **({"leg": leg} if leg else {}),
     )
 
 
@@ -192,6 +204,7 @@ class Activation:
     checkpoint: str
     training_digest: str = ""
     manifest_sha256: str = ""
+    report_score: float | None = None
 
 
 class Orchestrator:
@@ -201,15 +214,14 @@ class Orchestrator:
         self.release = release
         self.retry_failed = retry_failed
         self.compiled: CompiledPipeline | None = None
+        self.compiled_gate: CompiledPipeline | None = None
         self.legacy_secrets: dict[str, dict] = {}
         self.chart_digest = ""
 
     def prepare(self) -> None:
         preflight(self.cluster, self.config)
         if self.config.run_finetune:
-            output = self.release.chart / "files" / "pipeline-manifest.yaml"
-            self.compiled = compile_deployment(self.config, output, require_promotion=True)
-            self.config.values["orchestration"]["pipelineDigest"] = self.compiled.digest
+            self._compile_pipelines()
         self.chart_digest = digest(
             {
                 path.relative_to(self.release.chart).as_posix(): hashlib.sha256(
@@ -219,7 +231,30 @@ class Orchestrator:
                 if path.is_file()
             }
         )
-        self.release.render(phase_values(self.config.values, self.config.checkpoint_uri, hold=True))
+        checkpoint = self.config.checkpoint_uri
+        if checkpoint and _is_raw_checkpoint(self.config.values, checkpoint):
+            checkpoint = ""
+        self.release.render(phase_values(self.config.values, checkpoint, hold=True))
+
+    def _compile_pipelines(self) -> None:
+        files = self.release.chart / "files"
+        gate = self.config.values["pipelines"].get("gate") or {}
+        if gate.get("url"):
+            self.compiled = compile_deployment(
+                self.config, files / TRAIN_MANIFEST, require_promotion=False, leg="train"
+            )
+            self.compiled_gate = compile_deployment(
+                self.config,
+                files / GATE_MANIFEST,
+                require_promotion=gate["mode"] == "enforce",
+                leg="gate",
+            )
+            self.config.values["orchestration"]["gateDigest"] = self.compiled_gate.digest
+        else:
+            self.compiled = compile_deployment(
+                self.config, files / "pipeline-manifest.yaml", require_promotion=True
+            )
+        self.config.values["orchestration"]["pipelineDigest"] = self.compiled.digest
 
     def check(self) -> None:
         self.prepare()
@@ -265,6 +300,13 @@ class Orchestrator:
                 )
         self.legacy_secrets = prepare_secrets(self.cluster, self.config, installed=bool(status))
         selected = self._reconcile_training(state, chosen, identity, training_config)
+        if selected.report_score is not None:
+            gate = self.config.values["pipelines"]["gate"]
+            return report_message(
+                selected.checkpoint,
+                selected.report_score,
+                gate.get("demoMinCorrect", DEFAULT_DEMO_MIN_CORRECT),
+            )
         return self._activate(state, selected, previous)
 
     def _reconcile_training(
@@ -280,10 +322,19 @@ class Orchestrator:
             with self._storage() as storage:
                 if self.config.corpus_custom_dir and not self.config.corpus_manifest_uri:
                     storage.upload_corpus(self.config.corpus_custom_dir)
-                training = digest([training_config, _run_params(self.config, storage)])
+                if self.compiled_gate:
+                    _, _, _, training = self._split_inputs(storage, training_config)
+                else:
+                    training = digest([training_config, _run_params(self.config, storage)])
             if state.values.get("verified_training_digest") != training:
                 pending = self._pending_activation(state, training)
                 return pending or self._train(state, chosen, identity, training_config)
+            if self.compiled_gate and self.config.values["pipelines"]["gate"]["mode"] == "report":
+                return Activation(
+                    state.values["report_checkpoint"],
+                    training,
+                    report_score=state.values["report_accuracy"],
+                )
         previous = state.values.get("verified_checkpoint", "") if self.config.mode == "gpu" else ""
         baseline = phase_values(
             self.config.values,
@@ -356,6 +407,8 @@ class Orchestrator:
     def _training_identity(self, seed: str, *, legacy: bool = False) -> str:
         if self.compiled is None:
             return ""
+        if self.compiled_gate:
+            return digest([self.compiled.digest, self.config.dataset_s3_key])
         inputs = [
             self.compiled.digest,
             seed,
@@ -418,7 +471,10 @@ class Orchestrator:
     ) -> Activation:
         previous = int(state.values.get("verified_revision", 0))
         if not attempt_in_progress(state):
-            state.save(teacher_released=False)
+            retry_gate = self.compiled_gate and (
+                state.values.get("candidate_training_config") == training_config
+            )
+            state.save(teacher_released=bool(retry_gate))
         values = self._training_phase(state, chosen)
         try:
             self._seed(values, identity)
@@ -439,6 +495,18 @@ class Orchestrator:
             if previous and not retained:
                 self._restore(previous, chosen)
             raise
+        if activation.report_score is not None:
+            state.save(
+                verified_training_digest=activation.training_digest,
+                report_checkpoint=activation.checkpoint,
+                report_accuracy=activation.report_score,
+                report_manifest_sha256=activation.manifest_sha256,
+                attempt="",
+                run_id="",
+                version_id="",
+                failure="",
+            )
+            return activation
         state.save(
             training_digest=activation.training_digest,
             pending_checkpoint=activation.checkpoint,
@@ -489,6 +557,8 @@ class Orchestrator:
         self, state: ReleaseState, storage: Storage, training_config: str
     ) -> Activation:
         pipeline = self._pipeline(storage)
+        if self.compiled_gate:
+            return self._run_split_pipeline(pipeline, state, storage, training_config)
         version = wait_for(
             "exact registered pipeline version",
             lambda: pipeline.find_version(self.compiled),
@@ -520,6 +590,130 @@ class Orchestrator:
             ) from error
         return Activation(uri, state.values["training_digest"], sha)
 
+    def _split_inputs(self, storage: Storage, training_config: str) -> tuple:
+        dataset = (
+            storage.freeze_dataset(self.config.dataset_s3_key) if self.config.dataset_s3_key else ""
+        )
+        train_params = {"dataset_s3_key": dataset}
+        if self.config.values["sdg"]["teacher"]["enabled"]:
+            train_params["wait_for_teacher_release"] = True
+        gate_params = {}
+        if self.config.values["pipelines"]["gate"]["mode"] == "enforce":
+            uri = self.config.corpus_manifest_uri
+            sha = self.config.corpus_manifest_sha256
+            if not uri:
+                uri, sha = storage.corpus_manifest()
+            gate_params.update(corpus_manifest_uri=uri, corpus_manifest_sha256=sha)
+        train_digest = digest([training_config, train_params])
+        activation_digest = digest([train_digest, self.compiled_gate.digest, gate_params])
+        return train_params, gate_params, train_digest, activation_digest
+
+    def _run_split_pipeline(self, pipeline, state, storage, training_config) -> Activation:
+        train, gate, train_digest, activation_digest = self._split_inputs(storage, training_config)
+        if attempt_in_progress(state) and state.values.get("training_digest") != activation_digest:
+            raise UpError("The active split pipeline uses different inputs.")
+        candidate_run = state.values.get("candidate_run")
+        if not candidate_run or state.values.get("candidate_train_digest") != train_digest:
+            candidate_run = self._run_leg(
+                pipeline,
+                state,
+                storage,
+                training_config,
+                self.compiled,
+                train,
+                activation_digest,
+            )
+            candidate = self._read_candidate(pipeline, storage, candidate_run)
+            state.save(
+                candidate_run=candidate_run,
+                candidate_train_digest=train_digest,
+                candidate_training_config=training_config,
+                run_id="",
+                attempt="",
+                version_id="",
+                teacher_released=True,
+            )
+        else:
+            candidate = self._read_candidate(pipeline, storage, candidate_run)
+        gate["checkpoint_uri"] = candidate["raw_uri"]
+        gate_run = self._run_leg(
+            pipeline,
+            state,
+            storage,
+            training_config,
+            self.compiled_gate,
+            gate,
+            activation_digest,
+        )
+        return self._gate_activation(pipeline, storage, candidate, gate_run, activation_digest)
+
+    def _run_leg(self, pipeline, state, storage, training_config, compiled, params, activation_id):
+        version = wait_for(
+            f"registered {compiled.pipeline_name} version",
+            lambda: pipeline.find_version(compiled),
+            INFRA_TIMEOUT,
+        )
+        run_id = self._get_or_submit(
+            pipeline,
+            version,
+            state,
+            storage,
+            training_config,
+            params=params,
+            activation_digest=activation_id,
+            disable_native_mlflow=compiled is self.compiled_gate,
+        )
+        stop = self._observe_run(pipeline, storage, state, run_id, version)
+        _wait_for_run_release(self.cluster, run_id)
+        if stop != "succeeded":
+            raise RunFailed(_failure_message(pipeline, run_id, stop))
+        return run_id
+
+    def _read_candidate(self, pipeline, storage, run_id) -> dict:
+        receipt = pipeline.read_record(run_id, "candidate.json") or {}
+        sha = receipt.get("manifest_sha256", "")
+        model = self.config.values["serving"]["modelId"]
+        if receipt.get("base_model") != model or not SHA256_PATTERN.fullmatch(sha):
+            raise RunFailed(f"KFP run {run_id} did not publish a usable candidate.")
+        uri = receipt["raw_uri"]
+        _check_staged_manifest(storage, uri, sha)
+        return receipt
+
+    def _gate_activation(self, pipeline, storage, candidate, gate_run, activation_id) -> Activation:
+        gate_payload = pipeline.read_record_bytes(gate_run, "gate.json")
+        if not gate_payload:
+            raise RunFailed(f"KFP run {gate_run} did not publish an evaluation receipt.")
+        gate = parse_record(gate_run, gate_payload)
+        candidate = {**candidate, "run_id": gate_run}
+        mode = self.config.values["pipelines"]["gate"]["mode"]
+        if mode == "report":
+            if (
+                gate["policy"] != TELECOM_POLICY
+                or gate["mode"] != mode
+                or gate["status"] != mode
+                or gate_status(gate["scores"], mode) != mode
+                or any(gate[name] != candidate[name] for name in ("raw_uri", "manifest_sha256"))
+            ):
+                raise RunFailed(f"KFP run {gate_run} published an inconsistent report.")
+            return Activation(
+                candidate["raw_uri"],
+                activation_id,
+                candidate["manifest_sha256"],
+                gate["scores"]["candidate"]["accuracy"],
+            )
+        try:
+            model = self.config.values["serving"]["modelId"]
+            validate_admission(gate, candidate, gate_run, candidate["raw_uri"], model)
+            receipt = pipeline.read_record(gate_run, "promotion.json") or {}
+            uri, sha = _validate_telecom_promotion(
+                storage, gate_run, model, receipt, gate, gate_payload
+            )
+        except (ValueError, KeyError, UpError, PipelineError, BotoCoreError, ClientError) as error:
+            raise RunFailed(
+                f"KFP run {gate_run} completed without usable promotion evidence."
+            ) from error
+        return Activation(uri, activation_id, sha)
+
     def _pipeline(self, storage: Storage) -> Pipeline:
         dspa = self.config.values["pipelines"]["name"]
         route_name = f"ds-pipeline-{dspa}"
@@ -546,6 +740,10 @@ class Orchestrator:
         state: ReleaseState,
         storage: Storage,
         training_config: str,
+        *,
+        params: dict | None = None,
+        activation_digest: str = "",
+        disable_native_mlflow: bool = False,
     ) -> str:
         if attempt_in_progress(state):
             if state.values.get("version_id") != version.version_id:
@@ -560,20 +758,22 @@ class Orchestrator:
             state.save(run_id=run_id)
             return run_id
         self.cluster.check_write()
-        params = _run_params(self.config, storage)
+        params = _run_params(self.config, storage) if params is None else params
         attempt = f"{self.config.release[:30]}-{uuid4().hex[:20]}"
         state.save(
             attempt=attempt,
             run_id="",
-            training_digest=digest([training_config, params]),
+            training_digest=activation_digest or digest([training_config, params]),
             training_config_digest=training_config,
             version_id=version.version_id,
             failure="",
             pending_checkpoint="",
-            teacher_released=False,
+            teacher_released=bool(activation_digest and "checkpoint_uri" in params),
         )
         self.cluster.check_write()
-        run_id = pipeline.submit(attempt, version, params)
+        run_id = pipeline.submit(
+            attempt, version, params, disable_native_mlflow=disable_native_mlflow
+        )
         state.save(run_id=run_id)
         return run_id
 
@@ -586,7 +786,9 @@ class Orchestrator:
         version: PipelineVersion,
     ) -> str:
         previous = None
-        teacher = self.config.values["sdg"]["teacher"]["enabled"]
+        teacher = self.config.values["sdg"]["teacher"]["enabled"] and not state.values.get(
+            "teacher_released"
+        )
         timeouts = self.config.values["pipelines"]["timeouts"]
 
         def probe():
@@ -654,7 +856,19 @@ class Orchestrator:
         manifest_sha256 = activation.manifest_sha256 or _verified_manifest(state, checkpoint)
         if checkpoint:
             with self._storage() as storage:
-                storage.check_checkpoint(checkpoint, self.config.values["serving"]["modelId"])
+                model = self.config.values["serving"]["modelId"]
+                if _is_raw_checkpoint(self.config.values, checkpoint):
+                    if checkpoint == state.values.get("report_checkpoint"):
+                        manifest_sha256 = state.values.get("report_manifest_sha256", "")
+                    if not manifest_sha256:
+                        raise UpError(
+                            "A manual candidate activation requires its verified report receipt."
+                        )
+                    storage.check_checkpoint(
+                        checkpoint, model, raw_prefix=raw_checkpoint_prefix(self.config.values)
+                    )
+                else:
+                    storage.check_checkpoint(checkpoint, model)
                 if manifest_sha256:
                     _check_staged_manifest(storage, checkpoint, manifest_sha256)
         desired = phase_values(
@@ -835,6 +1049,42 @@ def _validate_promotion(
         raise UpError("Promotion URI is not bound to the submitted run.")
     _check_staged_manifest(storage, uri, candidate)
     return uri, candidate
+
+
+def _validate_telecom_promotion(
+    storage, run_id, model, receipt, gate, gate_bytes
+) -> tuple[str, str]:
+    registry = receipt.get("registry") or {}
+    sha = receipt.get("candidate_manifest_sha256")
+    uri = receipt.get("promoted_checkpoint_uri")
+    if not (
+        sha
+        and sha == gate["manifest_sha256"]
+        and hashlib.sha256(gate_bytes).hexdigest() == receipt.get("gate_sha256")
+        and receipt.get("base_model") == gate["base_model"] == model
+        and receipt.get("base_revision") == gate["base_revision"]
+        and registry.get("required") is True
+        and registry.get("version")
+        and uri
+    ):
+        raise UpError("The Telecom QA promotion receipt does not match the gate.")
+    if storage.check_checkpoint(uri, model) != f"pipeline-{run_id}":
+        raise UpError("Promotion URI is not bound to the evaluation run.")
+    _check_staged_manifest(storage, uri, sha)
+    return uri, sha
+
+
+def _is_raw_checkpoint(values: dict, uri: str) -> bool:
+    return urlsplit(uri).path.startswith("/" + raw_checkpoint_prefix(values))
+
+
+def report_message(uri: str, accuracy: float, minimum: int) -> str:
+    outcome = "met" if accuracy >= minimum / SAMPLE_COUNT else "missed"
+    return (
+        f"Telecom QA accuracy {accuracy:.2%}. Demo target of {minimum}/{SAMPLE_COUNT} {outcome}. "
+        f"For manual activation, set "
+        f"SERVING_CHECKPOINT_URI={uri} and RUN_FINETUNE_PIPELINE=false in .env, then run make up."
+    )
 
 
 def _check_staged_manifest(storage: Storage, uri: str, expected: str) -> None:

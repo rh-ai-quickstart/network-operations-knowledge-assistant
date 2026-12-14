@@ -5,6 +5,8 @@ import json
 from dataclasses import dataclass
 
 from common.evaluation_policy import RAGAS_METRICS
+from common.s4 import PIPELINE_RECEIPT_PREFIX, PIPELINE_RECEIPT_PREFIX_ENV
+from common.telecom_gate import DEFAULT_DEMO_MIN_CORRECT
 from kfp import dsl
 from kfp.kubernetes import (
     add_toleration,
@@ -122,6 +124,12 @@ class PipelineConfig:
     mlflow_tracking_uri: str
     mlflow_workspace: str
     mlflow_experiment: str
+    eval_hub_url: str = ""
+    eval_hub_namespace: str = ""
+    eval_hub_provider_id: str = ""
+    gate_mode: str = "enforce"
+    demo_min_correct: int = DEFAULT_DEMO_MIN_CORRECT
+    gate_experiment: str = "noka-candidate-gate"
     teacher_key_secret: str = ""
     embedding_model: str = ""
     sdg_max_completions: int = 0
@@ -242,7 +250,7 @@ def _hf_token(task: dsl.PipelineTask, config: PipelineConfig) -> None:
         )
 
 
-def build_fine_tuning_pipeline(config: PipelineConfig):
+def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = False):
     """Factory: the @dsl.pipeline for one compiled configuration.
 
     ContainerSpec images must be definition-time literals, so the
@@ -327,7 +335,124 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             ],
         )
 
+    @dsl.container_component
+    def stage_candidate(checkpoint_uri: dsl.OutputPath(str), receipt: dsl.Output[dsl.Artifact]):
+        return dsl.ContainerSpec(
+            image=images.bootstrap,
+            command=["python", "-m", "bootstrap", "eval-checkpoint", "resolve"],
+            args=[
+                "--uri",
+                config.checkpoint_s3_uri(),
+                "--run-id",
+                RUN_ID,
+                "--base-model",
+                config.base_model,
+                "--base-revision",
+                config.base_revision,
+                "--uri-output",
+                checkpoint_uri,
+                "--publish",
+                "--output",
+                receipt.path,
+            ],
+        )
+
     evaluation = evaluation_components(config)
+
+    def launch_training(
+        sdg_task,
+        wait_for_teacher_release,
+        epochs,
+        effective_batch_size,
+        learning_rate,
+        unfreeze_rank_ratio,
+    ):
+        # Stable dev tag is re-pushed on rebuilds; without Always a node
+        # that cached the older build runs stale code.
+        set_image_pull_policy(sdg_task, "Always")
+        apply_executor_tolerations(sdg_task, config.executor_tolerations)
+        sdg_task.set_env_variable("VLLM_API_BASE", config.teacher_url)
+        sdg_task.set_env_variable("TEACHER_MODEL", config.teacher_model)
+        if config.teacher_key_secret:
+            use_secret_as_env(
+                sdg_task,
+                secret_name=config.teacher_key_secret,
+                secret_key_to_env={"TEACHER_API_KEY": "TEACHER_API_KEY"},
+            )
+        sdg_task.set_env_variable("SDG_WAIT_SECONDS", config.sdg_wait_seconds)
+        if config.teacher_context_tokens:
+            sdg_task.set_env_variable(
+                "SDG_TEACHER_CONTEXT_TOKENS", str(config.teacher_context_tokens)
+            )
+        if config.teacher_token_budget:
+            sdg_task.set_env_variable("SDG_TEACHER_TOKEN_BUDGET", str(config.teacher_token_budget))
+        if config.compact_teacher:
+            sdg_task.set_env_variable("SDG_COMPACT_TEACHER", "true")
+            for name, value in config.compact_teacher_options.items():
+                sdg_task.set_env_variable(name, value)
+        # Use the same QA tool-conversation setting as the static chart Job.
+        sdg_task.set_env_variable(
+            "SDG_TOOL_CONVERSATIONS", "true" if config.tool_conversations else "false"
+        )
+        if config.sdg_max_completions:
+            sdg_task.set_env_variable(
+                "SDG_MAX_COMPLETIONS_PER_PROMPT", str(config.sdg_max_completions)
+            )
+        _s4_env(sdg_task, config.bucket)
+        use_field_path_as_env(sdg_task, RUN_ID_ENV, RUN_ID_FIELD)
+        sdg_task.set_caching_options(False)
+        set_timeout(sdg_task, config.step_timeouts.sdg)
+
+        train_task = osft_train(
+            training_key=sdg_task.outputs["training_key"],
+            wait_for_teacher_release=wait_for_teacher_release,
+            epochs=epochs,
+            effective_batch_size=effective_batch_size,
+            learning_rate=learning_rate,
+            unfreeze_rank_ratio=unfreeze_rank_ratio,
+        )
+        train_task.set_caching_options(False)
+        set_image_pull_policy(train_task, "Always")
+        apply_executor_tolerations(train_task, config.executor_tolerations)
+        set_timeout(train_task, config.step_timeouts.train)
+        if config.reuse_checkpoint_run_id:
+            _s4_env(train_task, config.bucket)
+
+        use_field_path_as_env(train_task, RUN_ID_ENV, RUN_ID_FIELD)
+        return train_task
+
+    @dsl.pipeline(
+        name=config.name,
+        display_name=PIPELINE_DISPLAY_NAME,
+        description="Generate or reuse training data, train OSFT and publish the checkpoint.",
+    )
+    def train_pipeline(
+        dataset_s3_key: str = "",
+        epochs: int = 3,
+        effective_batch_size: int = 32,
+        learning_rate: str = "1.0e-4",
+        unfreeze_rank_ratio: str = "0.25",
+        wait_for_teacher_release: bool = False,
+    ):
+        teardown = evaluation.down(phase="trainer")
+        configure_task(teardown, config.step_timeouts.endpoints, config.executor_tolerations)
+        with dsl.ExitHandler(exit_task=teardown):
+            sdg_task = sdg(dataset_s3_key=dataset_s3_key)
+            train_task = launch_training(
+                sdg_task,
+                wait_for_teacher_release,
+                epochs,
+                effective_batch_size,
+                learning_rate,
+                unfreeze_rank_ratio,
+            )
+            candidate = stage_candidate().after(train_task)
+            configure_task(candidate, config.step_timeouts.endpoints, config.executor_tolerations)
+            _s4_env(candidate, config.bucket)
+            candidate.set_env_variable(PIPELINE_RECEIPT_PREFIX_ENV, PIPELINE_RECEIPT_PREFIX)
+
+    if train_only:
+        return train_pipeline
 
     @dsl.pipeline(
         name=config.name,
@@ -358,65 +483,16 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             )
             prepare_preflight(preflight, config)
             sdg_task = sdg(dataset_s3_key=dataset_s3_key).after(preflight)
-            # Stable dev tag is re-pushed on rebuilds; without Always a node
-            # that cached the older build runs stale code.
-            set_image_pull_policy(sdg_task, "Always")
-            apply_executor_tolerations(sdg_task, config.executor_tolerations)
-            sdg_task.set_env_variable("VLLM_API_BASE", config.teacher_url)
-            sdg_task.set_env_variable("TEACHER_MODEL", config.teacher_model)
-            if config.teacher_key_secret:
-                use_secret_as_env(
-                    sdg_task,
-                    secret_name=config.teacher_key_secret,
-                    secret_key_to_env={"TEACHER_API_KEY": "TEACHER_API_KEY"},
-                )
-            sdg_task.set_env_variable("SDG_WAIT_SECONDS", config.sdg_wait_seconds)
-            if config.teacher_context_tokens:
-                sdg_task.set_env_variable(
-                    "SDG_TEACHER_CONTEXT_TOKENS", str(config.teacher_context_tokens)
-                )
-            if config.teacher_token_budget:
-                sdg_task.set_env_variable(
-                    "SDG_TEACHER_TOKEN_BUDGET", str(config.teacher_token_budget)
-                )
-            if config.compact_teacher:
-                sdg_task.set_env_variable("SDG_COMPACT_TEACHER", "true")
-                for name, value in config.compact_teacher_options.items():
-                    sdg_task.set_env_variable(name, value)
-            # The QA flow's tool-conversation conversion (APPENG-7279):
-            # on/off only; the SDG job reads the default "true" too, so
-            # the env is always explicit for auditability.
-            sdg_task.set_env_variable(
-                "SDG_TOOL_CONVERSATIONS", "true" if config.tool_conversations else "false"
+            train_task = launch_training(
+                sdg_task,
+                wait_for_teacher_release,
+                epochs,
+                effective_batch_size,
+                learning_rate,
+                unfreeze_rank_ratio,
             )
-            if config.sdg_max_completions:
-                sdg_task.set_env_variable(
-                    "SDG_MAX_COMPLETIONS_PER_PROMPT", str(config.sdg_max_completions)
-                )
-            _s4_env(sdg_task, config.bucket)
-            use_field_path_as_env(sdg_task, RUN_ID_ENV, RUN_ID_FIELD)
-            sdg_task.set_caching_options(False)
-            set_timeout(sdg_task, config.step_timeouts.sdg)
-
-            train_task = osft_train(
-                training_key=sdg_task.outputs["training_key"],
-                wait_for_teacher_release=wait_for_teacher_release,
-                epochs=epochs,
-                effective_batch_size=effective_batch_size,
-                learning_rate=learning_rate,
-                unfreeze_rank_ratio=unfreeze_rank_ratio,
-            )
-            train_task.set_caching_options(False)
-            set_image_pull_policy(train_task, "Always")
-            apply_executor_tolerations(train_task, config.executor_tolerations)
-            set_timeout(train_task, config.step_timeouts.train)
-            train_task.after(sdg_task)
-            if config.reuse_checkpoint_run_id:
-                _s4_env(train_task, config.bucket)
 
             with dsl.If(preflight.outputs["evaluate"] == "true", name="evaluate-and-promote"):
                 run_evaluation(evaluation, config, preflight.outputs["inputs"], train_task)
-
-        use_field_path_as_env(train_task, RUN_ID_ENV, RUN_ID_FIELD)
 
     return fine_tuning

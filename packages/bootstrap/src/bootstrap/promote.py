@@ -48,6 +48,7 @@ from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
 from common.mlflow import MlflowRegistryError
+from common.telecom_gate import POLICY as TELECOM_POLICY
 
 from bootstrap.checkpoint_sync import CheckpointGateError, CheckpointLineage, sync_checkpoint
 from bootstrap.comparison_promotion import POLICY, promote_comparison
@@ -104,7 +105,9 @@ def main(argv: list[str] | None = None) -> int:
         help="S3 URL of the checkpoint this run continued from (recorded as"
         " lineage; empty means trained from the base model directly)",
     )
-    parser.add_argument("--require-comparison", action="store_true")
+    receipt_mode = parser.add_mutually_exclusive_group()
+    receipt_mode.add_argument("--require-comparison", action="store_true")
+    receipt_mode.add_argument("--require-eval-hub", action="store_true")
     parser.add_argument("--run-id")
     parser.add_argument(
         "--checkpoint-run-id",
@@ -120,14 +123,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "give exactly one checkpoint source: the positional directory or --checkpoint-s3-uri"
         )
-    if args.require_comparison:
+    if args.require_comparison or args.require_eval_hub:
         if not all((args.run_id, args.candidate, args.promotion_output, args.checkpoint_s3_uri)):
             parser.error(
-                "--require-comparison needs --run-id, --candidate, --promotion-output and --checkpoint-s3-uri"
+                "receipt promotion needs --run-id, --candidate, --promotion-output and --checkpoint-s3-uri"
             )
         return _promote_comparison(args)
     if args.run_id or args.candidate or args.promotion_output or args.registry_required:
-        parser.error("comparison promotion options require --require-comparison")
+        parser.error("receipt options require --require-comparison or --require-eval-hub")
 
     lineage = CheckpointLineage(
         base_model=args.base_model,
@@ -137,8 +140,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         report = load_gate_report(args.gate_report)
-        if isinstance(report, dict) and report.get("policy") == POLICY:
-            raise CheckpointGateError("a three-way report requires --require-comparison")
+        if isinstance(report, dict) and report.get("policy") in {POLICY, TELECOM_POLICY}:
+            raise CheckpointGateError("pipeline promotion requires an explicit receipt mode")
         if args.checkpoint_s3_uri:
             from bootstrap.checkpoint_sync import sync_checkpoint_from_prefix
 

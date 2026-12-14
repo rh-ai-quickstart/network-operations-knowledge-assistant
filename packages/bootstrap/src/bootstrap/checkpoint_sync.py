@@ -28,6 +28,8 @@ from pathlib import Path
 from boto3.s3.transfer import TransferConfig
 from common.mlflow import find_model_version, register_model_version
 from common.s4 import S4Settings, ensure_bucket, s4_client
+from common.telecom_gate import POLICY as TELECOM_POLICY
+from common.telecom_gate import gate_status
 
 from bootstrap.model_sync import COMPLETE_MARKER, ModelSyncError, upload_snapshot
 
@@ -99,6 +101,15 @@ def parse_gate_report(report: dict) -> float:
     """
     if not isinstance(report, dict):
         raise CheckpointGateError(f"gate report must be a dict, got {type(report).__name__}")
+    if report.get("policy") == TELECOM_POLICY:
+        if (
+            report.get("mode") != "enforce"
+            or report.get("passed") is not True
+            or report.get("status") != "pass"
+            or gate_status(report["scores"], "enforce") != "pass"
+        ):
+            raise CheckpointGateError("Telecom QA gate did not pass")
+        return report["scores"]["rag"]["accuracy"]
     composite = report.get("composite")
     # bool is an int subclass; a bare true/false is not a composite score.
     if isinstance(composite, bool) or not isinstance(composite, int | float):

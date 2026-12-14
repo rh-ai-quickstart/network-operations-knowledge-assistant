@@ -1065,6 +1065,7 @@ evals-in-cluster: helm-dep
 # manifest is a default-profile artifact, refreshed explicitly for CI.
 PIPELINE_OUTPUT ?= artifacts/pipeline-manifest.yaml
 PIPELINE_PARAMS ?=
+PIPELINE_LEG ?= train
 pipelines-compile: export NOKA_ENV_FILE := $(value ENV_FILE)
 pipelines-compile: export NOKA_PIPELINE_OUTPUT := $(value PIPELINE_OUTPUT)
 
@@ -1072,6 +1073,8 @@ pipelines-compile: export NOKA_PIPELINE_OUTPUT := $(value PIPELINE_OUTPUT)
 pipelines-compile:
 ifeq ($(PIPELINE_COMPILE_DEFAULTS),1)
 	cd packages/pipeline && uv run python -m noka_pipeline.compile
+	cd packages/pipeline && uv run python -m noka_pipeline.compile --train
+	cd packages/pipeline && uv run python -m noka_pipeline.compile --gate
 else
 	uv run --package noka-pipeline python -m noka_cli compile --output "$$NOKA_PIPELINE_OUTPUT"
 endif
@@ -1082,7 +1085,7 @@ pipeline-run:
 	cd packages/pipeline && uv run python -m noka_pipeline.trigger \
 		--host https://$$(oc get route ds-pipeline-$(PIPELINES_NAME) -n $(NAMESPACE) -o jsonpath='{.spec.host}') \
 		--token $$(oc whoami -t) \
-		--namespace $(NAMESPACE) $(PIPELINE_PARAMS)
+		--namespace $(NAMESPACE) --leg "$(PIPELINE_LEG)" $(PIPELINE_PARAMS)
 
 ## dev-compose: full local stack via podman-compose (CPU path)
 dev-compose:

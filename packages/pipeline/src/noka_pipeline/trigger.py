@@ -23,26 +23,42 @@ from datetime import UTC, datetime
 
 from kfp.client import Client
 
+from noka_pipeline.candidate_gate import GATE_DISPLAY_NAME, GATE_NAME
 from noka_pipeline.compile import DEFAULT_VALUES, load_values, pipeline_name_from_values
 from noka_pipeline.definition import PIPELINE_DISPLAY_NAME
+from noka_pipeline.up_pipeline import Pipeline, PipelineVersion
 
 BOOLEAN_PARAMETERS = {"evaluate_reused_dataset", "wait_for_teacher_release"}
 INTEGER_PARAMETERS = {"epochs", "effective_batch_size"}
 
 
-def trigger(host: str, token: str, namespace: str, params: dict, run_name: str) -> dict:
+def trigger(
+    host: str,
+    token: str,
+    namespace: str,
+    params: dict,
+    run_name: str,
+    *,
+    display_name: str = PIPELINE_DISPLAY_NAME,
+) -> dict:
     """Submit one run; returns the run's id and resource references."""
-    client = Client(host=host, existing_token=token, verify_ssl=False)
+    gate = display_name == GATE_DISPLAY_NAME
+    client = Client(host=host, existing_token=token, verify_ssl=gate)
     # get_pipeline_id filters on display name and, without namespace=,
     # searches only shared pipelines — the namespaced CR needs the namespace.
-    pipeline_id = client.get_pipeline_id(PIPELINE_DISPLAY_NAME, namespace=namespace)
+    pipeline_id = client.get_pipeline_id(display_name, namespace=namespace)
     if not pipeline_id:
         raise SystemExit(
-            f"pipeline {PIPELINE_DISPLAY_NAME!r} not found in namespace"
+            f"pipeline {display_name!r} not found in namespace"
             f" {namespace!r} on {host} — is the chart deployed with"
             " pipelines.enabled (chart/templates/pipeline.yaml applies the"
             " compiled PipelineVersion)?"
         )
+    if gate:
+        run_id = Pipeline(host, token, namespace).submit(
+            run_name, PipelineVersion(pipeline_id), params, disable_native_mlflow=True
+        )
+        return {"run_id": run_id, "run_name": run_name}
     # No namespace on the create call: the DSPA backend rejects
     # Run.namespace (400 "unknown field"); the run executes in the
     # DSPA's own namespace regardless.
@@ -107,9 +123,15 @@ def main(argv: list[str] | None = None) -> int:
         " pipeline itself is looked up by its constant display name,"
         " regardless of this value.",
     )
+    parser.add_argument("--leg", choices=("train", "gate"), default="train")
     args = parser.parse_args(argv)
 
-    pipeline_name = args.pipeline_name or pipeline_name_from_values(load_values([DEFAULT_VALUES]))
+    default_name = (
+        GATE_NAME
+        if args.leg == "gate"
+        else pipeline_name_from_values(load_values([DEFAULT_VALUES]))
+    )
+    pipeline_name = args.pipeline_name or default_name
     run_name = f"{pipeline_name}-{datetime.now(UTC):%Y%m%d-%H%M%S}"
     result = trigger(
         host=args.host,
@@ -117,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         namespace=args.namespace,
         params=parse_params(args.param),
         run_name=run_name,
+        **({"display_name": GATE_DISPLAY_NAME} if args.leg == "gate" else {}),
     )
     print(f"submitted run {result['run_name']} (id {result['run_id']})")
     print(f"pipeline UI: {args.host.rstrip('/')}/#/runs/details/{result['run_id']}")

@@ -22,13 +22,14 @@ from kfp_server_api import (
 from kfp_server_api.exceptions import ApiException
 from urllib3.exceptions import HTTPError
 
+from noka_pipeline.candidate_gate import GATE_DISPLAY_NAME, GATE_NAME
 from noka_pipeline.compile import compile_pipeline, config_from_values
 from noka_pipeline.definition import PIPELINE_DISPLAY_NAME
 
 COMPILED_DIGEST_ANNOTATION = "noka.io/compiled-digest"
 RUN_RECEIPT_PREFIX = "pipeline-receipts"
 S4_RECEIPT_ENV = "NOKA_W04_RECEIPTS_PREFIX"
-RECEIPT_NAMES = frozenset({"gate.json", "promotion.json"})
+RECEIPT_NAMES = frozenset({"candidate.json", "gate.json", "promotion.json"})
 PROMOTION_PARAMETERS = {
     "dataset_s3_key": "STRING",
     "evaluate_reused_dataset": "BOOLEAN",
@@ -60,7 +61,7 @@ class CompiledPipeline:
 @dataclass(frozen=True)
 class PipelineVersion:
     pipeline_id: str
-    version_id: str
+    version_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,12 @@ def _publishes_record(pipeline_spec: dict, command_flags: set[str]) -> bool:
 
 def _supports_promotion(pipeline_spec: dict) -> bool:
     params = pipeline_spec["root"].get("inputDefinitions", {}).get("parameters", {})
+    if params.get("checkpoint_uri", {}).get("parameterType") == "STRING":
+        return _publishes_record(
+            pipeline_spec, {"evals.telecom_gate", "--output"}
+        ) and _publishes_record(
+            pipeline_spec, {"promote-checkpoint", "--require-eval-hub", "--promotion-output"}
+        )
     return (
         all(
             params.get(name, {}).get("parameterType") == kind
@@ -131,12 +138,12 @@ def _version_digest(version_spec: dict, values: dict, release: str, namespace: s
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _compile_documents(values: dict) -> tuple[dict, dict]:
+def _compile_documents(values: dict, *, leg: str = "") -> tuple[dict, dict]:
     with TemporaryDirectory() as scratch:
         compile_path = Path(scratch) / "pipeline.yaml"
         try:
             config = config_from_values(values)
-            compile_pipeline(config, values, compile_path)
+            compile_pipeline(config, values, compile_path, gate=leg == "gate", train=leg == "train")
         except SystemExit as error:
             raise PipelineError(str(error)) from None
         pipeline_cr, version_cr = yaml.safe_load_all(compile_path.read_text(encoding="utf-8"))
@@ -150,19 +157,22 @@ def compile_for_up(
     release: str,
     namespace: str = "",
     require_promotion: bool = True,
+    leg: str = "",
 ) -> CompiledPipeline:
     """Compile from resolved, secret-free values into a staged Helm chart."""
-    pipeline_cr, version_cr = _compile_documents(values)
+    pipeline_cr, version_cr = (
+        _compile_documents(values, leg=leg) if leg else _compile_documents(values)
+    )
     pipeline_name = pipeline_cr["metadata"]["name"]
     version_spec = version_cr["spec"]
     supports_promotion = _supports_promotion(version_spec["pipelineSpec"])
     if require_promotion and not supports_promotion:
         raise PipelineError("Fine-tuning requires the W-03 gate and promotion artifact contract.")
-    if require_promotion and not _has_receipt_publishers(version_spec["pipelineSpec"]):
+    if require_promotion and not leg and not _has_receipt_publishers(version_spec["pipelineSpec"]):
         raise PipelineError(
             "Fine-tuning requires the W-03 run-keyed S4 promotion receipt publisher."
         )
-    if require_promotion and values["sdg"]["teacher"]["enabled"]:
+    if (leg == "train" or require_promotion and not leg) and values["sdg"]["teacher"]["enabled"]:
         root_parameters = version_spec["pipelineSpec"]["root"]["inputDefinitions"]["parameters"]
         if root_parameters.get("wait_for_teacher_release", {}).get("parameterType") != "BOOLEAN":
             raise PipelineError("An in-cluster teacher requires the W-03 GPU-release barrier.")
@@ -260,7 +270,7 @@ class Pipeline:
         pipelines = _matching_records(
             self._pipelines.pipeline_service_list_pipelines,
             "pipelines",
-            PIPELINE_DISPLAY_NAME,
+            GATE_DISPLAY_NAME if compiled.pipeline_name == GATE_NAME else PIPELINE_DISPLAY_NAME,
             namespace=self._namespace,
         )
         pipeline = _one_record(
@@ -309,8 +319,17 @@ class Pipeline:
             raise PipelineError(f"DSPA did not return a run ID for attempt {name}")
         return attempt.run_id
 
-    def submit(self, name: str, version: PipelineVersion, params: dict) -> str:
-        """Submit the explicit version with TLS and no implicit HTTP retries."""
+    def submit(
+        self,
+        name: str,
+        version: PipelineVersion,
+        params: dict,
+        *,
+        disable_native_mlflow: bool = False,
+    ) -> str:
+        """Submit a pipeline run with TLS and no implicit HTTP retries."""
+        # Gate containers log scores through their own service-CA-backed MLflow client.
+        plugin_options = {"plugins_input": {"mlflow": {"disabled": True}}}
         run = V2beta1Run(
             display_name=name,
             pipeline_version_reference=V2beta1PipelineVersionReference(
@@ -318,6 +337,7 @@ class Pipeline:
                 pipeline_version_id=version.version_id,
             ),
             runtime_config=V2beta1RuntimeConfig(parameters=params),
+            **(plugin_options if disable_native_mlflow else {}),
         )
         submitted = _request(self._runs.run_service_create_run, run=run)
         if not submitted.run_id:

@@ -9,8 +9,9 @@ from pathlib import Path
 from uuid import UUID
 
 from botocore.exceptions import BotoCoreError, ClientError
+from common.chat_prompt import DEFAULT_SYSTEM_PROMPT
 from common.checkpoint_manifest import MANIFEST_NAME, read_manifest
-from common.s4 import S4Settings, s4_client
+from common.s4 import S4Settings, mirror_pipeline_receipt, s4_client
 
 from bootstrap.checkpoint_sync import (
     CHECKPOINT_DOWNLOAD_CONFIG,
@@ -92,12 +93,23 @@ def write_candidate(
     inputs = json.loads(inputs_path.read_bytes())
     if inputs["run_id"] != run_id:
         raise ModelSyncError("input manifest run mismatch")
+    write_json(output, candidate_record(client, uri, run_id, inputs))
+
+
+def write_json(path: Path, value: dict) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(value, sort_keys=True) + "\n").encode()
+    path.write_bytes(payload)
+    return payload
+
+
+def candidate_record(client, uri: str, run_id: str, inputs: dict) -> dict:
     digest, files = verified_manifest(client, uri)
     training = verified_training_metadata(client, uri, files)
     for key in ("base_model", "base_revision"):
         if training[key] != inputs[key]:
-            raise ModelSyncError(f"training {key} differs from the frozen evaluation input")
-    candidate = {
+            raise ModelSyncError(f"training {key} differs from the configured base model")
+    return {
         "schema_version": 1,
         "run_id": run_id,
         "raw_uri": uri,
@@ -107,9 +119,45 @@ def write_candidate(
         "training_dataset_uri": training["train_data_path"],
         "training_samples": training["samples"],
         "parent_checkpoint": training["resume_from_checkpoint"],
+        "hyperparameters": {
+            key: training[key]
+            for key in (
+                "epochs",
+                "effective_batch_size",
+                "learning_rate",
+                "unfreeze_rank_ratio",
+            )
+            if key in training
+        },
     }
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(candidate, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def resolve_candidate(client, args) -> None:
+    if str(UUID(args.run_id)) != args.run_id:
+        raise ValueError("expected a canonical pipeline run ID")
+    inputs = {
+        "schema_version": 1,
+        "run_id": args.run_id,
+        "base_model": args.base_model,
+        "base_revision": args.base_revision,
+        "corpus_manifest_uri": args.corpus_manifest_uri,
+        "corpus_manifest_sha256": args.corpus_manifest_sha256,
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+    }
+    candidate = candidate_record(client, args.uri, args.run_id, inputs)
+    if args.inputs_output:
+        write_json(args.inputs_output, inputs)
+    if args.publish:
+        bucket, dataset_key = parse_s3_uri(candidate["training_dataset_uri"])
+        _, dataset_sha = object_fingerprint(client, bucket, dataset_key)
+        candidate["dataset_key"] = dataset_key
+        candidate["dataset_sha256"] = dataset_sha
+    payload = write_json(args.output, candidate)
+    if args.uri_output:
+        args.uri_output.parent.mkdir(parents=True, exist_ok=True)
+        args.uri_output.write_text(candidate["raw_uri"], encoding="utf-8")
+    if args.publish:
+        mirror_pipeline_receipt(args.run_id, "candidate.json", payload, client=client)
 
 
 def fetch_verified(client, uri: str, digest: str, destination: Path) -> None:
@@ -144,11 +192,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     candidate.add_argument("--inputs", type=Path, required=True)
     candidate.add_argument("--output", type=Path, required=True)
+    resolve = sub.add_parser("resolve")
+    resolve.add_argument("--uri", required=True)
+    resolve.add_argument("--run-id", required=True)
+    resolve.add_argument("--base-model", required=True)
+    resolve.add_argument("--base-revision", required=True)
+    resolve.add_argument("--corpus-manifest-uri", default="")
+    resolve.add_argument("--corpus-manifest-sha256", default="")
+    resolve.add_argument("--uri-output", type=Path)
+    resolve.add_argument("--inputs-output", type=Path)
+    resolve.add_argument("--output", type=Path, required=True)
+    resolve.add_argument("--publish", action="store_true")
     args = parser.parse_args(argv)
     try:
         client = s4_client(S4Settings.from_env())
         if args.command == "fetch":
             fetch_verified(client, args.uri, args.manifest_sha256, args.destination)
+        elif args.command == "resolve":
+            resolve_candidate(client, args)
         else:
             write_candidate(
                 client, args.uri, args.run_id, args.inputs, args.output, args.checkpoint_run_id

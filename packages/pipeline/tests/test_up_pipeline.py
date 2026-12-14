@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 import yaml
-from kfp_server_api import V2beta1PipelineVersionReference, V2beta1Run
+from kfp_server_api import ApiClient, V2beta1PipelineVersionReference, V2beta1Run
 from noka_pipeline import up_pipeline
 from noka_pipeline.compile import DEFAULT_VALUES, load_values
 from noka_pipeline.up_pipeline import Pipeline, PipelineError, PipelineVersion, compile_for_up
@@ -42,7 +42,8 @@ def test_compile_for_up_versions_resolved_configuration(tmp_path):
     assert "existing-hf-token" in manifest
 
 
-def test_submit_pins_exact_version(monkeypatch):
+@pytest.mark.parametrize("disable_native_mlflow", [False, True])
+def test_submit_pins_exact_version(monkeypatch, disable_native_mlflow):
     version = PipelineVersion("my-pipeline", "requested-version")
     adapter = Pipeline("https://dspa.example.org", "token", "noka")
 
@@ -53,10 +54,21 @@ def test_submit_pins_exact_version(monkeypatch):
         assert run.pipeline_version_reference.pipeline_id == version.pipeline_id
         assert run.pipeline_version_reference.pipeline_version_id == version.version_id
         assert run.runtime_config.parameters == {"evaluate_reused_dataset": True}
+        payload = ApiClient().sanitize_for_serialization(run)
+        plugins_input = {"mlflow": {"disabled": True}} if disable_native_mlflow else None
+        assert payload.get("plugins_input") == plugins_input
         return V2beta1Run(run_id="run-id")
 
     monkeypatch.setattr(adapter._runs, "run_service_create_run", create_run)
-    assert adapter.submit("attempt", version, {"evaluate_reused_dataset": True}) == "run-id"
+    assert (
+        adapter.submit(
+            "attempt",
+            version,
+            {"evaluate_reused_dataset": True},
+            disable_native_mlflow=disable_native_mlflow,
+        )
+        == "run-id"
+    )
 
 
 def test_attempt_lookup_rejects_version_mismatch(monkeypatch):

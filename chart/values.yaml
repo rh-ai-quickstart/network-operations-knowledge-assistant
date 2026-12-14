@@ -321,6 +321,14 @@ guardrails:
 # pipelines.enabled=true` validates the path.
 pipelines:
   enabled: false
+  gate:
+    # report runs candidate-only scoring. enforce requires all three legs.
+    mode: enforce
+    # Correct answers needed to meet the report-mode target.
+    demoMinCorrect: 2
+    url: ""
+    namespace: ""
+    providerId: ""
   # -- Separate from the teacher: tuned checkpoints need the newer
   # Transformers tokenizer serialization.
   evalVllmImage: vllm/vllm-openai:v0.35.0

@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from common.evaluation_policy import RAGAS_METRICS, REQUIRED_RAGAS_METRICS, RUBRICS
 from common.k8s import RUN_LOCAL_EMBEDDING
+from common.telecom_gate import DEFAULT_DEMO_MIN_CORRECT, validate_demo_min_correct
 from dotenv.parser import parse_stream
 from noka_pipeline.compile import deep_merge, load_values
 
@@ -466,6 +467,11 @@ def model_dns_name(model_id: str) -> str:
     return model_id.rsplit("/", 1)[-1].lower().replace(".", "-")
 
 
+def raw_checkpoint_prefix(values: dict) -> str:
+    model = values["serving"]["modelId"].replace("/", "_")
+    return f"{values['osft']['checkpointS3Prefix']}/{model}/"
+
+
 def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: str) -> None:
     serving = values["serving"]
     original = serving["modelId"]
@@ -491,6 +497,10 @@ def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: st
     if checkpoint:
         prefix = f"/models/{student}/osft/"
         destination = urlsplit(checkpoint).path.rstrip("/")
+        if not env.get("PROMOTED_CHECKPOINT_URI") and destination.startswith(
+            "/" + raw_checkpoint_prefix(values)
+        ):
+            prefix = "/" + raw_checkpoint_prefix(values)
         if (
             not destination.startswith(prefix)
             or not destination[len(prefix) :]
@@ -721,6 +731,39 @@ def _eval_image(env: dict[str, str], option: str) -> str:
     return image
 
 
+def configure_gate(values: dict, env: dict[str, str], namespace: str) -> bool:
+    gate = values["pipelines"].setdefault("gate", {})
+    url = public_url(env, "EVAL_HUB_URL", gate.get("url", ""))
+    provider = env.get("EVAL_HUB_PROVIDER_ID") or gate.get("providerId", "")
+    if bool(url) != bool(provider):
+        raise ValueError("Supply EVAL_HUB_URL and EVAL_HUB_PROVIDER_ID together")
+    if not url:
+        return False
+    if not url.startswith("https://"):
+        raise ValueError("EVAL_HUB_URL must use HTTPS")
+    tenant = env.get("EVAL_HUB_NAMESPACE") or gate.get("namespace") or namespace
+    name_for_cluster({"EVAL_HUB_NAMESPACE": tenant}, "EVAL_HUB_NAMESPACE", 63)
+    mode = choice(
+        "PIPELINE_GATE_MODE",
+        env.get("PIPELINE_GATE_MODE") or gate.get("mode", "enforce"),
+        ("report", "enforce"),
+    )
+    demo_minimum = integer(
+        env,
+        "PIPELINE_DEMO_MIN_CORRECT",
+        validate_demo_min_correct(gate.get("demoMinCorrect", DEFAULT_DEMO_MIN_CORRECT)),
+        minimum=0,
+    )
+    gate.update(
+        url=url,
+        providerId=provider,
+        namespace=tenant,
+        mode=mode,
+        demoMinCorrect=validate_demo_min_correct(demo_minimum),
+    )
+    return True
+
+
 def configure_comparison_profile(values: dict, env: dict[str, str]) -> None:
     pipelines = values["pipelines"]
     pipelines["evalQualityProfile"] = choice(
@@ -928,9 +971,10 @@ def resolve(
         if judge_lookup
         else None
     )
-    configure_evaluation(values, env, run, lookup)
+    split_gate = configure_gate(values, env, namespace)
+    configure_evaluation(values, env, run and not split_gate, lookup)
     configure_comparison_profile(values, env)
-    validate_evaluation_policy(values, env, run)
+    validate_evaluation_policy(values, env, run and not split_gate)
     pgvector_fields = configure_pgvector(values, env)
     return Config(
         namespace=namespace,

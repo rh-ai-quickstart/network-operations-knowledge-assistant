@@ -70,9 +70,9 @@ class Storage:
         for page in pages:
             yield from (entry["Key"] for entry in page.get("Contents", ()))
 
-    def check_checkpoint(self, uri: str, model: str) -> str:
+    def check_checkpoint(self, uri: str, model: str, *, raw_prefix: str = "") -> str:
         bucket, key = parse_s3_uri(uri)
-        prefix = f"models/{model}/osft/"
+        prefix = raw_prefix or f"models/{model}/osft/"
         name = key.removeprefix(prefix).rstrip("/")
         if bucket != self.bucket or not key.startswith(prefix) or not name or "/" in name:
             raise UpError(f"Checkpoint must be in s3://{self.bucket}/{prefix}<checkpoint>.")

@@ -1,4 +1,36 @@
 {{- if .Values.pipelines.enabled }}
+{{- if .Values.pipelines.gate.url }}
+{{- range $file := list "files/pipeline-train-manifest.yaml" "files/pipeline-gate-manifest.yaml" }}
+{{- $manifest := required (printf "compile %s before deploying" $file) ($.Files.Get $file) }}
+{{- if $.Values.orchestration.enabled }}
+  {{- $isGate := hasSuffix "pipeline-gate-manifest.yaml" $file }}
+  {{- $digest := ternary $.Values.orchestration.gateDigest $.Values.orchestration.pipelineDigest $isGate }}
+  {{- if not (and $digest (contains (printf "noka.io/compiled-digest: %s" $digest) $manifest)) }}
+    {{- fail (printf "%s does not match the resolved pipeline digest" $file) }}
+  {{- end }}
+{{- end }}
+{{- if hasSuffix "pipeline-gate-manifest.yaml" $file }}
+  {{- $gate := $.Values.pipelines.gate }}
+  {{- if not (regexMatch (printf "(?m)^ *mode:\\n *runtimeValue:\\n *constant: %s$" ($gate.mode | default "enforce")) $manifest) }}
+    {{- fail "recompile the candidate gate with the configured pipelines.gate.mode" }}
+  {{- end }}
+  {{- if eq $gate.mode "report" }}
+    {{- $demoMinimum := dig "demoMinCorrect" 2 $gate }}
+    {{- if not (regexMatch (printf "(?m)^ *- --demo-min-correct\\n *- '%v'$" $demoMinimum) $manifest) }}
+      {{- fail "recompile the candidate gate with the configured pipelines.gate.demoMinCorrect" }}
+    {{- end }}
+  {{- end }}
+  {{- $manifest = replace "NOKA_EVAL_HUB_URL" $gate.url $manifest }}
+  {{- $manifest = replace "NOKA_EVAL_HUB_TENANT" ($gate.namespace | default $.Release.Namespace) $manifest }}
+  {{- $manifest = replace "NOKA_EVAL_HUB_PROVIDER_ID" (required "pipelines.gate.providerId is required" $gate.providerId) $manifest }}
+{{- end }}
+{{- $rendered := replace "NAMESPACE" $.Release.Namespace $manifest }}
+{{- $mode := include "noka.kserveDeploymentMode" $ }}
+{{- $rendered = replace "--kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE" (printf "--kserve-deployment-mode=%s" $mode) $rendered }}
+---
+{{ include "noka.rewriteServiceUrls" (dict "root" $ "url" $rendered) }}
+{{- end }}
+{{- else }}
 {{- $manifest := .Files.Get "files/pipeline-manifest.yaml" }}
 {{- if .Values.orchestration.enabled }}
   {{- $compiledDigest := required "orchestrated pipelines require the resolved pipeline digest" .Values.orchestration.pipelineDigest }}
@@ -83,4 +115,5 @@
 {{- $rendered = replace $modeArg (printf "--kserve-deployment-mode=%s" $mode) $rendered }}
 {{- $rendered = include "noka.rewriteServiceUrls" (dict "root" . "url" $rendered) }}
 {{ $rendered }}
+{{- end }}
 {{- end }}

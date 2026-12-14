@@ -5,11 +5,18 @@ from dataclasses import dataclass
 
 from common.k8s import EVALUATION_OGX_PORT as OGX_PORT
 from common.k8s import evaluation_ogx_url, evaluation_predictor_name, evaluation_resource_name
+from common.telecom_gate import BENCHMARK_ID
 
 RUN_LABEL = "noka-pipeline-run"
 PHASE_LABEL = "noka-eval-phase"
 EVAL_ROLE_LABEL = "noka-eval-role"
 RUNNER_LABEL = "pipeline/runid"
+EVAL_HUB_POD_LABELS = {
+    "app": "evalhub",
+    "component": "evaluation-job",
+    "benchmark_id": BENCHMARK_ID,
+}
+NAMESPACE_NAME_LABEL = "kubernetes.io/metadata.name"
 VLLM_PORT = 8080
 BFF_PORT = 8000
 POSTGRES_PORT = 5432
@@ -219,7 +226,28 @@ def service(name: str, labels: dict, selector: dict, port: int, target: int) -> 
     }
 
 
-def network_policy(name: str, labels: dict, selector: dict, port: int, peers: list[dict]) -> dict:
+def network_policy(
+    name: str,
+    labels: dict,
+    selector: dict,
+    port: int,
+    peers: list[dict],
+    *,
+    eval_hub_namespace: str = "",
+    eval_hub_provider_id: str = "",
+) -> dict:
+    sources = [{"podSelector": {"matchLabels": peer}} for peer in peers]
+    if eval_hub_namespace:
+        if not eval_hub_provider_id:
+            raise ValueError("Eval Hub ingress requires a provider ID")
+        sources.append(
+            {
+                "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: eval_hub_namespace}},
+                "podSelector": {
+                    "matchLabels": {**EVAL_HUB_POD_LABELS, "provider_id": eval_hub_provider_id}
+                },
+            }
+        )
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -229,7 +257,7 @@ def network_policy(name: str, labels: dict, selector: dict, port: int, peers: li
             "policyTypes": ["Ingress"],
             "ingress": [
                 {
-                    "from": [{"podSelector": {"matchLabels": peer}} for peer in peers],
+                    "from": sources,
                     "ports": [{"protocol": "TCP", "port": port}],
                 }
             ],

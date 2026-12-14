@@ -8,13 +8,14 @@ from tempfile import TemporaryDirectory
 from urllib.error import URLError
 
 from botocore.exceptions import BotoCoreError, ClientError
+from noka_pipeline.compile import GATE_MANIFEST, TRAIN_MANIFEST
 from noka_pipeline.up_pipeline import PipelineError
 
 from .checks import INFRA_TIMEOUT, check_served_hotel_wifi
 from .cluster import HELM_TIMEOUT, Cluster, UpError, command, request, wait_for
 from .config import name_for_cluster, read_env, resolve, validate_comparison_profile
 from .deploy import Orchestrator, compile_deployment
-from .eval_pins import resolve_comparison_pins
+from .eval_pins import _resolve_revision, resolve_comparison_pins
 from .judge_discovery import discover_judge
 from .release import Release
 
@@ -102,6 +103,11 @@ def _attempt(label: str, operation) -> bool:
 
 
 def _resolve_pins(config) -> None:
+    if config.values.get("pipelines", {}).get("gate", {}).get("url"):
+        osft = config.values["osft"]
+        model = osft.get("baseModel") or config.values["serving"]["modelId"]
+        _resolve_revision(osft, "baseRevision", "OSFT_BASE_REVISION", "models", model)
+        return
     resolve_comparison_pins(config.values)
     validate_comparison_profile(config.values)
 
@@ -141,8 +147,15 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if config.run_finetune and args.action != "preflight":
         _resolve_pins(config)
     if args.action == "compile":
-        compiled = compile_deployment(config, args.output, require_promotion=False)
-        print(f"Compiled {compiled.version_name} to {args.output}")
+        gate = config.values.get("pipelines", {}).get("gate", {})
+        if gate.get("url"):
+            for leg, name in (("train", TRAIN_MANIFEST), ("gate", GATE_MANIFEST)):
+                output = args.output.with_name(name)
+                compiled = compile_deployment(config, output, require_promotion=False, leg=leg)
+                print(f"Compiled {compiled.version_name} to {output}")
+        else:
+            compiled = compile_deployment(config, args.output, require_promotion=False)
+            print(f"Compiled {compiled.version_name} to {args.output}")
         return 0
     if config.mode == "compose":
         _compose(root, args.env_file, args.action == "up")
@@ -155,7 +168,12 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         orchestrator = Orchestrator(
             config, cluster, release, retry_failed=getattr(args, "retry_failed", False)
         )
-        print(f"Chatbot ready: {orchestrator.run()}")
+        outcome = orchestrator.run()
+        gate = config.values.get("pipelines", {}).get("gate", {})
+        if config.run_finetune and gate.get("url") and gate.get("mode") == "report":
+            print(outcome)
+        else:
+            print(f"Chatbot ready: {outcome}")
     return 0
 
 

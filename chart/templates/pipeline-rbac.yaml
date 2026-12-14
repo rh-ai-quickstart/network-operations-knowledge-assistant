@@ -173,3 +173,36 @@ subjects:
     namespace: {{ .Release.Namespace }}
 {{- end }}
 {{- end }}
+
+{{- if and .Values.pipelines.enabled .Values.pipelines.gate.url }}
+{{- $tenant := .Values.pipelines.gate.namespace | default .Release.Namespace }}
+{{- $identity := printf "%s/%s" .Release.Namespace .Values.pipelines.name }}
+{{- $name := printf "noka-eval-hub-%s" (sha256sum $identity | trunc 12) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $tenant }}
+rules:
+  - apiGroups: ["trustyai.opendatahub.io"]
+    resources: ["providers"]
+    verbs: ["get"]
+  - apiGroups: ["trustyai.opendatahub.io"]
+    resources: ["evaluations"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $tenant }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

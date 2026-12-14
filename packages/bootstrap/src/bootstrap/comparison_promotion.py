@@ -11,6 +11,7 @@ from common.checkpoint_manifest import COMMIT_PATTERN, SHA256_PATTERN
 from common.evaluation_policy import COMPOSITE_FLOORS, DEMO_RUBRIC, RUBRICS, STRICT_RUBRIC
 from common.mlflow import MlflowRegistryError, find_model_version
 from common.s4 import S4Settings, mirror_pipeline_receipt, s4_client
+from common.telecom_gate import validate_admission
 
 from bootstrap.checkpoint_sync import (
     CheckpointGateError,
@@ -125,9 +126,15 @@ def promote_comparison(args) -> str:
     report = json.loads(gate_bytes)
     candidate = json.loads(Path(args.candidate).read_bytes())
     uri = args.checkpoint_s3_uri
-    digest = validate_comparison(
-        report, candidate, args.run_id, uri, args.base_model, args.checkpoint_run_id
-    )
+    eval_hub = getattr(args, "require_eval_hub", False)
+    if eval_hub:
+        digest = validate_admission(report, candidate, args.run_id, uri, args.base_model)
+        if not SHA256_PATTERN.fullmatch(digest) or str(UUID(args.run_id)) != args.run_id:
+            raise CheckpointGateError("invalid candidate digest or evaluation run ID")
+    else:
+        digest = validate_comparison(
+            report, candidate, args.run_id, uri, args.base_model, args.checkpoint_run_id
+        )
     if args.registry_required and not all(
         os.environ.get(name) for name in ("MLFLOW_TRACKING_URI", "MLFLOW_WORKSPACE")
     ):
@@ -147,6 +154,7 @@ def promote_comparison(args) -> str:
         settings=settings,
         client=client,
         manifest_sha256=digest,
+        checkpoint_name=f"pipeline-{args.run_id}" if eval_hub else None,
         register=args.registry_required,
     )
     destination = next(iter(staged))

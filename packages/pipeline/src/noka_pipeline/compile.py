@@ -37,14 +37,21 @@ import copy
 import math
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import yaml
 from common.evaluation_policy import RAGAS_METRICS, REQUIRED_RAGAS_METRICS
 from common.k8s import RUN_LOCAL_EMBEDDING
+from common.telecom_gate import DEFAULT_DEMO_MIN_CORRECT, validate_demo_min_correct
 from kfp.compiler import Compiler
 from kfp.compiler.compiler_utils import KubernetesManifestOptions
 
+from noka_pipeline.candidate_gate import (
+    GATE_DISPLAY_NAME,
+    GATE_NAME,
+    build_candidate_gate,
+)
 from noka_pipeline.definition import (
     PIPELINE_DISPLAY_NAME,
     PIPELINE_NAME,
@@ -58,6 +65,8 @@ from noka_pipeline.definition import (
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_VALUES = REPO_ROOT / "chart" / "values.yaml"
 DEFAULT_OUTPUT = REPO_ROOT / "chart" / "files" / "pipeline-manifest.yaml"
+TRAIN_MANIFEST = "pipeline-train-manifest.yaml"
+GATE_MANIFEST = "pipeline-gate-manifest.yaml"
 
 # Baked into the manifest wherever the namespace belongs; Helm substitutes
 # the release namespace at render time. Keep in sync with the replace() in
@@ -280,6 +289,10 @@ def config_from_values(values: dict) -> PipelineConfig:
         raise SystemExit("neither osft.baseModel nor serving.modelId is set")
     serving_model = _serving_model(values, base_model)
     pipelines_values = values.get("pipelines") or {}
+    gate = pipelines_values.get("gate") or {}
+    mode = gate.get("mode", "enforce")
+    if mode not in {"report", "enforce"}:
+        raise SystemExit("pipelines.gate.mode must be report or enforce")
     hf_token_secret = (
         pipelines_values.get("evalHfTokenSecret") or values["serving"].get("hfTokenSecret") or None
     )
@@ -307,6 +320,14 @@ def config_from_values(values: dict) -> PipelineConfig:
         checkpoint_s3_prefix=values["osft"]["checkpointS3Prefix"],
         teacher_url=values["sdg"]["teacherUrl"],
         teacher_model=values["sdg"]["teacherModel"],
+        eval_hub_url=gate.get("url", ""),
+        eval_hub_namespace=gate.get("namespace", ""),
+        eval_hub_provider_id=gate.get("providerId", ""),
+        gate_mode=mode,
+        demo_min_correct=validate_demo_min_correct(
+            gate.get("demoMinCorrect", DEFAULT_DEMO_MIN_CORRECT)
+        ),
+        gate_experiment=gate.get("experimentName") or "noka-candidate-gate",
         teacher_key_secret=values["sdg"].get("teacherSecret", ""),
         sdg_wait_seconds=str(values["sdg"]["waitSeconds"]),
         teacher_context_tokens=values["sdg"].get("teacherContextTokens", 0),
@@ -487,23 +508,37 @@ def pipeline_parameters(values: dict) -> dict:
     }
 
 
-def compile_pipeline(config: PipelineConfig, values: dict, output: Path) -> None:
+def compile_pipeline(
+    config: PipelineConfig, values: dict, output: Path, *, gate: bool = False, train: bool = False
+) -> None:
     """Compile to a Pipeline + PipelineVersion manifest at ``output``.
 
     The CRs carry ``NAMESPACE_PLACEHOLDER`` as their namespace: the chart
     substitutes the Helm release namespace at render time, so the
     checked-in manifest is namespace-agnostic."""
-    version_name = f"{config.name}-{values['global']['imageTag']}"
-    pipeline = build_fine_tuning_pipeline(config)
+    name = GATE_NAME if gate else config.name
+    display_name = GATE_DISPLAY_NAME if gate else PIPELINE_DISPLAY_NAME
+    version_name = f"{name}-{values['global']['imageTag']}"
+    gate_config = replace(
+        config,
+        eval_hub_url=config.eval_hub_url or "NOKA_EVAL_HUB_URL",
+        eval_hub_namespace=config.eval_hub_namespace or "NOKA_EVAL_HUB_TENANT",
+        eval_hub_provider_id=config.eval_hub_provider_id or "NOKA_EVAL_HUB_PROVIDER_ID",
+    )
+    pipeline = (
+        build_candidate_gate(gate_config, NAMESPACE_PLACEHOLDER)
+        if gate
+        else build_fine_tuning_pipeline(config, train_only=train)
+    )
     Compiler().compile(
         pipeline,
         package_path=str(output),
-        pipeline_name=config.name,
-        pipeline_display_name=PIPELINE_DISPLAY_NAME,
-        pipeline_parameters=pipeline_parameters(values),
+        pipeline_name=name,
+        pipeline_display_name=display_name,
+        pipeline_parameters=None if gate else pipeline_parameters(values),
         kubernetes_manifest_options=KubernetesManifestOptions(
-            pipeline_name=config.name,
-            pipeline_display_name=PIPELINE_DISPLAY_NAME,
+            pipeline_name=name,
+            pipeline_display_name=display_name,
             pipeline_version_name=version_name,
             pipeline_version_display_name=version_name,
             namespace=NAMESPACE_PLACEHOLDER,
@@ -533,13 +568,18 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_OUTPUT,
         help=f"manifest output path (default: {DEFAULT_OUTPUT})",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--gate", action="store_true", help="compile the standalone candidate gate")
+    mode.add_argument("--train", action="store_true", help="compile the training pipeline")
     args = parser.parse_args(argv)
 
     values_paths = args.values or [DEFAULT_VALUES]
     values = load_values(values_paths)
     config = config_from_values(values)
+    if args.output == DEFAULT_OUTPUT and (args.gate or args.train):
+        args.output = DEFAULT_OUTPUT.with_name(GATE_MANIFEST if args.gate else TRAIN_MANIFEST)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    compile_pipeline(config, values, args.output)
+    compile_pipeline(config, values, args.output, gate=args.gate, train=args.train)
     print(f"compiled {config.name} -> {args.output}")
     return 0
 

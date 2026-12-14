@@ -115,6 +115,16 @@ def _up_args(config: PipelineConfig) -> list[str]:
         config.vector_store_name,
         "--wait-seconds",
         str(config.endpoints_wait_seconds),
+        *(
+            [
+                "--eval-hub-namespace",
+                config.eval_hub_namespace,
+                "--eval-hub-provider-id",
+                config.eval_hub_provider_id,
+            ]
+            if config.eval_hub_namespace
+            else []
+        ),
         *(["--hf-token-secret", config.hf_token_secret] if config.hf_token_secret else []),
     ]
 

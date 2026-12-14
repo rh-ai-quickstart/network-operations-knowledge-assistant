@@ -3,6 +3,7 @@
 import noka_pipeline.trigger as trigger_module
 import pytest
 from noka_pipeline.trigger import parse_params, trigger
+from noka_pipeline.up_pipeline import PipelineVersion
 
 
 class StubClient:
@@ -16,7 +17,7 @@ class StubClient:
         self.host = host
 
     def get_pipeline_id(self, name, *, namespace):
-        assert name == trigger_module.PIPELINE_DISPLAY_NAME
+        assert name in {trigger_module.PIPELINE_DISPLAY_NAME, trigger_module.GATE_DISPLAY_NAME}
         assert namespace == "noka"
         StubClient.looked_up = name
         return self.pipeline_id
@@ -119,6 +120,25 @@ def test_trigger_passes_none_when_no_params(stub_client):
         run_name="run",
     )
     assert StubClient.submitted["params"] is None
+
+
+def test_gate_trigger_disables_native_mlflow(stub_client, monkeypatch):
+    def submit(self, name, version, params, *, disable_native_mlflow):
+        assert version == PipelineVersion(StubClient.pipeline_id)
+        assert params == {"checkpoint_uri": "s3://checkpoints/candidate"}
+        assert disable_native_mlflow
+        return "gate-run"
+
+    monkeypatch.setattr(trigger_module.Pipeline, "submit", submit)
+    result = trigger(
+        host="https://ds-pipeline.example",
+        token="token",
+        namespace="noka",
+        params={"checkpoint_uri": "s3://checkpoints/candidate"},
+        run_name="gate-attempt",
+        display_name=trigger_module.GATE_DISPLAY_NAME,
+    )
+    assert result == {"run_id": "gate-run", "run_name": "gate-attempt"}
 
 
 def test_trigger_fails_clearly_when_pipeline_missing(stub_client):

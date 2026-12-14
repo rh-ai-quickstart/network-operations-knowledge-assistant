@@ -1,0 +1,370 @@
+apiVersion: pipelines.kubeflow.org/v2beta1
+kind: Pipeline
+metadata:
+  name: noka-fine-tuning
+  namespace: NAMESPACE
+spec:
+  description: Generate or reuse training data, train OSFT and publish the checkpoint.
+  displayName: NOKA fine-tuning chain
+---
+apiVersion: pipelines.kubeflow.org/v2beta1
+kind: PipelineVersion
+metadata:
+  name: noka-fine-tuning-0.1.0
+  namespace: NAMESPACE
+spec:
+  description: Generate or reuse training data, train OSFT and publish the checkpoint.
+  displayName: noka-fine-tuning-0.1.0
+  pipelineName: noka-fine-tuning
+  pipelineSpec:
+    components:
+      comp-eval-endpoints-down:
+        executorLabel: exec-eval-endpoints-down
+        inputDefinitions:
+          parameters:
+            phase:
+              parameterType: STRING
+      comp-exit-handler-1:
+        dag:
+          tasks:
+            osft-train:
+              cachingOptions: {}
+              componentRef:
+                name: comp-osft-train
+              dependentTasks:
+              - sdg
+              inputs:
+                parameters:
+                  effective_batch_size:
+                    componentInputParameter: pipelinechannel--effective_batch_size
+                  epochs:
+                    componentInputParameter: pipelinechannel--epochs
+                  learning_rate:
+                    componentInputParameter: pipelinechannel--learning_rate
+                  training_key:
+                    taskOutputParameter:
+                      outputParameterKey: training_key
+                      producerTask: sdg
+                  unfreeze_rank_ratio:
+                    componentInputParameter: pipelinechannel--unfreeze_rank_ratio
+                  wait_for_teacher_release:
+                    componentInputParameter: pipelinechannel--wait_for_teacher_release
+              taskInfo:
+                name: osft-train
+            sdg:
+              cachingOptions: {}
+              componentRef:
+                name: comp-sdg
+              inputs:
+                parameters:
+                  dataset_s3_key:
+                    componentInputParameter: pipelinechannel--dataset_s3_key
+              taskInfo:
+                name: sdg
+            stage-candidate:
+              cachingOptions: {}
+              componentRef:
+                name: comp-stage-candidate
+              dependentTasks:
+              - osft-train
+              taskInfo:
+                name: stage-candidate
+        inputDefinitions:
+          parameters:
+            pipelinechannel--dataset_s3_key:
+              parameterType: STRING
+            pipelinechannel--effective_batch_size:
+              parameterType: NUMBER_INTEGER
+            pipelinechannel--epochs:
+              parameterType: NUMBER_INTEGER
+            pipelinechannel--learning_rate:
+              parameterType: STRING
+            pipelinechannel--unfreeze_rank_ratio:
+              parameterType: STRING
+            pipelinechannel--wait_for_teacher_release:
+              parameterType: BOOLEAN
+      comp-osft-train:
+        executorLabel: exec-osft-train
+        inputDefinitions:
+          parameters:
+            effective_batch_size:
+              defaultValue: 32.0
+              isOptional: true
+              parameterType: NUMBER_INTEGER
+            epochs:
+              defaultValue: 3.0
+              isOptional: true
+              parameterType: NUMBER_INTEGER
+            learning_rate:
+              defaultValue: '1.0e-4'
+              isOptional: true
+              parameterType: STRING
+            training_key:
+              parameterType: STRING
+            unfreeze_rank_ratio:
+              defaultValue: '0.25'
+              isOptional: true
+              parameterType: STRING
+            wait_for_teacher_release:
+              parameterType: BOOLEAN
+      comp-sdg:
+        executorLabel: exec-sdg
+        inputDefinitions:
+          parameters:
+            dataset_s3_key:
+              parameterType: STRING
+        outputDefinitions:
+          parameters:
+            training_key:
+              parameterType: STRING
+      comp-stage-candidate:
+        executorLabel: exec-stage-candidate
+        outputDefinitions:
+          artifacts:
+            receipt:
+              artifactType:
+                schemaTitle: system.Artifact
+                schemaVersion: 0.0.1
+          parameters:
+            checkpoint_uri:
+              parameterType: STRING
+    deploymentSpec:
+      executors:
+        exec-eval-endpoints-down:
+          container:
+            args:
+            - --phase
+            - '{{$.inputs.parameters[''phase'']}}'
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --wait-seconds
+            - '1800.0'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-endpoints
+            - down
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-osft-train:
+          container:
+            args:
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --trainer-image
+            - quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0
+            - --base-model
+            - openai/gpt-oss-20b
+            - --base-revision
+            - ''
+            - --resume-from-checkpoint
+            - ''
+            - --wait-for-teacher-release
+            - '{{$.inputs.parameters[''wait_for_teacher_release'']}}'
+            - --timeout-seconds
+            - '43200'
+            - --bucket
+            - noka-artifacts
+            - --train-data-s3-key
+            - '{{$.inputs.parameters[''training_key'']}}'
+            - --checkpoint-s3-prefix
+            - checkpoints
+            - --unfreeze-rank-ratio
+            - '{{$.inputs.parameters[''unfreeze_rank_ratio'']}}'
+            - --epochs
+            - '{{$.inputs.parameters[''epochs'']}}'
+            - --effective-batch-size
+            - '{{$.inputs.parameters[''effective_batch_size'']}}'
+            - --learning-rate
+            - '{{$.inputs.parameters[''learning_rate'']}}'
+            - --resources-json
+            - '{"requests": {"cpu": "7", "memory": "80Gi", "nvidia.com/gpu": "1"},
+              "limits": {"cpu": "8", "memory": "80Gi", "nvidia.com/gpu": "1"}}'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - launch-trainjob
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-sdg:
+          container:
+            args:
+            - --reuse-key
+            - '{{$.inputs.parameters[''dataset_s3_key'']}}'
+            - --output-key-path
+            - '{{$.outputs.parameters[''training_key''].output_file}}'
+            - --generated-key
+            - sdg/sdg_output-$(NOKA_PIPELINE_RUN_ID).jsonl
+            command:
+            - python
+            - -m
+            - bootstrap
+            - run-sdg
+            env:
+            - name: VLLM_API_BASE
+              value: http://sdg-teacher:80/v1
+            - name: TEACHER_MODEL
+              value: openai/gpt-oss-120b
+            - name: SDG_WAIT_SECONDS
+              value: '3600'
+            - name: SDG_TOOL_CONVERSATIONS
+              value: 'true'
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+        exec-stage-candidate:
+          container:
+            args:
+            - --uri
+            - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)
+            - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --base-model
+            - openai/gpt-oss-20b
+            - --base-revision
+            - ''
+            - --uri-output
+            - '{{$.outputs.parameters[''checkpoint_uri''].output_file}}'
+            - --publish
+            - --output
+            - '{{$.outputs.artifacts[''receipt''].path}}'
+            command:
+            - python
+            - -m
+            - bootstrap
+            - eval-checkpoint
+            - resolve
+            env:
+            - name: S4_ENDPOINT
+              value: http://s4:7480
+            - name: S4_SECURE
+              value: 'false'
+            - name: S4_BUCKET
+              value: noka-artifacts
+            - name: NOKA_W04_RECEIPTS_PREFIX
+              value: pipeline-receipts
+            image: quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
+    pipelineInfo:
+      description: Generate or reuse training data, train OSFT and publish the checkpoint.
+      displayName: NOKA fine-tuning chain
+      name: noka-fine-tuning
+    root:
+      dag:
+        tasks:
+          eval-endpoints-down:
+            cachingOptions: {}
+            componentRef:
+              name: comp-eval-endpoints-down
+            dependentTasks:
+            - exit-handler-1
+            inputs:
+              parameters:
+                phase:
+                  runtimeValue:
+                    constant: trainer
+            taskInfo:
+              name: eval-endpoints-down
+            triggerPolicy:
+              strategy: ALL_UPSTREAM_TASKS_COMPLETED
+          exit-handler-1:
+            componentRef:
+              name: comp-exit-handler-1
+            inputs:
+              parameters:
+                pipelinechannel--dataset_s3_key:
+                  componentInputParameter: dataset_s3_key
+                pipelinechannel--effective_batch_size:
+                  componentInputParameter: effective_batch_size
+                pipelinechannel--epochs:
+                  componentInputParameter: epochs
+                pipelinechannel--learning_rate:
+                  componentInputParameter: learning_rate
+                pipelinechannel--unfreeze_rank_ratio:
+                  componentInputParameter: unfreeze_rank_ratio
+                pipelinechannel--wait_for_teacher_release:
+                  componentInputParameter: wait_for_teacher_release
+            taskInfo:
+              name: exit-handler-1
+      inputDefinitions:
+        parameters:
+          dataset_s3_key:
+            defaultValue: ''
+            isOptional: true
+            parameterType: STRING
+          effective_batch_size:
+            defaultValue: 32.0
+            isOptional: true
+            parameterType: NUMBER_INTEGER
+          epochs:
+            defaultValue: 3.0
+            isOptional: true
+            parameterType: NUMBER_INTEGER
+          learning_rate:
+            defaultValue: '1.0e-4'
+            isOptional: true
+            parameterType: STRING
+          unfreeze_rank_ratio:
+            defaultValue: '0.25'
+            isOptional: true
+            parameterType: STRING
+          wait_for_teacher_release:
+            defaultValue: false
+            isOptional: true
+            parameterType: BOOLEAN
+    schemaVersion: 2.1.0
+    sdkVersion: kfp-2.18.3
+  platformSpec:
+    platforms:
+      kubernetes:
+        deploymentSpec:
+          executors:
+            exec-eval-endpoints-down:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+            exec-osft-train:
+              activeDeadlineSeconds: '43200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+            exec-sdg:
+              activeDeadlineSeconds: '14400'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials
+            exec-stage-candidate:
+              activeDeadlineSeconds: '7200'
+              fieldPathAsEnv:
+              - fieldPath: metadata.labels['pipeline/runid']
+                name: NOKA_PIPELINE_RUN_ID
+              imagePullPolicy: Always
+              secretAsEnv:
+              - keyToEnv:
+                - envVar: S4_ACCESS_KEY
+                  secretKey: AWS_ACCESS_KEY_ID
+                - envVar: S4_SECRET_KEY
+                  secretKey: AWS_SECRET_ACCESS_KEY
+                optional: false
+                secretName: s4-credentials
+                secretNameParameter:
+                  runtimeValue:
+                    constant: s4-credentials
