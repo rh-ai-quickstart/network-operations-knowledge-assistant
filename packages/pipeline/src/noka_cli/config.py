@@ -329,15 +329,24 @@ def apply_gpu_taint(values: dict, key: str) -> None:
 
 def configure_gpu(values: dict, env: dict[str, str], profile: str) -> None:
     product = env.get("GPU_PRODUCT") or GPU_PROFILES[profile]
+    # OSFT_GPU_PRODUCT (default: the profile product) lets the trainer
+    # shard across other free GPU nodes while serving, the teacher, and
+    # the embeddings stay pinned to the profile card. "any" unpins the
+    # trainer; rank placement (OSFT_RANK0_MIN_NODE_MEMORY_GIB) still
+    # lands rank0 on a node with enough memory.
+    osft_product = env.get("OSFT_GPU_PRODUCT") or product
     if product:
         selector = {GPU_PRODUCT_LABEL: product}
         values["serving"]["promotedNodeSelector"] = selector.copy()
-        values["osft"]["nodeSelector"] = selector.copy()
         values["llm-service"]["models"][model_dns_name(values["serving"]["modelId"])][
             "nodeSelector"
         ] = selector.copy()
         values["sdg"]["teacher"]["nodeSelector"] = selector.copy()
         values["embedding"]["vllm"]["nodeSelector"] = selector.copy()
+    if osft_product and osft_product != "any":
+        values["osft"]["nodeSelector"] = {GPU_PRODUCT_LABEL: osft_product}
+    else:
+        values["osft"]["nodeSelector"] = {}
     osft = values["osft"]
     if profile == "a100-80gb":
         osft["numNodes"] = A100_80GB_OSFT_NODES
