@@ -101,7 +101,9 @@ def test_write_samples_normalizes_legacy_pair_and_keeps_system_turn(tmp_path):
 
 
 def test_multi_turn_messages_are_rejected():
-    # Keying content by role would silently keep only the last exchange.
+    # Keying content by role would silently keep only the last exchange
+    # (a multi-turn array without tool turns is not a supported shape —
+    # only the serving-shaped tool conversation is).
     row = {
         "messages": [
             {"role": "user", "content": "Q1?"},
@@ -110,7 +112,7 @@ def test_multi_turn_messages_are_rejected():
             {"role": "assistant", "content": "A2."},
         ]
     }
-    with pytest.raises(SampleError, match="multi-turn"):
+    with pytest.raises(SampleError, match="exactly one user and one assistant turn"):
         sample_from_row(row)
 
 
@@ -122,7 +124,7 @@ def test_messages_with_duplicate_assistant_turn_is_rejected():
             {"role": "assistant", "content": "A2."},
         ]
     }
-    with pytest.raises(SampleError, match="more than one assistant turn"):
+    with pytest.raises(SampleError, match="exactly one user and one assistant turn"):
         sample_from_row(row)
 
 

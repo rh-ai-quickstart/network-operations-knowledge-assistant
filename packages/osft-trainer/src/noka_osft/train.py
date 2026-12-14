@@ -252,11 +252,58 @@ def _prepare_dataset(model_path: str, samples_path: Path, data_path: Path, limit
     ):
         for line in samples:
             encoded = unmask_sample(json.loads(line), tokenizer)
+            _unmask_tool_call_spans(encoded, tokenizer)
             example = _truncate_sample(encoded, limit)
             json.dump(example, dataset)
             dataset.write("\n")
             count += 1
     return count
+
+
+# Harmony special tokens bounding an assistant tool-call turn: a
+# function-call channel opens with "<|start|>assistant to=..." and closes
+# at "<|call|>" (both single tokens in the gpt-oss tokenizer).
+_TOOL_CALL_START_TOKEN = "<|start|>"
+_TOOL_CALL_END_TOKEN = "<|call|>"
+_TOOL_CALL_TURN_PREFIX = "<|start|>assistant to="
+
+
+def _unmask_tool_call_spans(encoded: dict, tokenizer) -> None:
+    """Supervise the assistant tool-call turns instructlab leaves masked.
+
+    instructlab's unmask_sample wraps only assistant ``content`` (and
+    reasoning) fields; a tool-call turn carries ``content: null`` and its
+    rendered harmony span stays fully masked — the model would get zero
+    gradient on emitting the call (APPENG-7279: the fine-tune must learn
+    the serving shape, including the call). Unmask every
+    ``<|start|>assistant to=…<|call|>`` span; the final answer and the
+    input turns are untouched.
+    """
+    start_id = tokenizer.convert_tokens_to_ids(_TOOL_CALL_START_TOKEN)
+    end_id = tokenizer.convert_tokens_to_ids(_TOOL_CALL_END_TOKEN)
+    if not isinstance(start_id, int) or not isinstance(end_id, int) or start_id == end_id:
+        # A tokenizer without these special tokens has no tool-call spans.
+        return
+    input_ids = encoded["input_ids"]
+    labels = encoded["labels"]
+    # Validated scan (2026-12-14): the inner window must stop only at
+    # <|call|>, the prefix check must include the leading <|start|>, and
+    # a non-matching window advances by ONE token — skipping ahead to
+    # the window end silently swallows the real tool-call turn.
+    i = 0
+    while i < len(input_ids):
+        if input_ids[i] == start_id:
+            j = i
+            while j < len(input_ids) and input_ids[j] != end_id:
+                j += 1
+            if j < len(input_ids) and tokenizer.decode(input_ids[i : j + 1]).startswith(
+                _TOOL_CALL_TURN_PREFIX
+            ):
+                for k in range(i, j + 1):
+                    labels[k] = input_ids[k]
+                i = j + 1
+                continue
+        i += 1
 
 
 def _truncate_sample(encoded: dict, limit: int) -> dict:

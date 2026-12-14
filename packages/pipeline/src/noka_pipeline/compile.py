@@ -312,6 +312,7 @@ def config_from_values(values: dict) -> PipelineConfig:
         teacher_context_tokens=values["sdg"].get("teacherContextTokens", 0),
         teacher_token_budget=values["sdg"].get("teacherTokenBudget", 0),
         compact_teacher=values["sdg"].get("compactTeacher", False),
+        tool_conversations=values["sdg"].get("toolConversations", True),
         compact_teacher_options={
             name: str(values["sdg"][key])
             for name, key in (

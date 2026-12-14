@@ -237,6 +237,11 @@ sdg:
   teacherTokenBudget: 0
   # -- Generate all four example types in one request per seed chunk.
   compactTeacher: false
+  # -- Write the QA flow's rows as serving-shaped tool conversations
+  # (system prompt + file_search call + wrapped result + grounded answer)
+  # so the fine-tune is in-distribution for the live RAG chat
+  # (APPENG-7279). Pair rows are still written for the summary flows.
+  toolConversations: true
   compactTeacherMaxCompletionTokens: 3072
   # -- Empty uses the model-specific default.
   compactTeacherReasoningEffort: ""

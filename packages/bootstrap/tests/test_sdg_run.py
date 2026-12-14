@@ -107,8 +107,9 @@ def fake_run_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
     }
 
 
-def test_run_sdg_writes_concatenated_output_to_s4():
+def test_run_sdg_writes_concatenated_output_to_s4(monkeypatch):
     client = make_client(SEED_ROWS)
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
 
     results = run_sdg(
         settings=make_settings(),
@@ -216,8 +217,9 @@ def test_run_sdg_fails_fast_when_the_teacher_does_not_serve_the_configured_model
     assert client.put_calls == []
 
 
-def test_run_sdg_refuses_to_overwrite_when_every_flow_generates_zero_rows():
+def test_run_sdg_refuses_to_overwrite_when_every_flow_generates_zero_rows(monkeypatch):
     client = make_client(SEED_ROWS)
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
 
     with pytest.raises(SdgError, match="zero rows from: flow-a.yaml"):
         run_sdg(
@@ -229,8 +231,9 @@ def test_run_sdg_refuses_to_overwrite_when_every_flow_generates_zero_rows():
     assert client.put_calls == []
 
 
-def test_run_sdg_refuses_to_overwrite_when_one_flow_generates_zero_rows():
+def test_run_sdg_refuses_to_overwrite_when_one_flow_generates_zero_rows(monkeypatch):
     """A single empty flow must fail the run, not silently truncate the
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     training set by overwriting the previous output with the remainder."""
     client = make_client(SEED_ROWS)
     client._put(
@@ -254,8 +257,9 @@ def test_run_sdg_refuses_to_overwrite_when_one_flow_generates_zero_rows():
     assert "previous good output" in previous
 
 
-def test_run_sdg_refuses_to_overwrite_when_rows_have_empty_completions():
+def test_run_sdg_refuses_to_overwrite_when_rows_have_empty_completions(monkeypatch):
     """The zero-row guard is not enough: sdg_hub 0.9.3's response
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     extractor downgrades a None teacher response to "" with only a
     warning, so a flow can return non-empty rows whose generated columns
     are blank. Those must fail the run, not train the OSFT step on empty
@@ -288,8 +292,9 @@ def test_run_sdg_refuses_to_overwrite_when_rows_have_empty_completions():
     assert "previous good output" in previous
 
 
-def test_run_sdg_refuses_to_overwrite_when_a_flow_keeps_too_few_seed_rows():
+def test_run_sdg_refuses_to_overwrite_when_a_flow_keeps_too_few_seed_rows(monkeypatch):
     """sdg_hub 0.9.3's TagParserBlock returns [] for an unparseable teacher
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     completion and every knowledge-infusion flow ends with a faithfulness
     filter, so a garbage teacher yields shrunken-but-valid rows that pass
     the zero-row and blank-column guards. A flow below the seed-row floor
@@ -319,8 +324,9 @@ def test_run_sdg_refuses_to_overwrite_when_a_flow_keeps_too_few_seed_rows():
     assert "previous good output" in previous
 
 
-def test_run_sdg_allows_a_flow_that_legitimately_filters_rows():
+def test_run_sdg_allows_a_flow_that_legitimately_filters_rows(monkeypatch):
     """The floor is a fraction, not equality: the flows' faithfulness
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     filter legitimately drops rows, so a flow keeping a healthy share of
     the seed rows must pass — a strict >= would fail every real run."""
     seed_rows = SEED_ROWS * 5  # 10 rows -> floor 2; 5 kept is above it
@@ -340,6 +346,7 @@ def test_run_sdg_allows_a_flow_that_legitimately_filters_rows():
 
 
 def test_run_sdg_retries_until_the_teacher_becomes_healthy(monkeypatch):
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     """The normal production path: the first probes fail (vLLM is still
     downloading weights) and a later one succeeds — the runner must sleep
     and retry, not raise on first failure."""

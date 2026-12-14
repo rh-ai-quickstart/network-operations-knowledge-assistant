@@ -128,6 +128,9 @@ class PipelineConfig:
     teacher_context_tokens: int = 0
     teacher_token_budget: int = 0
     compact_teacher: bool = False
+    # Write the QA flow's rows as serving-shaped tool conversations
+    # (APPENG-7279 root-cause fix; SDG_TOOL_CONVERSATIONS env on the job).
+    tool_conversations: bool = True
     compact_teacher_options: dict[str, str] = dataclasses.field(default_factory=dict)
     ragas_judge_url: str = ""
     ragas_judge_model: str = ""
@@ -380,6 +383,12 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                 sdg_task.set_env_variable("SDG_COMPACT_TEACHER", "true")
                 for name, value in config.compact_teacher_options.items():
                     sdg_task.set_env_variable(name, value)
+            # The QA flow's tool-conversation conversion (APPENG-7279):
+            # on/off only; the SDG job reads the default "true" too, so
+            # the env is always explicit for auditability.
+            sdg_task.set_env_variable(
+                "SDG_TOOL_CONVERSATIONS", "true" if config.tool_conversations else "false"
+            )
             if config.sdg_max_completions:
                 sdg_task.set_env_variable(
                     "SDG_MAX_COMPLETIONS_PER_PROMPT", str(config.sdg_max_completions)

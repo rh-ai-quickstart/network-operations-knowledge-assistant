@@ -621,6 +621,7 @@ def configure_training(
         env, "SDG_TEACHER_TOKEN_BUDGET", sdg["teacherTokenBudget"], minimum=0
     )
     sdg["compactTeacher"] = boolean(env, "SDG_COMPACT_TEACHER", sdg["compactTeacher"])
+    sdg["toolConversations"] = boolean(env, "SDG_TOOL_CONVERSATIONS", sdg["toolConversations"])
     sdg["compactTeacherMaxCompletionTokens"] = integer(
         env, "SDG_COMPACT_MAX_COMPLETION_TOKENS", sdg["compactTeacherMaxCompletionTokens"]
     )

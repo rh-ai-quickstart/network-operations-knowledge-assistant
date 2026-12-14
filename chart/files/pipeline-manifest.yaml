@@ -1377,6 +1377,8 @@ spec:
               value: openai/gpt-oss-120b
             - name: SDG_WAIT_SECONDS
               value: '3600'
+            - name: SDG_TOOL_CONVERSATIONS
+              value: 'true'
             - name: S4_ENDPOINT
               value: http://s4:7480
             - name: S4_SECURE
