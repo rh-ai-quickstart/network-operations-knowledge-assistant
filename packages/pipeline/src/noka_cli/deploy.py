@@ -277,7 +277,7 @@ class Orchestrator:
         self._recover_helm(status, previous, state)
         chosen = ""
         if self.config.mode == "gpu":
-            chosen = self.config.checkpoint_uri or state.values.get("verified_checkpoint", "")
+            chosen = self.config.checkpoint_uri or self._recorded_checkpoint(state)
         if not chosen and self.config.mode == "gpu" and not self.compiled:
             raise UpError("GPU chat needs PROMOTED_CHECKPOINT_URI or RUN_FINETUNE_PIPELINE=true.")
         active_attempt = attempt_in_progress(state)
@@ -525,6 +525,9 @@ class Orchestrator:
             teacher = not self.cluster.get("configmap", _teacher_ack_name(run_id))
         if attempt_in_progress(state):
             retained = state.values.get("training_serving_checkpoint", "")
+            if retained and not self._checkpoint_exists(retained):
+                retained = ""
+                state.save(training_serving_checkpoint="")
         else:
             retained = self._retain_serving(chosen, training=True, teacher=teacher)
             state.save(training_serving_checkpoint=retained)
@@ -554,6 +557,42 @@ class Orchestrator:
         raise UpError(
             "Serving shares the required GPU capacity. Set ALLOW_SERVING_DOWNTIME=true to drain chat."
         )
+
+    def _checkpoint_exists(self, checkpoint: str) -> bool:
+        """Whether the checkpoint still has its S4 completion marker.
+
+        The S4 bucket can be wiped independently of the release state (a
+        reinstall without the PVC keep policy did exactly that), so a
+        recorded checkpoint must be existence-checked before serving
+        retains it; retaining a missing checkpoint crash-loops the held
+        predictor on fetch.
+        """
+        if not checkpoint:
+            return False
+        with self._storage() as storage:
+            try:
+                storage.check_checkpoint(checkpoint, self.config.values["serving"]["modelId"])
+            except UpError:
+                return False
+        return True
+
+    def _recorded_checkpoint(self, state: ReleaseState) -> str:
+        """The state's verified checkpoint, dropped when its data is gone."""
+        checkpoint = state.values.get("verified_checkpoint", "")
+        if not checkpoint or self._checkpoint_exists(checkpoint):
+            return checkpoint
+        print(
+            f"Recorded checkpoint {checkpoint} no longer exists in S4; dropping it.",
+            flush=True,
+        )
+        state.save(
+            verified_checkpoint="",
+            verified_manifest_sha256="",
+            training_serving_checkpoint="",
+            pending_checkpoint="",
+            pending_manifest_sha256="",
+        )
+        return ""
 
     def _run_pipeline(
         self, state: ReleaseState, storage: Storage, training_config: str
