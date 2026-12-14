@@ -280,7 +280,9 @@ class Pipeline:
                 **kwargs,
             )
             yield from (
-                record for record in getattr(page, field) or () if record.display_name == display_name
+                record
+                for record in getattr(page, field) or ()
+                if record.display_name == display_name
             )
             page_token = page.next_page_token
             if not page_token:

@@ -47,7 +47,11 @@ def command(*args: str, payload: str | None = None, timeout: int = API_TIMEOUT) 
         # payload commands hide the echo from the message but keep it on
         # .detail for callers that know their manifest is safe to name.
         detail = error.stderr.strip()
-        message = f"{args[0]} failed: {detail}" if payload is None else f"{args[0]} failed: request rejected"
+        message = (
+            f"{args[0]} failed: {detail}"
+            if payload is None
+            else f"{args[0]} failed: request rejected"
+        )
         failure = UpError(message)
         failure.detail = detail
         raise failure from error

@@ -135,8 +135,7 @@ def test_apply_names_the_api_error_for_non_secret_manifests(monkeypatch):
     def conflict(*args, payload=None, timeout=None):
         failure = UpError("oc failed: request rejected")
         failure.detail = (
-            "Apply failed with 1 conflict: conflict with kubectl-patch "
-            "using v1: .data.state.json"
+            "Apply failed with 1 conflict: conflict with kubectl-patch using v1: .data.state.json"
         )
         raise failure
 
@@ -178,9 +177,7 @@ def _pipeline_with_fake_runs(monkeypatch, token_provider=None):
 def test_expired_token_is_refreshed_and_call_retried(monkeypatch):
     from kfp_server_api.exceptions import ApiException
 
-    pipeline = _pipeline_with_fake_runs(
-        monkeypatch, token_provider=lambda: "fresh-token"
-    )
+    pipeline = _pipeline_with_fake_runs(monkeypatch, token_provider=lambda: "fresh-token")
     attempts = []
 
     class _Runs:
@@ -199,9 +196,7 @@ def test_expired_token_is_refreshed_and_call_retried(monkeypatch):
 def test_retry_rebinds_to_the_rebuilt_client(monkeypatch):
     from kfp_server_api.exceptions import ApiException
 
-    pipeline = _pipeline_with_fake_runs(
-        monkeypatch, token_provider=lambda: "fresh-token"
-    )
+    pipeline = _pipeline_with_fake_runs(monkeypatch, token_provider=lambda: "fresh-token")
     served_by = []
 
     class _Runs:

@@ -117,6 +117,7 @@ def test_compile_still_resolves_pins_first(monkeypatch):
         calls.append("pins")
 
     monkeypatch.setattr(cli, "resolve", Mock(return_value=_config()))
+    monkeypatch.setattr(cli, "Cluster", Mock())
     monkeypatch.setattr(cli, "resolve_comparison_pins", _pins)
     monkeypatch.setattr(cli, "validate_comparison_profile", Mock())
 
