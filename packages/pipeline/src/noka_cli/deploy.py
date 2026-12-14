@@ -273,7 +273,7 @@ class Orchestrator:
 
     def reconcile(self, state: ReleaseState) -> str:
         status = self.release.status()
-        previous = int(state.values.get("verified_revision", 0))
+        previous = _verified_revision(status, state)
         self._recover_helm(status, previous, state)
         chosen = ""
         if self.config.mode == "gpu":
@@ -959,6 +959,10 @@ class Orchestrator:
             verified_manifest_sha256=manifest_sha256,
             verified_training_digest=activation.training_digest,
             verified_revision=revision,
+            # Ties the revision to this release generation so a helm
+            # reinstall (revisions restart at 1) cannot leave _verified_revision
+            # trusting a revision the recreated release never had.
+            verified_release=self.release.status().get("info", {}).get("first_deployed", ""),
             verified_phase=configuration,
             pending_checkpoint="",
             attempt="",
@@ -1002,6 +1006,34 @@ def attempt_in_progress(state: ReleaseState) -> bool:
     return bool(
         values.get("attempt") and not (values.get("failure") or values.get("pending_checkpoint"))
     )
+
+
+def _verified_revision(status: dict, state: ReleaseState) -> int:
+    """Drop verified-helm state that outlived a release recreation.
+
+    The state ConfigMap survives a helm uninstall + reinstall, but the
+    release's revision numbering restarts at 1: a verified_revision from
+    the old generation then fails every restore with
+    "release has no N version" instead of treating the release as
+    unverified. A revision is trusted only while it could belong to this
+    release generation's history.
+    """
+    recorded = int(state.values.get("verified_revision", 0))
+    if not recorded:
+        return 0
+    live = int(status.get("version") or 0)
+    generation = status.get("info", {}).get("first_deployed", "")
+    stamped = state.values.get("verified_release", "")
+    if recorded <= live and stamped in ("", generation):
+        return recorded
+    state.save(
+        verified_revision=0,
+        verified_checkpoint="",
+        verified_manifest_sha256="",
+        verified_phase="",
+        verified_release="",
+    )
+    return 0
 
 
 def _verify_vector_store(cluster: Cluster, name: str) -> None:

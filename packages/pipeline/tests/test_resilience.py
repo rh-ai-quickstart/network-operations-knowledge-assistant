@@ -9,7 +9,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
-from noka_cli import cluster, state
+from noka_cli import cluster, deploy, state
 from noka_cli.cluster import UpError
 from noka_cli.state import _ReleaseLease
 
@@ -258,3 +258,48 @@ def test_non_401_failure_is_not_refreshed(monkeypatch):
         pipeline.get_run("run-1")
     assert "HTTP 404" in str(raised.value)
     assert provider_calls == []
+
+
+def _state_with(values):
+    recording = _RecordingCluster(record=json.dumps(values))
+    return state.ReleaseState(recording, "noka"), recording
+
+
+def test_recreated_release_resets_stale_verified_revision():
+    # The helm release was reinstalled while the state ConfigMap survived;
+    # verified_revision 37 points at a history the recreated release
+    # (now at revision 7) never had, and rolling back to it fails with
+    # "release has no 37 version".
+    release_state, recording = _state_with(
+        {"verified_revision": 37, "verified_checkpoint": "s3://old", "verified_phase": "abc"}
+    )
+    status = {"version": 7, "info": {"first_deployed": "2026-12-14 16:45:25 +0200"}}
+    assert deploy._verified_revision(status, release_state) == 0
+    saved = json.loads(recording.applied[0][0]["data"]["state.json"])
+    assert saved["verified_revision"] == 0
+    assert saved["verified_checkpoint"] == ""
+    assert saved["verified_phase"] == ""
+
+
+def test_matching_generation_keeps_verified_revision():
+    release_state, _ = _state_with(
+        {"verified_revision": 3, "verified_release": "2026-12-14 16:45:25 +0200"}
+    )
+    status = {"version": 5, "info": {"first_deployed": "2026-12-14 16:45:25 +0200"}}
+    assert deploy._verified_revision(status, release_state) == 3
+
+
+def test_generation_mismatch_resets_even_within_live_history():
+    release_state, recording = _state_with(
+        {"verified_revision": 3, "verified_release": "old-generation"}
+    )
+    status = {"version": 5, "info": {"first_deployed": "new-generation"}}
+    assert deploy._verified_revision(status, release_state) == 0
+    saved = json.loads(recording.applied[0][0]["data"]["state.json"])
+    assert saved["verified_release"] == ""
+
+
+def test_legacy_revision_within_live_history_is_kept():
+    release_state, _ = _state_with({"verified_revision": 3})
+    status = {"version": 5, "info": {"first_deployed": "whenever"}}
+    assert deploy._verified_revision(status, release_state) == 3
