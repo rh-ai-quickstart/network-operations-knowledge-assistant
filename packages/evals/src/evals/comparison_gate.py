@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from common.checkpoint_manifest import COMMIT_PATTERN, SHA256_PATTERN
-from common.evaluation_policy import COMPOSITE_FLOORS, DEMO_RUBRIC
+from common.evaluation_policy import COMPOSITE_FLOORS, DEMO_RUBRIC, REQUIRED_RAGAS_METRICS
 
 from evals.composite import (
     JUDGE_CORRECTNESS_THRESHOLD,
@@ -312,14 +312,19 @@ def _active_ragas_metrics(inputs: dict) -> tuple[str, ...]:
         or len(set(names)) != len(names)
     ):
         raise ValueError("ragas_metrics must be a non-empty subset of the supported RAGAS metrics")
+    if not set(REQUIRED_RAGAS_METRICS) <= set(names):
+        raise ValueError(
+            "ragas_metrics must keep the required metrics: " + ", ".join(REQUIRED_RAGAS_METRICS)
+        )
     return tuple(name for name in RAGAS_METRICS if name in set(names))
 
 
 def _metric_values(value: object, label: str, allowed: tuple[str, ...]) -> dict:
-    """A per-fixture RAGAS values object: any non-empty subset of the
-    frozen metric set (partial evidence keeps rows that the judge
-    endpoint could not grade)."""
-    if not isinstance(value, dict) or not value or set(value) - set(allowed):
+    """A per-fixture RAGAS values object: a subset (possibly empty) of the
+    frozen metric set. Empty means the judge graded none of the metrics
+    for this row (partial evidence) — the per-metric coverage check
+    enforces completeness, so an empty dict is valid here."""
+    if not isinstance(value, dict) or set(value) - set(allowed):
         raise ValueError(f"{label} has invalid or incomplete keys")
     return value
 
@@ -340,6 +345,15 @@ def _ragas(
         response = noc_responses[row_id]
         no_evidence = response["status"] == "policy_refusal" or not response["retrieved_contexts"]
         values = _metric_values(row.get("values"), "RAGAS row metrics", active)
+        if no_evidence:
+            # Refusals/empty retrievals are scored deterministically (never
+            # sent to the judge), so an omitting one is a writer bug, not
+            # partial evidence — require the explicit zero for every
+            # active metric or the 0.0 penalty could be skipped.
+            if set(values) != set(active):
+                raise ValueError(
+                    "no-evidence RAGAS rows must carry a value for every active metric"
+                )
         for metric, value in values.items():
             score = _score(value, metric)
             if no_evidence and score != 0:

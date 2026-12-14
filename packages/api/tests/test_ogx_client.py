@@ -178,7 +178,9 @@ async def test_request_body_reasoning_effort(make_ogx, effort, expected_field):
     ogx = make_ogx(ogx_reasoning_effort=effort)
     respx.get(VECTOR_STORES_URL).mock(return_value=Response(200, json=store_page("vs-1")))
     route = respx.post("http://ogx-test:8321/v1/responses").mock(
-        return_value=Response(200, text='data: {"type":"response.output_text.delta","delta":"ok"}\n')
+        return_value=Response(
+            200, text='data: {"type":"response.output_text.delta","delta":"ok"}\n'
+        )
     )
     messages = [{"role": "user", "content": "BGP flap?"}]
     assert [event async for event in ogx.stream_chat(messages)] == [

@@ -24,16 +24,18 @@ from noka_pipeline.definition import (
     _hf_token,
     _mlflow_env,
     _s4_env,
-    tolerate_gpu_pool,
+    apply_executor_tolerations,
 )
 
 
-def configure_task(task: dsl.PipelineTask, timeout: int) -> None:
+def configure_task(
+    task: dsl.PipelineTask, timeout: int, executor_tolerations: list[dict] | None = None
+) -> None:
     task.set_caching_options(False)
     set_image_pull_policy(task, "Always")
     set_timeout(task, timeout)
     use_field_path_as_env(task, RUN_ID_ENV, RUN_ID_FIELD)
-    tolerate_gpu_pool(task)
+    apply_executor_tolerations(task, executor_tolerations)
 
 
 def configure_eval(task: dsl.PipelineTask, config: PipelineConfig) -> None:
@@ -407,7 +409,7 @@ def evaluation_components(config: PipelineConfig):
 
 
 def prepare_preflight(task, config: PipelineConfig) -> None:
-    configure_task(task, config.step_timeouts.endpoints)
+    configure_task(task, config.step_timeouts.endpoints, config.executor_tolerations)
     configure_eval(task, config)
     _preflight_env(task, config)
 
@@ -415,7 +417,7 @@ def prepare_preflight(task, config: PipelineConfig) -> None:
 def _collect(components, config, leg, inputs, up):
     task = components.collect(leg=leg, inputs=inputs, endpoints=up.outputs["endpoints"])
     task.set_display_name(f"Collect {leg}")
-    configure_task(task, config.step_timeouts.evals)
+    configure_task(task, config.step_timeouts.evals, config.executor_tolerations)
     configure_eval(task, config)
     if leg != "osft-rag":
         _hf_token(task, config)
@@ -428,7 +430,7 @@ def _reuse_collect(components, config, leg, inputs, predecessor):
     task = components.collect_reuse(leg=leg, inputs=inputs)
     task.set_display_name(f"Reuse {leg} collection")
     task.after(predecessor)
-    configure_task(task, config.step_timeouts.endpoints)
+    configure_task(task, config.step_timeouts.endpoints, config.executor_tolerations)
     configure_eval(task, config)
     _s4_env(task, config.bucket)
     return task
@@ -440,7 +442,7 @@ def _serve_and_collect(components, config, inputs, candidate, predecessor):
     _bring_up(base_up.after(predecessor), config, "Serve base")
     base = _collect(components, config, "base", inputs, base_up)
     base_down = components.down(phase="base").after(base.task)
-    configure_task(base_down, config.step_timeouts.endpoints)
+    configure_task(base_down, config.step_timeouts.endpoints, config.executor_tolerations)
     candidate_up = components.predictor_up(phase="candidate", inputs=inputs, candidate=candidate)
     _bring_up(candidate_up.after(base_down), config, "Serve OSFT")
     osft = _collect(components, config, "osft", inputs, candidate_up)
@@ -453,7 +455,7 @@ def _serve_and_collect(components, config, inputs, candidate, predecessor):
         "candidate-predictor" if config.embedding_url == RUN_LOCAL_EMBEDDING else "candidate"
     )
     candidate_down = components.down(phase=down_phase).after(osft_rag.task)
-    configure_task(candidate_down, config.step_timeouts.endpoints)
+    configure_task(candidate_down, config.step_timeouts.endpoints, config.executor_tolerations)
     return candidate_down, {"base": base, "osft": osft, "osft_rag": osft_rag}
 
 
@@ -473,7 +475,7 @@ def _reuse_collections(components, config, inputs, predecessor):
 
 def _bring_up(task, config, display_name):
     task.set_display_name(display_name)
-    configure_task(task, config.step_timeouts.endpoints)
+    configure_task(task, config.step_timeouts.endpoints, config.executor_tolerations)
     _s4_env(task, config.bucket)
     return task
 
@@ -483,7 +485,7 @@ def collect_comparison(components, config, inputs, train):
     _bring_up(verify, config, "Verify candidate artifact")
     candidate = verify.outputs["candidate"]
     release_trainer = components.down(phase="trainer").after(verify)
-    configure_task(release_trainer, config.step_timeouts.endpoints)
+    configure_task(release_trainer, config.step_timeouts.endpoints, config.executor_tolerations)
     if config.reuse_collections_run_id:
         responses = _reuse_collections(components, config, inputs, release_trainer)
         score = components.score(inputs=inputs, candidate=candidate, **responses).after(
@@ -496,7 +498,7 @@ def collect_comparison(components, config, inputs, train):
         score = components.score(inputs=inputs, candidate=candidate, **responses).after(
             candidate_down
         )
-    configure_task(score, config.step_timeouts.evals)
+    configure_task(score, config.step_timeouts.evals, config.executor_tolerations)
     configure_eval(score, config)
     add_pod_label(score, "noka-eval-role", "score")
     _judge_env(score, config)
@@ -508,7 +510,7 @@ def collect_comparison(components, config, inputs, train):
 def run_evaluation(components, config, inputs, train) -> None:
     candidate, comparison = collect_comparison(components, config, inputs, train)
     gate = components.gate(comparison=comparison)
-    configure_task(gate, config.step_timeouts.evals)
+    configure_task(gate, config.step_timeouts.evals, config.executor_tolerations)
     configure_eval(gate, config)
     _s4_env(gate, config.bucket)
     gate.set_env_variable(PIPELINE_RECEIPT_PREFIX_ENV, PIPELINE_RECEIPT_PREFIX)
@@ -517,7 +519,7 @@ def run_evaluation(components, config, inputs, train) -> None:
     verdict = gate.outputs["verdict"]
     with dsl.If(verdict == "pass", name="gate-passed"):
         promotion = components.promote(gate_report=gate.outputs["gate_report"], candidate=candidate)
-        configure_task(promotion, config.step_timeouts.promote)
+        configure_task(promotion, config.step_timeouts.promote, config.executor_tolerations)
         _s4_env(promotion, config.bucket)
         promotion.set_env_variable("EVAL_QUALITY_PROFILE", config.eval_quality_profile)
         promotion.set_env_variable(PIPELINE_RECEIPT_PREFIX_ENV, PIPELINE_RECEIPT_PREFIX)
@@ -525,4 +527,4 @@ def run_evaluation(components, config, inputs, train) -> None:
             _mlflow_env(promotion, config)
     with dsl.Else(name="gate-did-not-pass"):
         rejection = components.reject(verdict=verdict)
-        configure_task(rejection, config.step_timeouts.evals)
+        configure_task(rejection, config.step_timeouts.evals, config.executor_tolerations)

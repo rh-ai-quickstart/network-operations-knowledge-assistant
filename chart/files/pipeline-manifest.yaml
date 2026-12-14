@@ -1510,70 +1510,42 @@ spec:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-collect-2:
               activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-collect-3:
               activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-endpoints-down:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-endpoints-down-2:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-endpoints-down-3:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-endpoints-down-4:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-gate:
               activeDeadlineSeconds: '21600'
               configMapAsVolume:
@@ -1598,20 +1570,12 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-preflight:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-eval-score:
               activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
@@ -1621,20 +1585,12 @@ spec:
               podMetadata:
                 labels:
                   noka-eval-role: score
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-osft-train:
               activeDeadlineSeconds: '43200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-predictor-up:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
@@ -1652,10 +1608,6 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-predictor-up-2:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
@@ -1673,10 +1625,6 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-promote:
               activeDeadlineSeconds: '1800'
               configMapAsVolume:
@@ -1701,10 +1649,6 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-rag-up:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
@@ -1722,20 +1666,12 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-reject-candidate:
               activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-sdg:
               activeDeadlineSeconds: '14400'
               fieldPathAsEnv:
@@ -1753,10 +1689,6 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists
             exec-verify-candidate:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
@@ -1774,7 +1706,3 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
-              tolerations:
-              - effect: NoSchedule
-                key: g6e-gpu
-                operator: Exists

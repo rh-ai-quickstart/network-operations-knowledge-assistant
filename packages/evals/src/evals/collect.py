@@ -137,20 +137,23 @@ def _direct_chat(
     # is usually a batching-dependent loop, not a fixture property: the same
     # checkpoint passed this leg in earlier runs and hit the wall in another
     # (2026-12-11). Ladder per fixture, mirroring _rag_chat: deterministic
-    # re-rolls first, then one sampled draw to break a stable loop.
+    # re-rolls first, then one sampled draw — but only to break a stable
+    # model loop: a TransportError (network blip) stays deterministic.
+    unavailable = False
     for attempt in range(1, DIRECT_REQUEST_ATTEMPTS):
         try:
             return _direct_request(client, endpoints, prompt, question)
-        except (DirectAnswerUnavailable, httpx.TransportError) as error:
-            reason = (
-                str(error) if isinstance(error, DirectAnswerUnavailable) else type(error).__name__
-            )
-            print(
-                f"Direct fixture {fixture_id} retry after attempt {attempt}: {reason}",
-                file=sys.stderr,
-            )
+        except DirectAnswerUnavailable as error:
+            unavailable = True
+            reason = str(error)
+        except httpx.TransportError as error:
+            reason = type(error).__name__
+        print(
+            f"Direct fixture {fixture_id} retry after attempt {attempt}: {reason}",
+            file=sys.stderr,
+        )
     try:
-        return _direct_request(client, endpoints, prompt, question, sampling=True)
+        return _direct_request(client, endpoints, prompt, question, sampling=unavailable)
     except DirectAnswerUnavailable as error:
         raise DirectAnswerUnavailable(f"direct fixture {fixture_id}: {error}") from error
 
@@ -403,6 +406,8 @@ def _copy_prior_collection(args: argparse.Namespace, client, settings) -> None:
     inputs = read_object(args.inputs)
     if inputs.get("collection_reuse_run_id") != args.reuse_prior:
         raise ValueError("--reuse-prior disagrees with the frozen inputs manifest")
+    if not args.artifact_root:
+        raise ValueError("--artifact-root is required with --reuse-prior")
     matches = _prior_collections(client, settings, args.artifact_root, args.reuse_prior).get(
         args.leg, []
     )

@@ -40,7 +40,8 @@ import sys
 from pathlib import Path
 
 import yaml
-from common.evaluation_policy import RAGAS_METRICS
+from common.evaluation_policy import RAGAS_METRICS, REQUIRED_RAGAS_METRICS
+from common.k8s import RUN_LOCAL_EMBEDDING
 from kfp.compiler import Compiler
 from kfp.compiler.compiler_utils import KubernetesManifestOptions
 
@@ -289,7 +290,10 @@ def config_from_values(values: dict) -> PipelineConfig:
     registry_required = values["mlflow"].get("enabled", True)
     base_resources = serving_model.get("resources") or {}
 
-    return PipelineConfig(
+    ragas_metrics = _ragas_metrics(pipelines_values)
+    embedding_url = embedding.get("url", "")
+    reuse_collections_run_id = _reuse_collections_run_id(pipelines_values)
+    config = PipelineConfig(
         images=PipelineImages(
             bootstrap=image_refs.get("bootstrap") or image(values["bootstrap"]),
             evals=image_refs.get("evals") or image(values["evals"]["job"]),
@@ -323,6 +327,7 @@ def config_from_values(values: dict) -> PipelineConfig:
         vllm_args=_without_download_dir(serving_model.get("args") or []),
         vllm_resources=base_resources,
         gpu_tolerations=serving_model.get("tolerations"),
+        executor_tolerations=_executor_tolerations(pipelines_values),
         mlflow_tracking_uri=values["mlflow"]["trackingUrl"] if registry_required else "",
         mlflow_workspace=NAMESPACE_PLACEHOLDER,
         mlflow_experiment=values["evals"]["job"]["experimentName"],
@@ -340,11 +345,11 @@ def config_from_values(values: dict) -> PipelineConfig:
         judge_revision=judge.get("revision", ""),
         judge_key_secret=judge.get("secretName") or judge.get("keySecret", ""),
         ragas_max_workers=(pipelines_values.get("ragasJudge") or {}).get("maxWorkers", 2),
-        ragas_strictness=(pipelines_values.get("ragasJudge") or {}).get("strictness", 3),
+        ragas_strictness=_ragas_strictness(pipelines_values),
         ragas_min_coverage=_ragas_min_coverage(pipelines_values),
-        ragas_metrics=_ragas_metrics(pipelines_values),
+        ragas_metrics=ragas_metrics,
         eval_quality_profile=pipelines_values.get("evalQualityProfile", "strict"),
-        embedding_url=embedding.get("url", ""),
+        embedding_url=embedding_url,
         embedding_revision=embedding.get("revision", ""),
         embedding_key_secret=embedding.get("keySecret", ""),
         mcq_revision=pipelines_values.get("evalMcqRevision", ""),
@@ -354,9 +359,15 @@ def config_from_values(values: dict) -> PipelineConfig:
         vector_store_name=values["bff"].get("ogxVectorStoreName", "noc-corpus"),
         eval_resources=values["evals"]["job"].get("resources"),
         registry_required=registry_required,
-        reuse_collections_run_id=_reuse_collections_run_id(pipelines_values),
+        reuse_collections_run_id=reuse_collections_run_id,
         artifact_base_path=pipelines_values.get("artifactBasePath") or "pipelines",
     )
+    _reject_reuse_with_run_local_embeddings(
+        reuse=reuse_collections_run_id,
+        embedding_url=embedding_url,
+        ragas_metrics=ragas_metrics,
+    )
+    return config
 
 
 def _ragas_min_coverage(pipelines_values: dict) -> float:
@@ -372,6 +383,35 @@ def _ragas_min_coverage(pipelines_values: dict) -> float:
             f"pipelines.ragasJudge.minCoverage must be a fraction in (0, 1], got {value!r}"
         )
     return float(value)
+
+
+def _executor_tolerations(pipelines_values: dict) -> list[dict]:
+    """``pipelines.executorTolerations``: extra tolerations for the
+    lightweight KFP executor pods (default empty — cluster-specific
+    scheduling escape hatch, never a default behavior). Each entry must
+    name a Kubernetes toleration field set; anything else fails loudly at
+    compile."""
+    entries = pipelines_values.get("executorTolerations") or []
+    if not isinstance(entries, list):
+        raise SystemExit("pipelines.executorTolerations must be a list of toleration objects")
+    allowed = {"key", "operator", "value", "effect", "tolerationSeconds"}
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("key") or set(entry) - allowed:
+            raise SystemExit(
+                "pipelines.executorTolerations entries must be toleration objects with "
+                f"fields among: {', '.join(sorted(allowed))}"
+            )
+    return entries
+
+
+def _ragas_strictness(pipelines_values: dict) -> int:
+    """``pipelines.ragasJudge.strictness``: ResponseRelevancy question
+    generations per answer. Validate at compile so an invalid value fails
+    loudly instead of inside eval-score, after hours of collection."""
+    value = (pipelines_values.get("ragasJudge") or {}).get("strictness", 3)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SystemExit(f"pipelines.ragasJudge.strictness must be an integer >= 1, got {value!r}")
+    return value
 
 
 def _ragas_metrics(pipelines_values: dict) -> tuple[str, ...]:
@@ -393,6 +433,11 @@ def _ragas_metrics(pipelines_values: dict) -> tuple[str, ...]:
         raise SystemExit(
             f"pipelines.ragasJudge.metrics must be a subset of: {', '.join(RAGAS_METRICS)}"
         )
+    if not set(REQUIRED_RAGAS_METRICS) <= set(names):
+        raise SystemExit(
+            "pipelines.ragasJudge.metrics must keep the required metrics: "
+            + ", ".join(REQUIRED_RAGAS_METRICS)
+        )
     return tuple(name for name in RAGAS_METRICS if name in set(names))
 
 
@@ -409,6 +454,24 @@ def _reuse_collections_run_id(pipelines_values: dict) -> str:
             f"pipelines.evalReuseCollectionsRunId must be a lowercase run UUID or empty, got {value!r}"
         )
     return value
+
+
+def _reject_reuse_with_run_local_embeddings(
+    reuse: str, embedding_url: str, ragas_metrics: tuple[str, ...]
+) -> None:
+    """Collection reuse skips rag_up, so the per-run OGX embedding service
+    it would bring up never exists — and answer_relevancy (the only RAGAS
+    metric that calls the embedding endpoint) then fails every call in
+    eval-score. Reject the combination at compile time; reuse with
+    run-local embeddings is only valid when answer_relevancy is not in the
+    frozen metric set."""
+    if reuse and embedding_url == RUN_LOCAL_EMBEDDING and "answer_relevancy" in ragas_metrics:
+        raise SystemExit(
+            "pipelines.evalReuseCollectionsRunId cannot run with run-local embeddings "
+            "while answer_relevancy is in pipelines.ragasJudge.metrics: the reuse DAG "
+            "never starts the per-run embedding service. Point evalEmbedding.url at a "
+            "shared embedding endpoint or drop answer_relevancy."
+        )
 
 
 def pipeline_parameters(values: dict) -> dict:

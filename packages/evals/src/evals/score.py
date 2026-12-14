@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from statistics import fmean
 
-from common.evaluation_policy import DEMO_RUBRIC
+from common.evaluation_policy import DEMO_RUBRIC, RAGAS_METRICS
 
 from evals.collect import LEG_PHASES
 from evals.composite import as_finite_score
@@ -373,6 +373,13 @@ def _score(args: argparse.Namespace) -> None:
     rubric = configured_rubric()
     if rubric != inputs["rubric_version"]:
         raise ValueError("scoring rubric disagrees with the frozen manifest")
+    # Fail before hours of scoring if the env metric set drifted from the
+    # one frozen into the manifest at preflight.
+    active_metrics = tuple(configured_ragas_metrics())
+    if list(active_metrics) != inputs.get("ragas_metrics", list(RAGAS_METRICS)):
+        raise ValueError(
+            "EVAL_RAGAS_METRICS disagrees with the ragas_metrics frozen in inputs.json"
+        )
     scorers = build_judge(inputs["judge"], rubric)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if any(args.output_dir.iterdir()):

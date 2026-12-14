@@ -12,7 +12,13 @@ from uuid import UUID
 
 import httpx
 from common.chat_prompt import DEFAULT_SYSTEM_PROMPT
-from common.evaluation_policy import DEMO_RUBRIC, RAGAS_METRICS, RUBRICS, STRICT_RUBRIC
+from common.evaluation_policy import (
+    DEMO_RUBRIC,
+    RAGAS_METRICS,
+    REQUIRED_RAGAS_METRICS,
+    RUBRICS,
+    STRICT_RUBRIC,
+)
 from common.k8s import RUN_LOCAL_EMBEDDING, evaluation_ogx_url
 
 from evals.fixtures import load_contrast_questions, load_off_topic_questions, load_questions
@@ -165,6 +171,23 @@ def configured_judge() -> dict:
     return _configured_identity("EVAL_JUDGE_URL", "EVAL_JUDGE_MODEL", "EVAL_JUDGE_REVISION")
 
 
+def _reject_reuse_with_run_local_embeddings(reuse: str, embedding: dict) -> None:
+    """Collection reuse skips rag_up, so the per-run OGX embedding service
+    never exists — answer_relevancy (the only RAGAS metric that calls the
+    embedding endpoint) would then fail every call in eval-score. The
+    compile step rejects this earlier; this is the preflight backstop."""
+    if (
+        reuse
+        and _required_env("EVAL_EMBEDDING_API_URL") == RUN_LOCAL_EMBEDDING
+        and "answer_relevancy" in configured_ragas_metrics()
+    ):
+        raise PreflightError(
+            "collection reuse cannot run with run-local embeddings while "
+            "answer_relevancy is in EVAL_RAGAS_METRICS: the reuse DAG never "
+            "starts the per-run embedding service"
+        )
+
+
 def configured_embedding(run_id: str) -> dict:
     url = _required_env("EVAL_EMBEDDING_API_URL")
     if url == RUN_LOCAL_EMBEDDING:
@@ -237,6 +260,11 @@ def configured_ragas_metrics() -> tuple[str, ...]:
     names = [name.strip() for name in raw.split(",") if name.strip()]
     if not names or set(names) - set(RAGAS_METRICS) or len(set(names)) != len(names):
         raise PreflightError(f"{RAGAS_METRICS_ENV} must be a subset of: {_SUPPORTED_RAGAS}")
+    if not set(REQUIRED_RAGAS_METRICS) <= set(names):
+        raise PreflightError(
+            f"{RAGAS_METRICS_ENV} must keep the required metrics: "
+            + ", ".join(REQUIRED_RAGAS_METRICS)
+        )
     return tuple(name for name in RAGAS_METRICS if name in set(names))
 
 
@@ -380,6 +408,7 @@ def _full_inputs(args: argparse.Namespace) -> dict:
     frozen_sources = _immutable_inputs(args)
     fixture_metadata, _ = _load_fixture_bundle(args.fixtures_dir)
     judge, embedding = configured_judge(), configured_embedding(args.run_id)
+    _reject_reuse_with_run_local_embeddings(reuse=args.collection_reuse_run_id, embedding=embedding)
     verify_independent_judge(judge, args.base_model, [], [])
     _probe_judge(judge)
     custom_prompt = os.getenv("EVAL_CHAT_SYSTEM_PROMPT")

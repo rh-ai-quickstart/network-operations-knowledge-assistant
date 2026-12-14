@@ -66,8 +66,8 @@ OFF_TOPIC_REPLY = (
 # The model finished its response without visible answer text (a
 # refusal-shaped completion — gpt-oss can end in the analysis channel with no
 # final answer). Evaluation requests record this as a policy_refusal outcome so
-# the quality gate scores it; human users still get a readable reply instead
-# of an empty chat bubble.
+# the quality gate scores it; human users never reach this reply — the
+# production path degrades to FALLBACK_REPLY instead (see _response_events).
 REFUSAL_REPLY = (
     "I could not produce a grounded answer for this question from the "
     "knowledge base. Please try rephrasing the question, or consult the "
@@ -215,18 +215,17 @@ class ChatService:
                     eval_request_id,
                 )
                 yield {"type": EVENT_DELTA, "text": REFUSAL_REPLY}
-                if eval_request_id:
-                    # Retrieval telemetry survives the refusal: the rag-up
-                    # probe proves stack readiness from it, and the collected
-                    # row keeps the passages the model refused to answer on
-                    # (empty when it refused before searching).
-                    yield {
-                        "type": EVENT_EVAL_EVIDENCE,
-                        "request_id": eval_request_id,
-                        "retrieved_contexts": [
-                            _redact_sensitive_data(context) for context in (contexts or [])
-                        ],
-                    }
+                # Retrieval telemetry survives the refusal: the rag-up
+                # probe proves stack readiness from it, and the collected
+                # row keeps the passages the model refused to answer on
+                # (empty when it refused before searching).
+                yield {
+                    "type": EVENT_EVAL_EVIDENCE,
+                    "request_id": eval_request_id,
+                    "retrieved_contexts": [
+                        _redact_sensitive_data(context) for context in (contexts or [])
+                    ],
+                }
                 yield {"type": EVENT_MODEL_REFUSAL}
                 return
         approved_answer = _redact_sensitive_data(answer)

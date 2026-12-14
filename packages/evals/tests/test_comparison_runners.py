@@ -618,7 +618,7 @@ def _prior_leg_objects(
     keys = {
         f"{ARTIFACT_ROOT}/{PRIOR_RUN_ID}/{component}/execution-1/responses/leg.json": leg_json,
         **{
-            f"{ARTIFACT_ROOT}/{PRIOR_RUN_ID}/eval-collect/execution-1/responses/{name}": payload
+            f"{ARTIFACT_ROOT}/{PRIOR_RUN_ID}/{component}/execution-1/responses/{name}": payload
             for name, payload in files.items()
         },
     }

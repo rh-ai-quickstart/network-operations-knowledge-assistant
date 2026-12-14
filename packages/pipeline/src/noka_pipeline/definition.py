@@ -25,15 +25,16 @@ RUN_ID_FIELD = "metadata.labels['pipeline/runid']"
 RUN_ID = f"$({RUN_ID_ENV})"
 
 
-def tolerate_gpu_pool(task: dsl.PipelineTask) -> None:
-    """Let the tiny KFP executor pods land on the tainted GPU pool.
+def apply_executor_tolerations(task: dsl.PipelineTask, tolerations: list[dict] | None) -> None:
+    """Add the deployment's executor tolerations to a KFP executor pod.
 
-    dev02 keeps general pods off GPU nodes with the g6e-gpu NoSchedule
-    taint and the shared CPU pool is saturated, so CPU executors starve
-    while the GPU nodes sit idle. Every executor here is GPU-free and
-    <=2 CPU; without this they stay Pending until a general-pool slot
-    frees up."""
-    add_toleration(task, key="g6e-gpu", operator="Exists", effect="NoSchedule")
+    Chart value ``pipelines.executorTolerations`` (default empty). dev02
+    sets it to its ``g6e-gpu`` NoSchedule taint — the shared CPU pool is
+    saturated, so the tiny GPU-free executors (<=2 CPU) would stay Pending
+    until a general-pool slot frees up. The default stays empty so the
+    public quickstart manifest is not coupled to one cluster's taints."""
+    for toleration in tolerations or []:
+        add_toleration(task, **toleration)
 
 
 # Secrets/ConfigMaps the chart renders that the steps mount.
@@ -135,6 +136,10 @@ class PipelineConfig:
     vllm_args: list[str] | None = None
     vllm_resources: dict | None = None
     gpu_tolerations: list[dict] | None = None
+    # Extra tolerations for the lightweight KFP executor pods
+    # (chart pipelines.executorTolerations, default empty — a
+    # cluster-specific scheduling escape hatch, not a default behavior).
+    executor_tolerations: list[dict] | None = None
     endpoints_wait_seconds: float = 1800.0
     hf_token_secret: str | None = None
     # Chart value pipelines.pipelineName (the constant is the packaged default).
@@ -340,7 +345,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
         corpus_manifest_sha256: str = "",
     ):
         teardown = evaluation.down(phase="all")
-        configure_task(teardown, config.step_timeouts.endpoints)
+        configure_task(teardown, config.step_timeouts.endpoints, config.executor_tolerations)
         with dsl.ExitHandler(exit_task=teardown):
             preflight = evaluation.preflight(
                 dataset_s3_key=dataset_s3_key,
@@ -353,7 +358,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             # Stable dev tag is re-pushed on rebuilds; without Always a node
             # that cached the older build runs stale code.
             set_image_pull_policy(sdg_task, "Always")
-            tolerate_gpu_pool(sdg_task)
+            apply_executor_tolerations(sdg_task, config.executor_tolerations)
             sdg_task.set_env_variable("VLLM_API_BASE", config.teacher_url)
             sdg_task.set_env_variable("TEACHER_MODEL", config.teacher_model)
             if config.teacher_key_secret:
@@ -394,7 +399,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             )
             train_task.set_caching_options(False)
             set_image_pull_policy(train_task, "Always")
-            tolerate_gpu_pool(train_task)
+            apply_executor_tolerations(train_task, config.executor_tolerations)
             set_timeout(train_task, config.step_timeouts.train)
             train_task.after(sdg_task)
             if config.reuse_checkpoint_run_id:

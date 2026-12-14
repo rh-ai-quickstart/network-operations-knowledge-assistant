@@ -11,7 +11,7 @@ from pathlib import Path
 from secrets import token_hex
 from urllib.parse import urlsplit
 
-from common.evaluation_policy import RAGAS_METRICS, RUBRICS
+from common.evaluation_policy import RAGAS_METRICS, REQUIRED_RAGAS_METRICS, RUBRICS
 from common.k8s import RUN_LOCAL_EMBEDDING
 from dotenv.parser import parse_stream
 from noka_pipeline.compile import deep_merge, load_values
@@ -136,15 +136,40 @@ def fraction(env: dict[str, str], name: str, default: float) -> float:
     return parsed
 
 
+def executor_tolerations(env: dict[str, str]) -> list[dict]:
+    """``PIPELINE_EXECUTOR_TOLERATIONS``: JSON list of toleration objects
+    for the lightweight KFP executor pods (chart
+    pipelines.executorTolerations). Empty/unset keeps the chart default
+    ([]). Shape is validated again at compile; here we only fail loudly on
+    malformed JSON so the env typo cannot silently degrade to no
+    tolerations."""
+    raw = (env.get("PIPELINE_EXECUTOR_TOLERATIONS") or "").strip()
+    if not raw:
+        return []
+    try:
+        entries = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"PIPELINE_EXECUTOR_TOLERATIONS must be a JSON list: {error}") from error
+    if not isinstance(entries, list):
+        raise ValueError("PIPELINE_EXECUTOR_TOLERATIONS must be a JSON list")
+    return entries
+
+
 def metric_subset(env: dict[str, str], name: str, default: str) -> list[str]:
     """A comma-separated subset of the supported RAGAS metrics, in the
-    canonical order; empty or unset means every supported metric."""
+    canonical order; empty or unset means every supported metric. The
+    required metrics (faithfulness — the promotion policy indexes them
+    unconditionally) cannot be dropped."""
     raw = (env.get(name) or "").strip() or default
     names = [part.strip() for part in raw.split(",") if part.strip()]
     if not names:
         return []
     if set(names) - set(RAGAS_METRICS) or len(set(names)) != len(names):
         raise ValueError(f"{name} must be a subset of: {', '.join(RAGAS_METRICS)}")
+    if not set(REQUIRED_RAGAS_METRICS) <= set(names):
+        raise ValueError(
+            f"{name} must keep the required metrics: {', '.join(REQUIRED_RAGAS_METRICS)}"
+        )
     return [metric for metric in RAGAS_METRICS if metric in set(names)]
 
 
@@ -634,6 +659,8 @@ def configure_training(
     pipelines["sdgMaxCompletionsPerPrompt"] = integer(
         env, "SDG_MAX_COMPLETIONS_PER_PROMPT", pipelines["sdgMaxCompletionsPerPrompt"], minimum=0
     )
+    if entries := executor_tolerations(env):
+        pipelines["executorTolerations"] = entries
     values["mlflow"]["enabled"] = boolean(env, "ENABLE_MLFLOW", run)
     create_rbac = boolean(env, "MLFLOW_CREATE_RBAC", False)
     values["mlflow"]["rbac"]["create"] = create_rbac

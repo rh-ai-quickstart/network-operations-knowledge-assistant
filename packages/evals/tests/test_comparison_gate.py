@@ -516,3 +516,87 @@ def test_comparison_is_exclusive_from_legacy_modes(bundle, option):
     with pytest.raises(SystemExit) as early_exit:
         gate.main(["--comparison-dir", str(bundle), "--output", "unused", option, "legacy"])
     assert early_exit.value.code == 2
+
+
+def test_metric_subset_cannot_drop_the_required_metrics(bundle):
+    """faithfulness is indexed unconditionally by the promotion policy's
+    absolute checks — a manifest subset dropping it is rejected before the
+    gate reaches the KeyError."""
+    _freeze_inputs_key(bundle, "ragas_metrics", ["context_recall"])
+    exit_code, report = compare(bundle)
+    assert exit_code == 1 and report["status"] == "error"
+    assert "must keep the required metrics" in report["errors"][0]["message"]
+
+
+def _make_row_no_evidence(bundle, fixture_id):
+    """Turn one answerable fixture into a refusal: status policy_refusal,
+    no retrieved contexts — deterministically zero-scored by score.py."""
+    leg = bundle / "osft-rag"
+    rows = [json.loads(line) for line in (leg / "responses.jsonl").read_text().splitlines()]
+    for row in rows:
+        if row["id"] == fixture_id:
+            row["status"] = "policy_refusal"
+            row["retrieved_contexts"] = []
+    (leg / "responses.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    refresh_file_digest(leg, "responses.jsonl")
+
+
+def _rewrite_ragas_rows(bundle, values_for):
+    leg = bundle / "osft-rag"
+    details = [
+        {"id": fixture_id, "values": values_for(fixture_id)} for fixture_id in ANSWERABLE_IDS
+    ]
+    write_json(
+        leg / "ragas.json",
+        {
+            "means": {
+                metric: (
+                    fmean(row["values"][metric] for row in details if metric in row["values"])
+                    if any(metric in row["values"] for row in details)
+                    else 0.7
+                )
+                for metric in RAGAS_METRICS
+            },
+            "scored_counts": {
+                metric: sum(metric in row["values"] for row in details) for metric in RAGAS_METRICS
+            },
+            "expected_counts": dict.fromkeys(RAGAS_METRICS, len(ANSWERABLE_IDS)),
+            "details": details,
+        },
+    )
+    refresh_file_digest(leg, "ragas.json")
+
+
+def test_no_evidence_row_must_carry_every_active_metric(bundle):
+    """Refusals are scored deterministically (never sent to the judge), so
+    an omitting one is a writer bug that could skip the 0.0 penalty."""
+    no_evidence_id = ANSWERABLE_IDS[0]
+    _make_row_no_evidence(bundle, no_evidence_id)
+    _rewrite_ragas_rows(
+        bundle,
+        lambda fixture_id: (
+            {metric: 0.0 for metric in RAGAS_METRICS if metric != "answer_relevancy"}
+            if fixture_id == no_evidence_id
+            else dict.fromkeys(RAGAS_METRICS, 0.7)
+        ),
+    )
+    exit_code, report = compare(bundle)
+    assert exit_code == 1 and report["status"] == "error"
+    assert "must carry a value for every active metric" in report["errors"][0]["message"]
+
+
+def test_empty_row_values_are_valid_partial_evidence(bundle):
+    """A row the judge could not grade at all ({} values) stays valid as
+    long as per-metric coverage meets the frozen floor — the empty dict is
+    not itself an error (fixes the false rejection on valid partial
+    evidence)."""
+    _freeze_min_coverage(bundle, 0.6)
+    uncovered = set(ANSWERABLE_IDS[30:])  # 19/49 ≈ 0.39 uncovered ≈ 0.61 covered
+    _rewrite_ragas_rows(
+        bundle,
+        lambda fixture_id: {} if fixture_id in uncovered else dict.fromkeys(RAGAS_METRICS, 0.7),
+    )
+    exit_code, report = compare(bundle)
+    assert exit_code == 0 and report["status"] == "pass"

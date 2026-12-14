@@ -322,6 +322,12 @@ pipelines:
   # -- Teacher completions per prompt for smoke runs; 0 = the counts
   # defined by each SDG flow.
   sdgMaxCompletionsPerPrompt: 0
+  # -- Extra tolerations for the lightweight KFP executor pods
+  # (GPU-free, <=2 CPU). Default empty: the quickstart manifest stays
+  # cluster-agnostic. A cluster whose shared CPU pool is saturated but
+  # whose tainted GPU nodes sit idle (e.g. dev02's g6e-gpu NoSchedule)
+  # can let the executors schedule there instead of staying Pending.
+  executorTolerations: []
   # -- Legacy alias for evals.job.judge.url/model.
   ragasJudge:
     url: ""
