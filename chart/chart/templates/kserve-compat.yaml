@@ -1,0 +1,43 @@
+{{- if index .Values "llm-service" "enabled" }}
+{{- if eq (include "noka.kserveDeploymentMode" .) "Standard" }}
+{{- $models := include "llm-service.mergeModels" (index .Subcharts "llm-service") | fromJson }}
+{{- range $name, $model := $models }}
+{{- if and $model.enabled (not $model.url) }}
+{{- fail (printf "serving.kserveDeploymentMode=Standard requires disabling the vendored base predictor %s in llm-service.models or global.models; use RawDeployment only on a qualified cluster" $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* Complement guard: the llm-service subchart renders
+       vllm-chat-templates only when it does NOT already exist (lookup
+       anti-pattern — on upgrades Helm then deletes the ConfigMap). This
+       renders it only when it DOES exist, so exactly one copy renders in
+       any cluster state and this release owns it from the first upgrade
+       on. Offline renders fall back to the subchart's copy. */}}
+{{- $existingChatTemplates := lookup "v1" "ConfigMap" .Release.Namespace "vllm-chat-templates" }}
+{{- if $existingChatTemplates }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vllm-chat-templates
+  labels:
+    app: {{ .Release.Name }}
+  annotations:
+    # Never garbage-collect this even if a future render omits it — the
+    # predictor pod cannot start without it.
+    helm.sh/resource-policy: keep
+data:
+  tool_chat_template_llama3.2_json.jinja: |-
+{{ .Files.Get "files/tool_chat_template_llama3.2_json.jinja" | indent 4 }}
+  tool_chat_template_llama3.2_pythonic.jinja: |-
+{{ .Files.Get "files/tool_chat_template_llama3.2_pythonic.jinja" | indent 4 }}
+  tool_chat_template_qwen.jinja: |-
+{{ .Files.Get "files/tool_chat_template_qwen.jinja" | indent 4 }}
+{{- end }}
+{{- /* No huggingface-secret here anymore. The subchart's ServingRuntime
+       env used to read it unconditionally, which forced this chart to
+       commit a Secret with an EMPTY HF_TOKEN — and an empty token breaks
+       anonymous pulls of ungated repos (the model-sync.yaml trap). The
+       parent now overrides llm-service.servingRuntime.env (values.yaml)
+       to reference the shared hf-token Secret with optional: true, so
+       with no token configured the env is simply unset. */}}
+{{- end }}

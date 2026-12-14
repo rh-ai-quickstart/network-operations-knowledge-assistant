@@ -1,0 +1,132 @@
+{{- $phaseName := .Values.orchestration.jobs.bootstrapName }}
+{{- if (or (not .Values.orchestration.enabled) $phaseName) }}
+{{- $bootstrapImage := include "noka.image" (dict "root" . "component" .Values.bootstrap) -}}
+# One-shot hook: uploads the demo corpus to S4, optionally fetches GSMA
+# subsets, and on cpu-dev fetches pre-built artifacts (model GGUF) onto the
+# shared models volume.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  {{- include "noka.phaseJobMetadata" (dict "root" . "name" "bootstrap" "phaseName" $phaseName "weight" "0") | nindent 2 }}
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        app: bootstrap
+    spec:
+      restartPolicy: Never
+      {{- if include "noka.cpuModelRegistry" . }}
+      # Platform-MLflow registry access (see mlflow-rbac.yaml).
+      serviceAccountName: {{ .Values.mlflow.serviceAccount }}
+      {{- end }}
+      {{- if index .Values "aws-compatible-storage" "enabled" }}
+      initContainers:
+        - name: wait-for-s4
+          image: {{ $bootstrapImage | quote }}
+          imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
+          command: ["curl"]
+          args:
+            - --fail
+            - --silent
+            - --show-error
+            - --output
+            - /dev/null
+            - --retry
+            - "12"
+            - --retry-all-errors
+            - --retry-delay
+            - "5"
+            - --max-time
+            - "5"
+            - "http://s4:{{ index .Values "aws-compatible-storage" "server" "port" }}/api"
+      {{- end }}
+      containers:
+        - name: bootstrap
+          image: {{ $bootstrapImage | quote }}
+          # Always: the tag is stable and re-pushed on rebuilds
+          imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              python -m bootstrap upload-corpus
+              {{- if .Values.corpus.gsma.enabled }}
+              python -m bootstrap fetch-gsma
+              {{- end }}
+              {{- if eq .Values.serving.device "cpu-dev" }}
+              python -m bootstrap fetch-artifacts || echo "no pre-built artifacts in S4 yet (llama-server will fall back to MODEL_URL)"
+              {{- end }}
+          env:
+            {{- include "noka.s4Env" . | nindent 12 }}
+            {{- if .Values.corpus.gsma.enabled }}
+            - name: GSMA_SOURCES
+              value: {{ .Values.corpus.gsma.sources | quote }}
+            - name: GSMA_PER_SOURCE
+              value: {{ .Values.corpus.gsma.perSource | quote }}
+            - name: GSMA_3GPP_RELEASE
+              value: {{ .Values.corpus.gsma.threeGppRelease | quote }}
+            {{- end }}
+            {{- if eq .Values.serving.device "cpu-dev" }}
+            - name: ARTIFACTS_DIR
+              value: /artifacts
+            # Where the served GGUF lands (relative to /artifacts, the
+            # only mounted volume).
+            - name: SERVED_MODEL_PATH
+              value: {{ trimPrefix "/artifacts/" (include "noka.cpuModelPath" .) | quote }}
+            {{- end }}
+            {{- if include "noka.cpuModelRegistry" . }}
+            # MLFLOW_MODEL_NAME switches fetch-artifacts to registry
+            # resolution: use the version's s3:// source, or self-stage
+            # from MODEL_URL once on a fresh cluster.
+            - name: MLFLOW_TRACKING_URI
+              value: {{ .Values.mlflow.trackingUrl | quote }}
+            - name: MLFLOW_WORKSPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: MLFLOW_MODEL_NAME
+              value: {{ .Values.serving.cpu.modelRegistry.modelName | default (printf "%s-gguf" (include "noka.modelName" .)) | quote }}
+            # Per-connection CA (NOT SSL_CERT_FILE — see packages/common/src/common/mlflow.py).
+            - name: MLFLOW_CA_FILE
+              value: /etc/mlflow-ca/service-ca.crt
+            {{- end }}
+            {{- with .Values.serving.cpu.modelUrl }}
+            # One-time staging source when the registry has no version yet.
+            - name: MODEL_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- include "noka.hfTokenEnv" . | nindent 12 }}
+          {{- if eq .Values.serving.device "cpu-dev" }}
+          volumeMounts:
+            - name: models
+              mountPath: /artifacts
+            {{- if include "noka.cpuModelRegistry" . }}
+            - name: mlflow-ca
+              mountPath: /etc/mlflow-ca
+              readOnly: true
+            {{- end }}
+          {{- end }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      {{- if eq .Values.serving.device "cpu-dev" }}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: llama-models
+        {{- if include "noka.cpuModelRegistry" . }}
+        # Service-serving CA for the platform MLflow's TLS cert.
+        - name: mlflow-ca
+          configMap:
+            name: openshift-service-ca.crt
+        {{- end }}
+      {{- end }}
+{{- end }}

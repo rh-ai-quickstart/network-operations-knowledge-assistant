@@ -1,0 +1,229 @@
+{{- if and .Values.pipelines.enabled .Values.pipelines.rbac.create }}
+# RBAC for the pipeline RUN PODS. DSPO runs every workflow under its own
+# `pipeline-runner-<pipelines.name>` service account (the operator's Role
+# covers secrets/configmaps/PVCs only); the chain's steps need more:
+# TrainJobs, InferenceServices, Deployments, Services, and platform-MLflow
+# access (see templates/mlflow-rbac.yaml).
+# pipelines.rbac.create=false expects these pre-provisioned out-of-band
+# (same escape hatch as mlflow.rbac.create).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-runner-{{ .Values.pipelines.name }}-noka-steps
+  labels:
+    app: {{ .Values.pipelines.name }}
+rules:
+  - apiGroups:
+      - trainer.kubeflow.org
+    resources:
+      - trainjobs
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - serving.kserve.io
+    resources:
+      - inferenceservices
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - services
+      - configmaps
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+  - apiGroups:
+      - apps
+    resources:
+      - replicasets
+    verbs:
+      - get
+  - apiGroups:
+      - discovery.k8s.io
+    resources:
+      - endpointslices
+    verbs:
+      - list
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - networkpolicies
+    verbs:
+      - get
+      - create
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-runner-{{ .Values.pipelines.name }}-noka-steps
+  labels:
+    app: {{ .Values.pipelines.name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-runner-{{ .Values.pipelines.name }}-noka-steps
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.mlflow.enabled }}
+---
+# Platform-MLflow edit for the run pods: evals logs the gating run,
+# promote registers the checkpoint.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-runner-{{ .Values.pipelines.name }}-mlflow-edit
+  labels:
+    app: {{ .Values.pipelines.name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-edit
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+---
+# Platform-MLflow reads for experiment lookup and registry verification.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-runner-{{ .Values.pipelines.name }}-mlflow-view
+  labels:
+    app: {{ .Values.pipelines.name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-view
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+---
+# Registry READS: same caveat as templates/mlflow-rbac.yaml — without
+# read verbs the search endpoints return empty lists and promote's
+# re-registration check would silently re-register every run.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipeline-runner-{{ .Values.pipelines.name }}-registry-read
+  labels:
+    app: {{ .Values.pipelines.name }}
+rules:
+  - apiGroups:
+      - mlflow.kubeflow.org
+    resources:
+      - registeredmodels
+    verbs:
+      - get
+      - list
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipeline-runner-{{ .Values.pipelines.name }}-registry-read
+  labels:
+    app: {{ .Values.pipelines.name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipeline-runner-{{ .Values.pipelines.name }}-registry-read
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}
+
+{{- if and .Values.pipelines.enabled .Values.pipelines.gate.url }}
+{{- $tenant := .Values.pipelines.gate.namespace | default .Release.Namespace }}
+{{- $identity := printf "%s/%s" .Release.Namespace .Values.pipelines.name }}
+{{- $name := printf "noka-eval-hub-%s" (sha256sum $identity | trunc 12) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $tenant }}
+rules:
+  - apiGroups: ["trustyai.opendatahub.io"]
+    resources: ["providers"]
+    verbs: ["get"]
+  - apiGroups: ["trustyai.opendatahub.io"]
+    resources: ["evaluations"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $tenant }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.pipelines.gate.create }}
+---
+# Own-instance gate: the TrustyAI operator provisions the
+# evalhub-tenant-admin Role (full job lifecycle: evaluations,
+# providers, collections, status-events, experiments) in the
+# instance namespace; bind the run SA to it. The Role above stays
+# for external instances with narrower pre-provisioned RBAC.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-tenant-admin
+  namespace: {{ $tenant }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: evalhub-tenant-admin
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

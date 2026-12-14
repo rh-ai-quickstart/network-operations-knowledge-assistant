@@ -1,0 +1,51 @@
+{{- if index .Values "aws-compatible-storage" "enabled" }}
+{{- /* The S4 gateway's supervisord (PID 1) inherits the container's 1024
+       soft fd limit, and RGW leaks descriptors under sustained multipart
+       checkpoint traffic: on 2026-12-08 the gateway had exhausted them and
+       failed every S3 upload with errno 24 (CreateMultipartUpload 500s),
+       which failed an otherwise-passed promotion. supervisord raises its
+       own soft limit to ``minfds`` at startup and every child (rgw,
+       nodejs) inherits it. This config is otherwise a byte-faithful
+       mirror of the pinned image's /etc/supervisord.conf — re-diff it
+       whenever the aws-compatible-storage image tag changes. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: s4-supervisord
+  labels:
+    app.kubernetes.io/name: s4-supervisord
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+data:
+  supervisord.conf: |
+    [supervisord]
+    nodaemon=true
+    minfds={{ index .Values "aws-compatible-storage" "supervisordMinFiles" | default 65536 }}
+    logfile=/var/log/supervisord.log
+    pidfile=/var/run/supervisord.pid
+    loglevel=info
+
+    [program:rgw]
+    command=/usr/bin/radosgw --cluster ceph --default-log-to-stderr=true --err-to-stderr=true --default-log-to-file=false --foreground -n client.rgw --no-mon-config
+    priority=10
+    autostart=true
+    autorestart=true
+    startsecs=5
+    startretries=3
+    stdout_logfile=/dev/stdout
+    stdout_logfile_maxbytes=0
+    stderr_logfile=/dev/stderr
+    stderr_logfile_maxbytes=0
+
+    [program:nodejs]
+    command=node /opt/app-root/bin/s4/backend/dist/server.js
+    directory=/opt/app-root/bin/s4/backend
+    priority=20
+    autostart=true
+    autorestart=true
+    startsecs=10
+    startretries=3
+    stdout_logfile=/dev/stdout
+    stdout_logfile_maxbytes=0
+    stderr_logfile=/dev/stderr
+    stderr_logfile_maxbytes=0
+{{- end }}

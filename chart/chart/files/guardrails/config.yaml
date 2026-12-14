@@ -1,0 +1,22 @@
+# NeMo Guardrails configuration for the NOKA live chat flow.
+#
+# The rails are deliberately LLM-free (pattern actions only, see
+# actions.py): checks are deterministic and need no model access; the
+# main model entry below is a placeholder these flows never call.
+#
+# The BFF applies these rails to user input. It redacts sensitive data
+# from the completed answer, citations, and evaluation evidence locally.
+#
+# The main model literal is the packaged default (gpt-oss-20b): the
+# chart rewrites it at render time to serving.modelId's short name
+# (templates/guardrails.yaml). Keep it in sync with the BFF's
+# DEFAULT_GUARDRAILS_CHECK_MODEL (pinned by test_guardrails_config.py).
+models:
+  - type: main
+    engine: openai
+    model: gpt-oss-20b
+rails:
+  input:
+    flows:
+      - detect_sensitive_data
+      - check_network_operations_topic

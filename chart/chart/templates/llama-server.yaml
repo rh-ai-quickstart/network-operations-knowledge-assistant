@@ -1,0 +1,120 @@
+{{- if eq .Values.serving.device "cpu-dev" }}
+{{- /* Prefixed cpu-dev render guard: the ogx-ai subchart probes the raw
+       ogx-ai.models.noka-llm.url in its wait-for-models init container,
+       and subchart values cannot be templated by this chart. With
+       global.prefixedServiceNames the llama-server Service is renamed to
+       "<release>-llama-server", so the values-dev.yaml default url would
+       target a Service that no longer exists and the OGX pod would retry
+       forever — fail the render with the remediation instead. Detection
+       mirrors the ogx-run-config guard: the url host's first DNS label. */}}
+{{- if and .Values.global.prefixedServiceNames (index .Values "ogx-ai" "enabled") }}
+{{- $ogxUrl := index .Values "ogx-ai" "models" "noka-llm" "url" }}
+{{- $ogxHost := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://" $ogxUrl "" }}
+{{- if eq (regexFind "^[^.:/]+" $ogxHost) "llama-server" }}
+{{- fail (printf "prefixed cpu-dev deploy: ogx-ai.models.noka-llm.url still names the unprefixed llama-server Service (the ogx-ai subchart's wait-for-models init container reads the raw url and would retry forever against the renamed-away Service) — redeploy with --set \"ogx-ai.models.noka-llm.url=http://%s-llama-server:8080/v1\" or unset global.prefixedServiceNames" .Release.Name) }}
+{{- end }}
+{{- end }}
+# Development flag (serving.device: cpu-dev, chart/values-dev.yaml):
+# llama.cpp serving the GGUF for local iteration and the Kind CI E2E,
+# which have no OpenShift AI serving operators (real serving is vLLM +
+# KServe). The GGUF comes from the shared models volume (bootstrap
+# fetch-artifacts) or falls back to MODEL_URL download.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llama-models
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.serving.cpu.modelsVolumeSize }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama-server
+  labels:
+    app: llama-server
+spec:
+  replicas: 1
+  # Recreate: single replica on an RWO PVC — a rolling update deadlocks
+  # on Multi-Attach whenever the new pod schedules on a different node.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llama-server
+  template:
+    metadata:
+      labels:
+        app: llama-server
+      annotations:
+        # See bff.yaml: forces a rollout on every helm upgrade (stable dev tag).
+        noka.io/helm-revision: {{ .Release.Revision | quote }}
+    spec:
+      containers:
+        - name: llama-server
+          image: "{{ include "noka.image" (dict "root" . "component" (dict "image" "noka-llama-server")) }}"
+          imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          env:
+            # Where bootstrap fetch-artifacts stages the GGUF
+            - name: MODEL_PATH
+              value: {{ include "noka.cpuModelPath" . | quote }}
+            {{- with .Values.serving.cpu.modelUrl }}
+            - name: MODEL_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: CTX_SIZE
+              value: {{ .Values.serving.cpu.ctxSize | quote }}
+            {{- include "noka.hfTokenEnv" . | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 40 # model download on first start is slow
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 10
+          volumeMounts:
+            - name: models
+              mountPath: /artifacts
+          resources:
+            requests:
+              cpu: {{ .Values.serving.cpu.cpuRequest }}
+              memory: {{ .Values.serving.cpu.memoryRequest }}
+            limits:
+              cpu: {{ .Values.serving.cpu.cpuLimit }}
+              memory: {{ .Values.serving.cpu.memoryLimit }}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: llama-models
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "noka.serviceName" (dict "root" . "name" "llama-server") }}
+  labels:
+    app: llama-server
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      targetPort: 8080
+      protocol: TCP
+      name: http
+  selector:
+    app: llama-server
+{{- end }}

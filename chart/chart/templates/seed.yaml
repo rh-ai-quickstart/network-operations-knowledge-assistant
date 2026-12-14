@@ -1,0 +1,64 @@
+{{- $phaseName := .Values.orchestration.jobs.seedName }}
+{{- if (or (not .Values.orchestration.enabled) $phaseName) }}
+# Corpus seeding: a single Docling parse of the S4 corpus prefixes feeds
+# both downstream paths — HybridChunker chunks into the OGX vector store
+# (one pre-chunked file per attach), and the HierarchicalChunker output
+# to S4 as the SDG FT dataset (sdg/ft_dataset.jsonl).
+# Stays a hook Job (the Kind E2E runs it on every PR); runs after the
+# bootstrap job (hook weight 5 > 0).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  {{- include "noka.phaseJobMetadata" (dict "root" . "name" "seed" "phaseName" $phaseName "weight" "5") | nindent 2 }}
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: seed
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: seed
+          image: "{{ include "noka.image" (dict "root" . "component" .Values.bootstrap) }}"
+          # Always: the tag is stable and re-pushed on rebuilds
+          imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
+          command: ["python", "-m", "bootstrap", "seed-corpus"]
+          env:
+            - name: OGX_BASE_URL
+              value: http://ogx-ai:8321
+            # How long the job polls OGX /v1/health before giving up
+            # (the job runs as a post-install hook, before OGX is ready).
+            - name: OGX_WAIT_SECONDS
+              value: {{ .Values.corpus.ogxWaitSeconds | quote }}
+            # Same store the BFF resolves (bff.ogxVectorStoreName): the
+            # seed job creates it, the BFF reads it.
+            - name: OGX_VECTOR_STORE_NAME
+              value: {{ .Values.bff.ogxVectorStoreName | quote }}
+            # Same model as the OGX run-config's default_embedding_model
+            # (values `embedding.*`), so both stay on one model. The
+            # provider prefix follows embedding.provider (helper) — the
+            # vllm path registers the model under embedding-vllm.
+            - name: EMBEDDING_MODEL
+              value: {{ printf "%s/%s" (include "noka.embeddingProviderId" .) .Values.embedding.modelId | quote }}
+            # HybridChunker token counting must use the tokenizer of the
+            # model that actually embeds the chunks, so the seed defaults
+            # to embedding.modelId instead of the process default —
+            # overriding the embedding model (e.g. the 600M vllm-pooling
+            # one) re-targets the chunker tokenizer with it.
+            - name: CHUNK_TOKENIZER_MODEL
+              value: {{ .Values.embedding.modelId | quote }}
+            - name: EMBEDDING_DIMENSION
+              value: {{ .Values.embedding.dimension | quote }}
+            {{- include "noka.s4Env" . | nindent 12 }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+{{- end }}

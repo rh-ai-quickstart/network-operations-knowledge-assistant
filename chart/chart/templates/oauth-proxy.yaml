@@ -1,0 +1,49 @@
+{{- if .Values.auth.enabled }}
+{{- if not .Values.ui.route.host }}
+{{- fail "auth.enabled requires ui.route.host — the OAuth redirect URL is derived from it" }}
+{{- end }}
+{{- if not .Values.auth.clientId }}
+{{- fail "auth.enabled requires auth.clientId (the OAuthClient name)" }}
+{{- end }}
+{{- if and .Values.auth.createResources (not .Values.auth.clientSecret) }}
+{{- fail "auth.createResources requires auth.clientSecret" }}
+{{- end }}
+{{- if and .Values.auth.createResources (not .Values.auth.cookieSecret) }}
+{{- fail "auth.createResources requires auth.cookieSecret" }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  # The oauth-proxy validates tokens through this ServiceAccount; see
+  # docs/demo-script.md for the cluster prerequisites.
+  name: noka-oauth-proxy
+  labels:
+    app: bff
+{{- if .Values.auth.createResources }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Values.auth.secretName }}
+  labels:
+    app: bff
+type: Opaque
+stringData:
+  client-secret: {{ .Values.auth.clientSecret | quote }}
+  cookie-secret: {{ .Values.auth.cookieSecret | quote }}
+---
+# Cluster-scoped: creating it needs elevated permissions. When the release
+# is installed without them, pre-provision the OAuthClient instead
+# (auth.createResources: false) — the failure is a loud install error.
+apiVersion: oauth.openshift.io/v1
+kind: OAuthClient
+metadata:
+  name: {{ .Values.auth.clientId }}
+  labels:
+    app: noka
+secret: {{ .Values.auth.clientSecret | quote }}
+redirectURIs:
+  - {{ printf "https://%s/oauth2/callback" .Values.ui.route.host | quote }}
+grantMethod: auto
+{{- end }}
+{{- end }}

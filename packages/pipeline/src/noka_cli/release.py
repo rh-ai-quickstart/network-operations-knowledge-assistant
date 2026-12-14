@@ -220,7 +220,25 @@ class Release:
             *self._write_values(deployment),
             write=True,
         )
+        self._keep_bucket_storage(deployment)
         return int(self.status()["version"])
+
+    def _keep_bucket_storage(self, values: dict) -> None:
+        """Pin helm.sh/resource-policy=keep on the S4 data PVC after apply.
+
+        The aws-compatible-storage subchart has no per-PVC annotation hook
+        (commonAnnotations would keep every workload on uninstall), and
+        its bucket PVC is helm-owned: without this annotation an uninstall
+        deletes the PVC and with it the frozen dataset, model mirrors,
+        and promoted checkpoints.
+        """
+        subchart = values.get("aws-compatible-storage", {})
+        storage = (subchart.get("storage") or {}).get("data") or {}
+        pvc = (
+            storage.get("existingClaim")
+            or f"{subchart.get('fullnameOverride') or 'aws-compatible-storage'}-data"
+        )
+        self.cluster.oc("annotate", "pvc", pvc, "helm.sh/resource-policy=keep", "--overwrite")
 
     def status(self) -> dict:
         try:

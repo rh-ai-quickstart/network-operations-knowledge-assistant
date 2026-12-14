@@ -1,0 +1,55 @@
+{{- if .Values.pipelines.enabled }}
+# Data Science Pipeline Application: the platform orchestration vehicle
+# for the fine-tuning chain (SDG → OSFT TrainJob → evals → promotion).
+#
+# PREREQUISITE (needs cluster approval, do not apply silently): the Data
+# Science Pipelines operator. The Kind CI cluster has no DSPO and keeps
+# pipelines disabled (chart/values-ci.yaml).
+#
+# Object storage reuses S4 (same s4-credentials Secret and bucket as the
+# hook Jobs); artifacts land under the `pipelines` basePath. Enabling
+# this deploys the DSPA control plane (api-server, agents,
+# workflow-controller, MariaDB, MLMD) into the namespace.
+apiVersion: datasciencepipelinesapplications.opendatahub.io/v1
+kind: DataSciencePipelinesApplication
+metadata:
+  name: {{ .Values.pipelines.name }}
+  labels:
+    app.kubernetes.io/name: {{ .Values.pipelines.name }}
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+spec:
+  apiServer:
+    # The Iris sample pipeline is demo noise in a purpose-built namespace.
+    enableSamplePipeline: false
+    # Kubernetes-native pipeline store: Pipeline/PipelineVersion CRs
+    # (templates/pipeline.yaml) instead of the api-server's database.
+    pipelineStore: kubernetes
+    # OAuth delegates authn/authz to the Kubernetes token: the trigger
+    # token needs pipeline RBAC; run pods use their own SA, not this Route.
+    enableOauth: true
+  database:
+    mariaDB: {}
+  objectStorage:
+    externalStorage:
+      # The host must be the namespace FQDN, not the bare short name the
+      # hook Jobs use: the DSPO's object-store connectivity check runs
+      # from the operator's namespace, where bare "s4" does not resolve
+      # and the DSPA wedges in ObjectStoreAvailable=FailingToDeploy.
+      host: s4.{{ .Release.Namespace }}.svc.cluster.local
+      port: "7480"
+      scheme: http
+      bucket: {{ .Values.bootstrap.bucket | quote }}
+      basePath: {{ .Values.pipelines.artifactBasePath | quote }}
+      s3CredentialsSecret:
+        secretName: s4-credentials
+        accessKey: AWS_ACCESS_KEY_ID
+        secretKey: AWS_SECRET_ACCESS_KEY
+---
+# KFP uses the ConfigMap name for the Pod volume, which needs a DNS label.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: noka-pipeline-service-ca
+  annotations:
+    service.beta.openshift.io/inject-cabundle: "true"
+{{- end }}

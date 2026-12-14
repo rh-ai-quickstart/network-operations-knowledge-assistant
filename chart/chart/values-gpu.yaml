@@ -1,0 +1,83 @@
+---
+# GPU path — vLLM + KServe (llm-service subchart) serving gpt-oss-20b.
+# Layered on chart/values.yaml:  -f chart/values-gpu.yaml
+serving:
+  device: gpu
+
+llm-service:
+  device: gpu
+
+  models:
+    gpt-oss-20b:
+      # GPU nodes on the target cluster carry NoSchedule taints keyed by
+      # instance family (g5-gpu = A10G, g6e-gpu = L40S); the subchart
+      # default only covers nvidia.com/gpu.
+      tolerations:
+        - key: nvidia.com/gpu
+          effect: NoSchedule
+          operator: Exists
+        - key: g5-gpu
+          effect: NoSchedule
+          operator: Exists
+        - key: g6e-gpu
+          effect: NoSchedule
+          operator: Exists
+      # Helm replaces arg lists wholesale — the base CPU args are restated
+      # plus the GPU ones.
+      args:
+        - --tool-call-parser
+        - openai
+        - --enable-auto-tool-choice
+        # Must be >= ogx-ai.models.noka-llm.maxTokens below (OGX derives
+        # the completion cap from it); raised from the 8k CPU default so
+        # generation still fits once RAG prompts inflate past ~7k tokens.
+        - --max-model-len
+        - "32768"
+        - --gpu-memory-utilization
+        - "0.9"
+        # Lands the HF snapshot on the persistent model-cache PVC.
+        - --download-dir
+        - /model-cache
+        # gpt-oss-20b's generation_config.json carries no sampling keys,
+        # so vLLM would sample at temperature=1.0/top_p=1.0 — at that
+        # temperature the fine-tune intermittently emits its base-model
+        # refusal ("I'm sorry, I can't help with that.") on on-topic
+        # questions (APPENG-7269). Pin greedy decoding as the server-side
+        # default (merged over the model's generation_config.json).
+        - --override-generation-config
+        - '{"temperature": 0}'
+      resources:
+        limits:
+          cpu: "8"
+          memory: 16Gi
+          nvidia.com/gpu: "1"
+        requests:
+          cpu: "4"
+          memory: 8Gi
+          nvidia.com/gpu: "1"
+
+ogx-ai:
+  models:
+    noka-llm:
+      # Must stay <= the vLLM --max-model-len above; raised here together
+      # with it (the base CPU value is 8192).
+      maxTokens: 32768
+
+osft:
+  # One 48 GB GPU per pod. For 80 GB GPUs use four total GPU workers.
+  numNodes: 8
+  resources:
+    requests:
+      memory: 52Gi
+    limits:
+      memory: 56Gi
+  tolerations:
+    - key: nvidia.com/gpu
+      effect: NoSchedule
+      operator: Exists
+    - key: g6e-gpu
+      effect: NoSchedule
+      operator: Exists
+
+# bff.modelHealthUrl needs no override: both real serving paths point at
+# the same predictor Service (gpt-oss-20b-vllm:80/health).

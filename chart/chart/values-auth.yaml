@@ -1,0 +1,30 @@
+# OAuth posture overlay for authenticated deployments behind a shared
+# OpenShift route. Mapped to AUTH_ENABLED=true by the Makefile (layered the
+# same way values-gpu.yaml is mapped to SERVING_DEVICE=gpu):
+#
+#   make deploy AUTH_ENABLED=true
+#   or AUTH_ENABLED=true in .env — applies to every `make deploy` and
+#   `make up` from this checkout.
+#
+# Cluster-scoped prerequisites (NOT created by this chart; see `auth:` in
+# values.yaml): an OAuthClient named `auth.clientId` with grantMethod auto
+# and redirect URI https://<ui.route.host>/oauth2/callback, and the
+# client-secret/cookie-secret in the `auth.secretName` Secret. The chart
+# then injects the oauth-proxy sidecar on the BFF pod and sets
+# AUTH_ENABLED=true there, scoping sessions per forwarded user.
+auth:
+  enabled: true
+  clientId: noka
+
+# The route host for this deployment — the login redirect URL and the cookie
+# domain derive from it. Change it to the route you actually deploy.
+ui:
+  route:
+    host: ui-noka-ofridman.apps.ai-dev02.kni.syseng.devcluster.openshift.com
+
+# No promoted checkpoint is pinned on this deployment; keep the chatbot
+# serving the base model instead of rendering zero replicas. Deploys that
+# pass SERVING_CHECKPOINT_URI render a promoted predictor and are unaffected
+# by this value.
+serving:
+  requirePromotedCheckpoint: false

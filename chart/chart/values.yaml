@@ -1,0 +1,907 @@
+---
+# ═══════════════════════════════════════════════════════════════
+# Network Operations Knowledge Assistant — chart values
+#
+# Device-keyed serving: real serving is always vLLM + KServe
+# (llm-service subchart). Default is the CPU path; GPU via
+# -f chart/values-gpu.yaml; cpu-dev (self-serve llama.cpp,
+# values-dev.yaml) is a local/Kind-CI dev flag, no serving operators.
+# All three render cleanly under `helm template`.
+# ═══════════════════════════════════════════════════════════════
+
+global:
+  imageRegistry: quay.io/rh-ai-quickstart
+  # -- Tag for the application images. Stable dev tag: rebuilds re-push it,
+  # and the chart forces a rollout on every upgrade (revision annotation +
+  # imagePullPolicy: Always), so a re-pushed same-tag image is picked up.
+  imageTag: "0.1.0"
+  # -- Prefix chart-rendered Service names with the release name (avoids
+  # collisions with other charts in the same namespace). All in-chart
+  # references follow the toggle. A prefixed cpu-dev deploy additionally
+  # needs the ogx-ai url --set — see the caveat in values-dev.yaml.
+  prefixedServiceNames: false
+
+# W-04 runs bootstrap jobs outside the release so serving upgrades do not reseed.
+orchestration:
+  enabled: false
+  evalDefaults:
+    baseGpuStorage: 40Gi
+    ogxStorage: 10Gi
+    databaseStorage: 10Gi
+    retrievalProbeQuery: What are the standard BGP route dampening thresholds?
+  # The CLI supplies one content-keyed name only while rendering that Job.
+  jobs:
+    bootstrapName: ""
+    seedName: ""
+    modelSyncName: ""
+
+# ─── Serving (device-keyed) ────────────────────────────────────
+serving:
+  # -- "cpu" (default), "gpu" (values-gpu.yaml), or "cpu-dev"
+  # (values-dev.yaml — local/dev flag, never used for real serving).
+  device: cpu
+  # -- Served model id; the single source of truth — the BFF health URL,
+  # eval endpoints, OGX registration, MLflow registry name, osft.baseModel,
+  # and guardrails config all derive from it. On a model swap also set the
+  # llm-service.models entry and ogx-ai.models.noka-llm.url; stale values
+  # fail the render loudly instead of deploying a broken chat path.
+  modelId: openai/gpt-oss-20b
+  # -- Mode for promoted and pipeline evaluation predictors. The vendored
+  # base predictor supports RawDeployment only.
+  kserveDeploymentMode: RawDeployment
+  # -- GPU serving override. Pin a promoted S4 checkpoint and disable the
+  # corresponding llm-service.models entry to take over its stable Service.
+  promotedCheckpointUri: ""
+  promotedManifestSha256: ""
+  # -- Optional node labels for the promoted predictor, independent of training.
+  promotedNodeSelector: {}
+  # -- Total input and output context for the promoted predictor.
+  promotedMaxModelLen: 32768
+  promotedCheckpointStorage: 40Gi
+  promotedFetchResources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  # -- Keep chatbot workloads stopped until a promoted checkpoint is configured.
+  requirePromotedCheckpoint: true
+  # W-04 keeps the UI and BFF stopped while the selected predictor starts.
+  holdChatbot: false
+  # -- Existing Secret with an HF_TOKEN key for parent chart workloads.
+  # Defaults to the optional hf-token Secret, also used by the vendored
+  # vLLM ServingRuntime. An absent optional Secret permits anonymous pulls.
+  hfTokenSecret: ""
+
+  # Rendered only when serving.device: cpu-dev (chart/values-dev.yaml).
+  cpu:
+    # -- Where llama-server expects the GGUF (shared volume). Empty =
+    # derived from serving.modelId's short name
+    # (/artifacts/models/<name>.gguf).
+    modelPath: ""
+    # -- GGUF download URL used when the model is not on the shared volume.
+    modelUrl: ""
+    ctxSize: 8192
+    memoryRequest: 12Gi
+    memoryLimit: 16Gi
+    cpuRequest: "1"
+    cpuLimit: "4"
+    # -- Shared volume for the bootstrap fetch-artifacts job -> llama-server.
+    modelsVolumeSize: 25Gi
+    # -- Resolve the served GGUF through the platform MLflow model registry
+    # (requires mlflow.enabled) so deploys reuse the staged model. Set false
+    # for the plain S4/modelUrl path (CI does); a fresh cluster self-stages
+    # once from modelUrl.
+    modelRegistry:
+      enabled: true
+      # -- Registered-model name for the GGUF. Empty = derived from
+      # serving.modelId's short name (<name>-gguf).
+      modelName: ""
+
+# ─── Application components ─────────────────────────────────────
+
+bff:
+  image: noka-bff
+  replicas: 1
+  # -- OGX vector store name (the seed job creates it).
+  ogxVectorStoreName: noc-corpus
+  # -- Empty = derived from serving.modelId (the predictor Service);
+  # values-dev.yaml repoints it at the llama-server Service.
+  modelHealthUrl: ""
+  # -- httpx timeout (seconds) for the OGX chat stream — a per-read-gap
+  # timeout, not a whole-request budget. Keep it above the longest silent
+  # mid-chat gap (CPU-served models go silent for minutes).
+  modelTimeoutSeconds: "900"
+  # -- Per-request cap on built-in file_search calls (OGX max_tool_calls).
+  # Models that ask for additional searches mid-answer get them executed
+  # when this is raised; at 1 the extras are skipped server-side, which
+  # intermittently degraded RAG eval requests (2026-12-10).
+  maxFileSearchCalls: "1"
+  # -- OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
+  # "high"; "" omits the field and keeps the model default). "low" stops the
+  # tuned gpt-oss spending its whole output budget on thinking when the
+  # file_search agent loop feeds tool results back (APPENG-7279). It does
+  # not hide the analysis-channel leak itself — that is a vLLM 0.34.0 bug.
+  ogxReasoningEffort: ""
+  # -- Completion cap for promoted checkpoints, leaving room for RAG input.
+  promotedMaxOutputTokens: 16384
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+ui:
+  image: noka-ui
+  replicas: 1
+  # -- Expose the UI/BFF through an OpenShift Route. Disable on
+  # non-OpenShift clusters (Kind CI) and port-forward instead.
+  route:
+    enabled: true
+    # -- Must outlast the BFF's whole chat stream: bff.modelTimeoutSeconds
+    # (900s) bounds only the quiet gap before the next token, so a full
+    # answer can stream for longer. Keep this >= modelTimeoutSeconds.
+    timeout: 16m
+    # -- Empty = the cluster's auto-generated route domain.
+    host: ""
+    path: ""
+    # -- insecureEdgeTerminationPolicy is only valid with edge/reencrypt
+    # termination; the chart fails the render on the passthrough combo.
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+# ─── OpenShift authentication (oauth-proxy) ─────────────────────
+# Per-user chat-history isolation on a shared deployment. When enabled, an
+# oauth-proxy sidecar on the BFF pod authenticates users against the
+# cluster's OAuth server and forwards the identity the BFF scopes sessions
+# by. The BFF trusts those headers only on the proxy's loopback hop.
+#
+# Install prerequisites (documented, never silent):
+#   * an explicit ui.route.host — the OAuth redirect URL is derived from it;
+#   * an OAuthClient named auth.clientId with redirect URI
+#     https://<ui.route.host>/oauth2/callback and a client secret;
+#   * that client secret and a cookie secret in the auth.secretName Secret.
+# Creating the cluster-scoped OAuthClient needs elevated permissions: either
+# pre-provision it (createResources: false) or set createResources: true and
+# let a cluster-admin install the release. Disabled by default: the
+# anonymous single-user demo path and Kind CI (no OAuth server) are unchanged.
+auth:
+  enabled: false
+  # -- OAuthClient name the proxy authenticates with; required when enabled.
+  clientId: ""
+  # -- Existing Secret with client-secret and cookie-secret keys.
+  secretName: noka-oauth-proxy
+  # -- Render the Secret (from the values below) and the cluster-scoped
+  # OAuthClient. false = both are pre-provisioned out of band.
+  createResources: false
+  # -- Only used with createResources: true.
+  clientSecret: ""
+  cookieSecret: ""
+  # -- oauth-proxy sidecar image; pin a version for production.
+  proxyImage: quay.io/openshift/origin-oauth-proxy:latest
+  proxyPort: 8443
+
+bootstrap:
+  image: noka-bootstrap
+  bucket: noka-artifacts
+
+# ─── GSMA corpus subsets ─────────────────────────────────────────
+# Optional in-cluster fetch of public GSMA telecom subsets from HuggingFace,
+# ingested by the seed job through the same Docling parse as the runbooks.
+# Disabled by default; enabling requires cluster egress to huggingface.co
+# and datasets-server.huggingface.co.
+corpus:
+  # -- Seconds the seed job waits for OGX /v1/health before giving up
+  # (OGX_WAIT_SECONDS in the seed container; must cover the OGX pod's
+  # first boot — model download and vector-store init).
+  ogxWaitSeconds: 900
+  gsma:
+    enabled: false
+    # -- Comma-separated source list (3gpp,etsi,oran,itu,tcc)
+    sources: "3gpp,etsi,oran,itu,tcc"
+    # -- Documents fetched per source; keep small — every fetched document
+    # is chunked and embedded by the seed job.
+    perSource: 5
+    threeGppRelease: "Rel-19"
+
+# ─── In-cluster SDG (synthetic data generation) ─────────────────
+# Optional Job running the SDG flows against an in-cluster vLLM teacher,
+# writing sdg/sdg_output.jsonl to S4. Disabled by default: the teacher
+# (gpt-oss-120b) needs GPU capacity — enable via the GPU+SDG overlay
+# (chart/values-sdg.yaml, `make deploy-sdg`).
+sdg:
+  enabled: false
+  # -- Teacher endpoint: the sdg-teacher Service this chart renders, or any
+  # external OpenAI-compatible URL (passes through the service-prefix
+  # toggle untouched).
+  teacherUrl: http://sdg-teacher:80/v1
+  # Optional existing Secret supplying TEACHER_API_KEY for pipeline SDG.
+  teacherSecret: ""
+  # -- Teacher model: the HF repo id, the --served-model-name, and the
+  # TEACHER_MODEL the SDG job generates against — one value so they cannot
+  # drift.
+  teacherModel: openai/gpt-oss-120b
+  # -- Teacher request context and per-SDG-execution token budget. Zero disables each limit.
+  teacherContextTokens: 0
+  teacherTokenBudget: 0
+  # -- Generate all four example types in one request per seed chunk.
+  compactTeacher: false
+  # -- Write the QA flow's rows as serving-shaped tool conversations
+  # (system prompt + file_search call + wrapped result + grounded answer)
+  # so the fine-tune is in-distribution for the live RAG chat
+  # (APPENG-7279). Pair rows are still written for the summary flows.
+  toolConversations: true
+  compactTeacherMaxCompletionTokens: 3072
+  # -- Empty uses the model-specific default.
+  compactTeacherReasoningEffort: ""
+  compactTeacherResponseFormat: json_schema
+  # -- Additional instructions. The output schema and evidence rules still apply.
+  compactTeacherInstructions: ""
+  # -- How long the job waits for the teacher to pass /models (the teacher
+  # downloads weights first); matches the teacher's 60-min startupProbe.
+  waitSeconds: "3600"
+  # Standalone vLLM Deployment with a dedicated RWO PVC — not an llm-service
+  # model, because two concurrent predictors would both mount the shared
+  # model-cache PVC (Multi-Attach deadlock across nodes).
+  teacher:
+    enabled: false
+    # -- Same vLLM server version as the llm-service GPU path.
+    image: vllm/vllm-openai:v0.11.1
+    # -- Weight-cache PVC size; gpt-oss-120b is ~60GB of MXFP4 safetensors.
+    cacheSize: 70Gi
+    # -- vLLM args after --model/--served-model-name (rendered from
+    # sdg.teacherModel). The ~60GB teacher does not fit a single
+    # A10G/L40S: served with tensor parallelism over two 48GB cards.
+    args:
+      - --tool-call-parser
+      - openai
+      - --enable-auto-tool-choice
+      - --max-model-len
+      - "8192"
+      - --tensor-parallel-size
+      - "2"
+      - --gpu-memory-utilization
+      - "0.9"
+      # HF snapshot lands on the persistent cache PVC.
+      - --download-dir
+      - /model-cache
+    # GPU envelope matching --tensor-parallel-size 2.
+    resources:
+      limits:
+        cpu: "16"
+        memory: 64Gi
+        nvidia.com/gpu: "2"
+      requests:
+        cpu: "8"
+        memory: 32Gi
+        nvidia.com/gpu: "2"
+    # Cluster-specific taint keys; the GPU+SDG overlay sets them.
+    tolerations: []
+    # -- Memory-backed /dev/shm size for the NCCL tensor-parallel
+    # collectives (emptyDir medium: Memory — counted against the container
+    # memory limit, allocated on demand).
+    shmSize: 4Gi
+    # -- Optional nodeSelector pinning teacher placement: the ~60GB TP=2
+    # model does not fit 24GB GPU nodes, and the generic nvidia.com/gpu
+    # toleration cannot distinguish node families. The GPU+SDG overlay
+    # (values-sdg.yaml) sets a family default.
+    nodeSelector: {}
+
+# ─── NeMo Guardrails (chat safety filtering) ────────────────────
+# Optional moderation for the live chat flow. Uses a private CPU workload.
+guardrails:
+  enabled: false
+  image: noka-guardrails
+  # -- Guardrails config ID the BFF requests on /v1/checks.
+  configId: noka
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+# ─── Data Science Pipelines (fine-tuning chain) ─────────────────
+# The fine-tuning chain (SDG → OSFT TrainJob → evals → promotion gate →
+# MLflow registry) as a versioned KFP pipeline. Disabled by default:
+# requires the Data Science Pipelines operator (`dsp` on the
+# DataScienceCluster). Kind CI keeps it off; `helm template --set
+# pipelines.enabled=true` validates the path.
+pipelines:
+  enabled: false
+  gate:
+    # report runs candidate-only scoring. enforce requires all three legs.
+    mode: enforce
+    # Correct answers needed to meet the report-mode target.
+    demoMinCorrect: 2
+    url: ""
+    namespace: ""
+    providerId: ""
+    # Set by the operator (EVAL_HUB_CREATE=true) when `make up` creates
+    # the project's own EvalHub instance and registers the provider.
+    create: false
+  # -- Separate from the teacher: tuned checkpoints need the newer
+  # Transformers tokenizer serialization.
+  evalVllmImage: vllm/vllm-openai:v0.35.0
+  # -- Teacher completions per prompt for smoke runs; 0 = the counts
+  # defined by each SDG flow.
+  sdgMaxCompletionsPerPrompt: 0
+  # -- Extra tolerations for the lightweight KFP executor pods
+  # (GPU-free, <=2 CPU). Default empty: the quickstart manifest stays
+  # cluster-agnostic. A cluster whose shared CPU pool is saturated but
+  # whose tainted GPU nodes sit idle (e.g. dev02's g6e-gpu NoSchedule)
+  # can let the executors schedule there instead of staying Pending.
+  executorTolerations: []
+  # -- Legacy alias for evals.job.judge.url/model.
+  ragasJudge:
+    url: ""
+    model: ""
+    maxWorkers: 2
+    # -- ResponseRelevancy question generations per answer (RAGAS
+    # strictness). A gateway-capped external judge (hard cut near 120s)
+    # deterministically kills heavy rows at the default 3 — 1 keeps the
+    # metric protocol while fitting under the cut.
+    strictness: 3
+    # -- Minimum share of answerable fixtures each RAGAS metric must have
+    # scored for the gate to accept it (1 = full evidence, the default;
+    # frozen at preflight into inputs.json). Lower only as a deliberate,
+    # auditable acceptance of partial evidence against a capacity-limited
+    # judge.
+    minCoverage: 1
+    # -- RAGAS metrics this deployment scores; empty or unset = all four
+    # (faithfulness, answer_relevancy, context_precision, context_recall;
+    # frozen at preflight into inputs.json, and the gate then accepts
+    # evidence for exactly this set). Drop a metric only as a deliberate,
+    # auditable acceptance that the judge endpoint cannot produce it.
+    metrics: []
+  # -- Digest-pinned overrides for bootstrap, trainer, evals, bff and vllm.
+  # Required by the three-way preflight. Training-only runs may use tags.
+  evalImages: {}
+  # -- Optional pre-created Secret with an HF_TOKEN key for eval downloads.
+  evalHfTokenSecret: ""
+  # -- Immutable dataset commit for the bundled GSMA MCQ tasks.
+  evalMcqRevision: ""
+  # -- Optional separate OSFT predictor resource budget. Both predictors
+  # require one qualified GPU and explicit ephemeral-storage budgets.
+  evalCandidateResources: {}
+  # -- CPU embedding service reachable independently of the candidate.
+  evalEmbedding:
+    url: ""
+    revision: ""
+    keySecret: ""
+    allowSharedIngress: false
+  # -- Qualified, digest-pinned private OGX and arbitrary-UID pgvector
+  # images for the disposable RAG stack. Set storage for the frozen corpus.
+  evalRag:
+    ogxImage: ""
+    databaseImage: ""
+    databaseSecret: pgvector
+    ogxStorage: ""
+    databaseStorage: ""
+    databaseResources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 2Gi
+    retrievalProbeQuery: ""
+  name: noka-pipelines
+  # -- KFP pipeline name baked into the compiled manifest
+  # (chart/files/pipeline-manifest.yaml). Changing it requires
+  # `make pipelines-compile` and a redeploy — an identity, not a per-run
+  # knob.
+  pipelineName: noka-fine-tuning
+  # -- S3 basePath (under bootstrap.bucket) for run artifacts, clear of the
+  # prefixes the other Jobs use.
+  artifactBasePath: pipelines
+  # -- Prior KFP run whose three comparison collections this run reuses
+  # verbatim (copied from the artifact store) instead of re-serving both
+  # models on GPU — the score/gate-only retry path for attempts whose fix
+  # touches nothing in the collection stack. Empty collects fresh. The
+  # value is frozen into the run's inputs manifest (collection_reuse_run_id)
+  # so score's and the gate's cross-run identity exemptions are auditable;
+  # content digests and the fixture-answer coverage still validate.
+  # Pin only a run whose collect-path inputs (checkpoint, fixtures, collect
+  # images) match this run's.
+  evalReuseCollectionsRunId: ""
+  # -- Per-step wall-clock caps (seconds), each carried as
+  # activeDeadlineSeconds so a wedged step fails instead of hanging. On
+  # the train leg the cap bounds the launch-trainjob launcher pod; the
+  # TrainJob it applied keeps running past it. Raise per deployment when
+  # a leg needs longer. Baked at compile time.
+  # evals 4h -> 6h (2026-12-12): the score leg died exactly at the 14400s
+  # cap when the external judge endpoint slowed mid-sweep — two RAGAS
+  # answer_relevancy retry rounds at ~133s/it pushed the leg past 4h.
+  # The judge legs (~50m) + 160-record sweep (~1h45m) fit comfortably in
+  # 4h only while the judge endpoint is healthy; the cap must absorb a
+  # degraded-judge sweep plus per-metric retries.
+  timeouts:
+    sdgSeconds: 14400
+    trainSeconds: 43200
+    evalsSeconds: 21600
+    endpointsSeconds: 7200
+    promoteSeconds: 1800
+  # -- Wait for the per-run InferenceService health probe (GPU cold starts
+  # download the checkpoint first). Baked at compile time.
+  evalEndpointsWaitSeconds: "1800"
+  # -- Create the run-pod RBAC. Set false when pre-provisioned out-of-band
+  # (same escape hatch as mlflow.rbac.create — the nightly CI token cannot
+  # create the ClusterRole-referencing RoleBinding).
+  rbac:
+    create: true
+
+# ─── OSFT fine-tuning ──────────────────────────────────────────
+# In-cluster fine-tuning of the served base model as a TrainJob (Training
+# Operator + GPU node required). The trainer image is built on demand
+# (`make containers-build-osft`) — deliberately not part of
+# containers-build. Checkpoints land in the raw S4 prefix only; promotion
+# to serving is gate-controlled (bootstrap checkpoint_sync + evals gate).
+osft:
+  enabled: false
+  # -- Render the static osft-train TrainJob when OSFT is enabled.
+  # The runtime also renders for pipelines, which submit their own TrainJobs.
+  trainJob:
+    enabled: true
+  # -- Trainer image (runs python -m noka_osft.train)
+  image: noka-osft-trainer
+  # -- Empty = derived from serving.modelId (must match the served model).
+  baseModel: ""
+  # -- Immutable base model Hub revision. Required for three-way evaluation.
+  baseRevision: ""
+  trainDataS3Key: sdg/sdg_output.jsonl
+  # -- Raw checkpoint prefix (keep distinct from the gated promotion prefix
+  # models/<base>/osft/...).
+  checkpointS3Prefix: checkpoints
+  # -- Bump per training run: the trainer refuses an already-uploaded name
+  # before any GPU time is spent.
+  checkpointName: model-1
+  # -- s3:// URI of a previously uploaded checkpoint to resume from; empty
+  # = fresh run. baseModel must name the same underlying model, and
+  # checkpointName must still be bumped (the resumed run uploads under a
+  # new name).
+  resumeFromCheckpoint: ""
+  # -- See notebooks/osft/osft_finetune.ipynb; 0.2-0.3 is the recommended
+  # band.
+  unfreezeRankRatio: "0.25"
+  epochs: 3
+  effectiveBatchSize: 32
+  learningRate: "1.0e-4"
+  # -- Trainer pods. Each pod launches one worker per visible GPU.
+  numNodes: 1
+  maxSeqLen: 1024
+  maxTokensPerGpu: 1024
+  # -- Optional PyTorch CUDA allocator configuration for the trainer.
+  cudaAllocConf: ""
+  # -- Freeze every non-SVD parameter before the optimizer is built, so
+  # only the attention adapters train. Required to fit GPT-OSS (MoE)
+  # students on small GPU sets: Mini Trainer keeps the fused expert
+  # tensors in AdamW, which for gpt-oss-20b needs ~250 GB across ranks.
+  freezeNonTargets: false
+  # -- Keep every FSDP2 block sharded between forwards (stock Mini
+  # Trainer leaves the last block unsharded, holding ~1.5 GiB of a
+  # 22 GiB card for the whole run). Costs one extra all-gather per
+  # forward.
+  reshardAllBlocks: false
+  # -- Minimum node RAM (GiB) required to place torchrun rank 0, the pod
+  # that stages the full base model in CPU memory before the FSDP2
+  # broadcast. Set on mixed pools (e.g. 58 GiB L40S + 29 GiB A10G nodes)
+  # so the training pods elect a rank 0 with enough RAM; empty disables
+  # the election and keeps the operator's rank order.
+  rank0MinNodeMemoryGib: ""
+  # Coordination knobs for the same TCPStore: barrier budget (seconds;
+  # empty = trainer default 1800), port (empty = 29600), and the launch
+  # barrier switch (false makes every pod
+  # launch torchrun as soon as its own model fetch finishes). The barrier
+  # runs only when rank placement is enabled.
+  rankCoordTimeoutSeconds: ""
+  rankCoordPort: ""
+  launchBarrier: true
+  # NCCL_* environment variables passed to the training pods verbatim
+  # (from .env OSFT_NCCL_ENV, comma-separated NAME=VALUE pairs).
+  ncclEnv: {}
+  # JobSet-level synchronized restarts: when any training pod fails, all
+  # pods are recreated together (fresh rendezvous) instead of the failed
+  # pod crash-looping against stale state. Empty = no JobSet restarts.
+  failurePolicyMaxRestarts: ""
+  # Set together with failurePolicyMaxRestarts: makes a failed pod fail its
+  # job after this many attempts (restartPolicy Never) so the JobSet
+  # restart actually triggers. Empty = operator defaults (OnFailure
+  # containers, backoffLimit 6 — the JobSet restart never fires).
+  jobBackoffLimit: ""
+  # SVD adapter target patterns, comma-separated module.weight names.
+  # Empty = the trainer's model defaults (GPT-OSS: q,k,v,o attention
+  # projections). Fewer patterns (e.g. self_attn.q_proj,self_attn.v_proj)
+  # shrink the target weights' GPU footprint for memory-capped cards.
+  targetPatterns: ""
+  # Chunk size (GiB) for the post-FSDP2 state broadcast: receiving ranks
+  # materialize one chunk at a time instead of the whole model next to
+  # their shards. Empty = the trainer's stock one-shot broadcast.
+  syncChunkGib: ""
+  resources:
+    requests:
+      cpu: "7"
+      memory: 80Gi
+      nvidia.com/gpu: "1"
+    limits:
+      cpu: "8"
+      memory: 80Gi
+      nvidia.com/gpu: "1"
+  # -- Rendered into the TrainingRuntime, not the TrainJob (the trainer
+  # spec is flat — pod-level concerns live in the runtime). Without a
+  # matching toleration for the GPU node taints the trainer never
+  # schedules; cluster-specific keys, set at deploy time.
+  tolerations: []
+  # -- Optional GPU node labels for OSFT trainer pods.
+  nodeSelector: {}
+  # -- Scratch (emptyDir) for the HF base-model snapshot (~13GB) plus the
+  # trained checkpoint.
+  scratchSize: 60Gi
+  # -- Memory-backed /dev/shm for PyTorch and NCCL.
+  sharedMemorySize: 1Gi
+
+# ─── MLflow (RHOAI platform service) ──────────────────────────────
+# No self-managed MLflow: tracking and registry come from the OpenShift AI
+# platform MLflow (operator-managed, kubernetes-auth). The server authorizes
+# each request via SelfSubjectAccessReview, so consuming jobs need matching
+# RBAC in this namespace (templates/mlflow-rbac.yaml).
+mlflow:
+  enabled: true
+  trackingUrl: https://mlflow.redhat-ods-applications.svc:8443
+  # -- ServiceAccount SDG/OSFT/eval jobs authenticate with; bound to the
+  # mlflow-operator-mlflow-edit ClusterRole.
+  serviceAccount: mlflow-client
+  # -- Create the mlflow-client ServiceAccount and its Role/RoleBindings.
+  # Set false when pre-provisioned out-of-band (the nightly CI token cannot
+  # create the ClusterRole-referencing RoleBinding). The ServiceAccount must
+  # exist either way — the Jobs run as it.
+  rbac:
+    create: true
+  # -- Registered-model name for the served LLM snapshot; empty = derived
+  # from serving.modelId's short name. (The cpu-dev path registers under
+  # serving.cpu.modelRegistry.modelName instead.)
+  modelName: ""
+
+# ─── In-cluster evals ───────────────────────────────────────────
+# Optional Job running the eval legs (lm-eval MCQ + RAGAS + judge) against
+# in-cluster endpoints, logging the gating metrics to platform MLflow; the
+# Job's exit status is the gate verdict. Requires mlflow.enabled; triggered
+# by `make evals-in-cluster` (bumps job.runId per run).
+evals:
+  job:
+    enabled: false
+    # -- Unique run identifier (Job name: evals-<runId>). Required when
+    # enabled; bump per run.
+    runId: ""
+    image: noka-evals
+    # -- MLflow experiment the gating run is logged to; the same name
+    # `evals-gate --experiment` consumes.
+    experimentName: noka-evals
+    # -- Wall-clock budget (seconds) for one eval run. Keep make's
+    # EVAL_JOB_WAIT above this.
+    activeDeadlineSeconds: 10800
+    # -- httpx per-read-gap timeout (seconds) for the runner's BFF stream
+    # calls; the BFF's 15s SSE keepalives keep reads flowing during long
+    # generation gaps.
+    requestTimeoutSeconds: "900"
+    # -- Composite-leg toggles. Both off = no composite, so the run gates
+    # judge-only (the judge leg must stay enabled — the chart refuses to
+    # render otherwise).
+    mcq:
+      enabled: true
+    ragas:
+      enabled: true
+    # -- Judge leg (LLM-as-judge correctness + refusal + contrast grading).
+    # url/model empty = self-judging via the deployed model server's
+    # endpoint. Authenticated endpoints use an existing Secret.
+    judge:
+      # -- false skips the judge step entirely (gate falls back to
+      # composite-only). Leave true for gating runs — refusal/correctness
+      # thresholds only exist with the leg on.
+      enabled: true
+      # -- Smoke-run subset: sample N per fixture set (0 = judge every
+      # fixture); fixed-seed sampling so reruns judge the same subset.
+      sample:
+        questions: 0
+        offTopic: 0
+        contrast: 0
+        seed: 0
+      url: ""
+      model: ""
+      # -- Three-way comparison identity.
+      revision: ""
+      # Legacy alias for the compiled pipeline judge Secret.
+      keySecret: ""
+      # Optional existing Secret supplying EVAL_JUDGE_API_KEY.
+      secretName: ""
+      # -- Gate thresholds; tune per deployment via HELM_SET.
+      correctnessThreshold: "0.75"
+      refusalThreshold: "0.9"
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+
+# ─── Subchart: pgvector ─────────────────────────────────────────
+pgvector:
+  enabled: true
+  # Debian PG17 image used by the run-local evaluator on restricted-v2.
+  # Keep the PVC at /var/lib/postgresql so initdb can own the data subdirectory.
+  image:
+    repository: docker.io/pgvector/pgvector
+    tag: pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+  # Chart defaults (secret pgvector / rag_blueprint) match the ogx-ai
+  # run-config env fallbacks; dev credentials for a cluster-local service.
+  secret:
+    create: true
+    user: postgres
+    password: rag_password
+    dbname: rag_blueprint
+
+# ─── Embedding model ────────────────────────────────────────────
+# The OGX run-config's embedding model and the seed job's vector-store
+# embedding both resolve from here. dimension must match the model's output
+# (pgvector stores fixed-width vectors; an existing store cannot be
+# re-dimensioned). Changing these does NOT re-embed an existing store —
+# set bff.ogxVectorStoreName to a fresh name and re-seed.
+embedding:
+  # -- "inline" (default): OGX loads the model via its embedded
+  # sentence-transformers provider on CPU, no extra Deployment. "vllm":
+  # the chart renders a dedicated vLLM `--runner pooling` Deployment
+  # (embedding.vllm.* below) and OGX calls it over the OpenAI-compatible
+  # /v1/embeddings API — the path for models too large for inline CPU.
+  provider: inline
+  # -- HF repo id of the embedding model. Default is the small GSMA OTel
+  # embedding model, loaded inline on CPU (~109M params). The OGX
+  # identifier is "<provider>/<modelId>" (see the noka.embeddingProviderId
+  # helper) — "sentence-transformers/<modelId>" when inline,
+  # "embedding-vllm/<modelId>" when vllm.
+  modelId: farbodtavakkoli/OTel-Embedding-109M
+  # -- Output dimension of the model (109M: 768; 600M: 1024).
+  dimension: 768
+  # -- vLLM pooling server for the "vllm" provider (inert while provider
+  # is "inline"). Modeled on sdg.teacher: a standalone Deployment with a
+  # dedicated RWO PVC, not an llm-service model (Multi-Attach deadlock).
+  vllm:
+    # -- Same vLLM server version as the other chart vLLM Deployments.
+    image: vllm/vllm-openai:v0.11.1
+    # -- Weight-cache PVC size; sized for the 600M-class GPU default.
+    cacheSize: 10Gi
+    # -- vLLM args after --model/--runner pooling/--served-model-name
+    # (rendered from embedding.modelId).
+    args:
+      - --gpu-memory-utilization
+      - "0.9"
+      # HF snapshot lands on the persistent cache PVC.
+      - --download-dir
+      - /model-cache
+    # GPU envelope; single-card (pooling needs no tensor parallelism).
+    resources:
+      limits:
+        cpu: "8"
+        memory: 24Gi
+        nvidia.com/gpu: "1"
+      requests:
+        cpu: "4"
+        memory: 12Gi
+        nvidia.com/gpu: "1"
+    # Cluster-specific taint keys; set them via HELM_SET / an overlay.
+    tolerations: []
+    nodeSelector: {}
+    # -- Memory-backed /dev/shm size for the pooling engine.
+    shmSize: 1Gi
+
+# ─── Subchart: ogx-ai ───────────────────────────────────────────
+ogx-ai:
+  enabled: true
+  image:
+    repository: quay.io/opendatahub/odh-ogx-core
+    tag: rhoai-v3.6-latest
+  pgvector:
+    enabled: true
+  route:
+    enabled: false
+  models:
+    # Registered in OGX as a remote::vllm model; both real paths (cpu/gpu)
+    # point at the llm-service predictor Service (values-dev.yaml repoints
+    # at llama-server). No `id` — it derives from serving.modelId. The url
+    # cannot be derived and must move with serving.modelId on a swap: a
+    # stale url fails the parent's ogx-run-config render.
+    noka-llm:
+      enabled: true
+      url: http://gpt-oss-20b-vllm:80/v1
+      # -- OGX derives the completion cap as max_tokens minus prompt tokens;
+      # must stay <= the vLLM --max-model-len (llm-service args below). The
+      # GPU overlay raises both to 32768.
+      maxTokens: 8192
+  # The image's HOME is non-writable; the subchart mounts writable dirs at
+  # /.cache and /.llama — redirect the path-resolving envs onto them. env is
+  # a list, so the subchart's RUN_CONFIG_PATH is re-declared.
+  env:
+    - name: RUN_CONFIG_PATH
+      value: /app-config/config.yaml
+    - name: HF_HOME
+      value: /.cache/huggingface
+    - name: SQLITE_STORE_DIR
+      value: /.llama/distributions/starter
+    - name: FILES_STORAGE_DIR
+      value: /.llama/distributions/starter/files
+  # Mount the parent-chart ogx-run-config ConfigMap (adds the
+  # file_processors provider the subchart omits, with clean_text off so
+  # the seed job's pre-chunked uploads land verbatim). Helm replaces
+  # these lists wholesale, so the subchart defaults are re-declared.
+  volumes:
+    - name: run-config-volume
+      configMap:
+        name: ogx-run-config
+        defaultMode: 420
+    - name: dot-ogx-ai
+      persistentVolumeClaim:
+        claimName: ogx-ai-data
+    - name: cache
+      emptyDir: {}
+  volumeMounts:
+    - name: run-config-volume
+      mountPath: /app-config
+    - name: dot-ogx-ai
+      mountPath: /.llama
+    - name: cache
+      mountPath: /.cache
+  # OGX pods do not roll on run-config changes (the subchart has no checksum
+  # hook): `make deploy` injects a config-hash pod annotation, but bare
+  # `helm upgrade` skips it — restart the OGX Deployment manually after
+  # changing the run config.
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 6Gi
+
+# ─── Subchart: aws-compatible-storage (S4) ──────────────────────
+aws-compatible-storage:
+  enabled: true
+  fullnameOverride: s4
+  # Cluster-local only: no external route, no web-UI auth.
+  route:
+    enabled: false
+  auth:
+    enabled: false
+  # Dev credentials for a cluster-local service; consumed via the
+  # s4-credentials Secret.
+  s3:
+    accessKeyId: s4admin
+    secretAccessKey: s4secret
+  storage:
+    data:
+      # Durable default: the API rejects shrink patches, so this must stay
+      # >= any claim this release ever grew (model mirrors in the bucket
+      # accumulate; gp3-csi supports online expansion). `noka_cli up`
+      # additionally raises rendered sizes to grown claims automatically.
+      size: 60Gi
+  # supervisord (PID 1) inherits the container's 1024 soft fd limit and
+  # RGW leaks descriptors under sustained multipart checkpoint traffic,
+  # which failed a promotion on 2026-12-08 with errno 24 on every S3
+  # upload. The mounted config (templates/s4-supervisord.yaml) mirrors
+  # the pinned image's /etc/supervisord.conf and raises the limit.
+  supervisordMinFiles: 65536
+  extraVolumes:
+    - name: supervisord-config
+      configMap:
+        name: s4-supervisord
+  extraVolumeMounts:
+    - name: supervisord-config
+      mountPath: /etc/supervisord.conf
+      subPath: supervisord.conf
+
+# ─── Subchart: llm-service (vLLM + KServe) ──────────────────────
+# All real serving runs here (CPU default; values-gpu.yaml flips to gpu).
+# The llama.cpp cpu-dev stack is dev-flag only and disables this subchart
+# (values-dev.yaml).
+llm-service:
+  enabled: true # disabled only by the dev overlay (values-dev.yaml) and CI
+  device: cpu
+  rawDeploymentMode: true
+  secret:
+    enabled: false # gpt-oss-20b is ungated; no HF token needed for serving
+  # Persistent HF download cache (templates/model-cache.yaml) — the
+  # subchart's vllm-home volume is an emptyDir.
+  modelCache:
+    # Durable default: the API rejects shrink patches, so this must stay
+    # >= any claim this release ever grew (model snapshots accumulate;
+    # gp3-csi supports online expansion). `noka_cli up` additionally
+    # raises rendered sizes to grown claims automatically.
+    size: 60Gi
+  # Full override of the subchart's env list (Helm replaces lists
+  # wholesale, so HOME/HF_HUB_OFFLINE/VLLM_SKIP_WARMUP are re-declared):
+  # HF_TOKEN moves off the subchart's huggingface-secret (which this chart
+  # had to back with an EMPTY token, breaking anonymous pulls of ungated
+  # repos) onto the shared hf-token Secret with optional: true — absent
+  # Secret = anonymous access, present Secret = token.
+  servingRuntime:
+    env:
+      - name: HOME
+        value: /vllm
+      - name: HF_HUB_OFFLINE
+        value: "0"
+      - name: VLLM_SKIP_WARMUP
+        value: "true"
+      - name: HF_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: hf-token
+            key: HF_TOKEN
+            optional: true
+    # Full override of the subchart's volume lists (Helm replaces lists
+    # wholesale, so shm/vllm-chat-templates/vllm-home are re-declared): adds
+    # the model-cache PVC at /model-cache.
+    volumeMounts:
+      - name: shm
+        mountPath: /dev/shm
+      - name: vllm-chat-templates
+        mountPath: /chat-templates
+      - name: vllm-home
+        mountPath: /vllm
+      - name: model-cache
+        mountPath: /model-cache
+    volumes:
+      - name: shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 2Gi
+      - name: vllm-chat-templates
+        configMap:
+          name: vllm-chat-templates
+      - name: vllm-home
+        emptyDir: {}
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: model-cache
+  models:
+    gpt-oss-20b:
+      id: openai/gpt-oss-20b
+      enabled: true
+      # Ephemeral scratch only — the weights download to the model-cache PVC.
+      storageSize: 10Gi
+      args:
+        - --tool-call-parser
+        - openai
+        - --enable-auto-tool-choice
+        # Must be >= ogx-ai.models.noka-llm.maxTokens (OGX derives the
+        # completion cap from it); the GPU overlay raises this to 32768.
+        - --max-model-len
+        - "8192"
+        # Lands the HF snapshot on the persistent model-cache PVC.
+        - --download-dir
+        - /model-cache
+        # gpt-oss-20b's generation_config.json carries no sampling keys,
+        # so vLLM would sample at temperature=1.0/top_p=1.0 — at that
+        # temperature the fine-tune intermittently emits its base-model
+        # refusal ("I'm sorry, I can't help with that.") on on-topic
+        # questions (APPENG-7269). Pin greedy decoding as the server-side
+        # default (merged over the model's generation_config.json).
+        - --override-generation-config
+        - '{"temperature": 0}'
+      resources:
+        limits:
+          cpu: "8"
+          memory: 24Gi
+        requests:
+          cpu: "4"
+          memory: 12Gi

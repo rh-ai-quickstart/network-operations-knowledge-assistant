@@ -1,0 +1,23 @@
+{{- if index .Values "llm-service" "enabled" }}
+{{- /* Persistent HuggingFace cache for the vLLM predictor: the
+       subchart's vllm-home volume is an emptyDir, so without this PVC
+       every restart re-downloads the ~13GB model. The predictor appends
+       --download-dir /model-cache (argparse last-wins). The model-sync
+       hook deliberately does NOT mount it (see model-sync.yaml); S4
+       restore is manual (RWO races a running predictor) — see README.
+       Kept on uninstall. */}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-cache
+  labels:
+    app: {{ .Release.Name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ index .Values "llm-service" "modelCache" "size" }}
+{{- end }}

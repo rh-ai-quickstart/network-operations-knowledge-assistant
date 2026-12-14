@@ -1,0 +1,28 @@
+---
+# In-cluster SDG path: enables the SDG Job and its vLLM teacher on top of
+# the GPU path. Deploy with `make deploy-sdg` (or make deploy
+# SERVING_DEVICE=gpu HELM_SET="-f chart/values-sdg.yaml" HELM_TIMEOUT=4h30m
+# — the SDG hook needs the longer deploy timeout).
+sdg:
+  enabled: true
+  # Standalone vLLM Deployment with its own PVC — not a second llm-service
+  # model: two concurrent predictors would both mount the shared RWO
+  # model-cache PVC (Multi-Attach deadlock across nodes).
+  teacher:
+    enabled: true
+    # GPU nodes carry NoSchedule taints keyed by instance family (g5-gpu =
+    # A10G 24GB, g6e-gpu = L40S 48GB), but every GPU node also carries the
+    # generic nvidia.com/gpu taint — tolerations alone cannot keep the
+    # teacher off the 24GB A10G nodes that cannot hold ~60GB TP=2. Pin
+    # placement by the NVIDIA GPU-operator product label instead; a pending
+    # pod with an unschedulable selector fails loudly (vs. an NCCL crash
+    # loop on an A10G). Override for clusters that label nodes differently.
+    nodeSelector:
+      nvidia.com/gpu.product: NVIDIA-L40S
+    tolerations:
+      - key: nvidia.com/gpu
+        effect: NoSchedule
+        operator: Exists
+      - key: g6e-gpu
+        effect: NoSchedule
+        operator: Exists

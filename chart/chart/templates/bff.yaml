@@ -1,0 +1,194 @@
+{{- /* Rewrite a llama-server host in the health URL when
+       global.prefixedServiceNames is set; other URLs pass through. */}}
+{{- $modelHealthUrl := include "noka.rewriteServiceUrls" (dict "root" . "url" (include "noka.modelHealthUrl" .)) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bff
+  labels:
+    app: bff
+spec:
+  replicas: {{ include "noka.chatbotReplicas" (dict "root" . "replicas" .Values.bff.replicas) }}
+  selector:
+    matchLabels:
+      app: bff
+  template:
+    metadata:
+      labels:
+        app: bff
+      annotations:
+        # Stable dev tag re-pushed on rebuilds: the revision annotation
+        # forces a rollout on every upgrade; imagePullPolicy picks up the
+        # re-pushed image.
+        noka.io/helm-revision: {{ .Release.Revision | quote }}
+    spec:
+      {{- include "noka.waitForPromotedPredictor" . | nindent 6 }}
+      {{- /* Render the service account unconditionally. Rendering nothing
+             when auth is off leaves a live object's OAuth-era
+             serviceAccountName in place forever: helm's three-way merge
+             only patches fields present in a rendered manifest, and both
+             its stored revisions lack the field, so no upgrade ever
+             removes it (dev02 2026-12-14: the stale noka-oauth-proxy
+             reference outlived its ServiceAccount and blocked every pod
+             creation with "serviceaccount not found"). */}}
+      serviceAccountName: {{ if .Values.auth.enabled }}noka-oauth-proxy{{ else }}default{{ end }}
+      containers:
+        - name: bff
+          {{- $image := include "noka.image" (dict "root" . "component" .Values.bff) }}
+          {{- if .Values.serving.promotedCheckpointUri }}
+          {{- $image = .Values.pipelines.evalImages.bff | default $image }}
+          {{- end }}
+          image: {{ $image | quote }}
+          imagePullPolicy: Always
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - containerPort: 8000
+              protocol: TCP
+          env:
+            - name: OGX_BASE_URL
+              value: http://ogx-ai:8321
+            {{- if .Values.orchestration.enabled }}
+            - name: OGX_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ogx-client
+                  key: OGX_API_KEY
+                  optional: true
+            {{- end }}
+            - name: OGX_MODEL
+              # OGX qualifies custom-provider models as "<provider_id>/<id>";
+              # must match the ogx-ai.models key / ogx-run-config provider.
+              value: {{ printf "noka-llm/%s" .Values.serving.modelId | quote }}
+            {{- if .Values.serving.promotedCheckpointUri }}
+            - name: OGX_MAX_OUTPUT_TOKENS
+              value: {{ .Values.bff.promotedMaxOutputTokens | quote }}
+            {{- end }}
+            - name: OGX_VECTOR_STORE_NAME
+              value: {{ .Values.bff.ogxVectorStoreName | quote }}
+            {{- if .Values.auth.enabled }}
+            # Sessions are scoped to the identity the oauth-proxy sidecar
+            # injects; the BFF trusts the forwarded headers only on loopback.
+            - name: AUTH_ENABLED
+              value: "true"
+            {{- end }}
+            - name: MODEL_HEALTH_URL
+              value: {{ $modelHealthUrl | quote }}
+            - name: MODEL_TIMEOUT_SECONDS
+              value: {{ .Values.bff.modelTimeoutSeconds | quote }}
+            {{- /* Named for the BFF Settings field (pydantic-settings maps env
+                   names 1:1 to field names, no BFF_ prefix); a mismatched name
+                   is silently ignored and the default cap of 1 applies. */}}
+            - name: MAX_FILE_SEARCH_CALLS
+              value: {{ .Values.bff.maxFileSearchCalls | quote }}
+            {{- /* Empty keeps OGX/vLLM's default reasoning effort; "low"
+                   stops the tuned gpt-oss burning its output budget on
+                   thinking in the file_search agent loop (APPENG-7279). */}}
+            - name: OGX_REASONING_EFFORT
+              value: {{ .Values.bff.ogxReasoningEffort | quote }}
+            - name: S4_HEALTH_URL
+              value: http://s4:7480
+            {{- if .Values.mlflow.enabled }}
+            - name: MLFLOW_BASE_URL
+              value: {{ .Values.mlflow.trackingUrl | quote }}
+            {{- end }}
+            {{- if .Values.guardrails.enabled }}
+            - name: GUARDRAILS_ENABLED
+              value: "true"
+            - name: GUARDRAILS_BASE_URL
+              value: {{ printf "http://%s:8000" (include "noka.serviceName" (dict "root" . "name" "guardrails")) | quote }}
+            - name: GUARDRAILS_CONFIG_ID
+              value: {{ .Values.guardrails.configId | quote }}
+            # /v1/checks requires a non-empty model; keep in sync with the
+            # guardrails config's main model.
+            - name: GUARDRAILS_CHECK_MODEL
+              value: {{ include "noka.modelName" . | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.bff.resources | nindent 12 }}
+        {{- if .Values.auth.enabled }}
+        # Authenticates the browser against the cluster OAuth server and
+        # forwards to the BFF over loopback, injecting X-Forwarded-User.
+        # The UI nginx proxies /api, /oauth2, /health and /ready here.
+        - name: oauth-proxy
+          image: {{ .Values.auth.proxyImage | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- include "noka.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - containerPort: {{ .Values.auth.proxyPort }}
+              protocol: TCP
+          env:
+            - name: OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.secretName }}
+                  key: client-secret
+            - name: OAUTH_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.secretName }}
+                  key: cookie-secret
+          args:
+            - --provider=openshift
+            - --http-address=0.0.0.0:{{ .Values.auth.proxyPort }}
+            # Disable the HTTPS listener: the upstream default (:8443) would
+            # both collide with the HTTP listener above and log.Fatalf without
+            # --tls-cert/--tls-key, crash-looping the sidecar. nginx reaches
+            # the proxy over plain HTTP on the cluster network.
+            - --https-address=
+            - --upstream=http://127.0.0.1:8000/
+            - --client-id={{ .Values.auth.clientId }}
+            # Kubernetes expands $(VAR) in args from the env above, so the
+            # secrets stay out of the rendered Deployment spec.
+            - --client-secret=$(OAUTH_CLIENT_SECRET)
+            - --cookie-secret=$(OAUTH_COOKIE_SECRET)
+            - --cookie-secure=true
+            - --email-domain=*
+            - --openshift-service-account=noka-oauth-proxy
+            - --proxy-prefix=/oauth2
+            - --redirect-url=https://{{ .Values.ui.route.host }}/oauth2/callback
+            # Liveness/readiness proxied from the UI stay reachable without
+            # a browser session.
+            - --skip-auth-regex=^/(health|ready)$
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  # Release-prefixed when global.prefixedServiceNames; the UI nginx
+  # upstream follows the same helper.
+  name: {{ include "noka.serviceName" (dict "root" . "name" "bff") }}
+  labels:
+    app: bff
+spec:
+  type: ClusterIP
+  ports:
+    {{- /* Authenticated deploys front the BFF with the oauth-proxy sidecar:
+           in-cluster callers (the UI nginx) reach the proxy, never the BFF
+           directly. */}}
+    - port: {{ ternary .Values.auth.proxyPort 8000 .Values.auth.enabled }}
+      targetPort: {{ ternary .Values.auth.proxyPort 8000 .Values.auth.enabled }}
+      protocol: TCP
+      name: http
+  selector:
+    app: bff

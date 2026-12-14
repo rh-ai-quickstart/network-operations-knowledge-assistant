@@ -1,0 +1,249 @@
+{{- define "noka.ogxRunConfig" -}}
+{{- $eval := .evaluation -}}
+{{- $llmBaseUrl := .llmBaseUrl -}}
+{{- $embeddingProviderId := .embeddingProviderId -}}
+{{- with .root }}
+version: 2
+image_name: starter
+apis:
+  - batches
+  - file_processors
+  - files
+  - inference
+  - responses
+  - tool_runtime
+  - vector_io
+providers:
+  inference:
+  - provider_id: noka-llm
+    provider_type: remote::vllm
+    config:
+      base_url: {{ if $eval }}${env.NOKA_EVAL_PREDICTOR_URL}{{ else }}{{ $llmBaseUrl }}{{ end }}
+      api_token: {{ if $eval }}fake{{ else }}{{ index .Values "ogx-ai" "models" "noka-llm" "apiToken" | default "fake" }}{{ end }}
+      max_tokens: {{ index .Values "ogx-ai" "models" "noka-llm" "maxTokens" | default 4096 }}
+      tls_verify: {{ index .Values "ogx-ai" "models" "noka-llm" "tlsVerify" | default false }}
+  {{- if and (not $eval) (eq .Values.embedding.provider "vllm") }}
+  # Embedding provider (embedding.provider: vllm): the chart's vLLM
+  # `--runner pooling` Deployment (embedding-vllm.yaml), reached over
+  # its OpenAI-compatible /v1/embeddings API. Registered statically
+  # below, so OGX starts and validates while the server is still
+  # downloading weights (provider listing errors are swallowed by the
+  # routing table; the seed job retries until the server is up).
+  - provider_id: embedding-vllm
+    provider_type: remote::vllm
+    config:
+      base_url: {{ printf "http://%s:80/v1" (include "noka.serviceName" (dict "root" . "name" "embedding-vllm")) }}
+      api_token: fake
+      tls_verify: false
+  {{- else }}
+  # Embedding provider (default): the inline sentence-transformers
+  # provider — the model (embedding.modelId) loads in-process on CPU.
+  - provider_id: sentence-transformers
+    provider_type: inline::sentence-transformers
+  {{- end }}
+  vector_io:
+  - provider_id: pgvector
+    provider_type: remote::pgvector
+    config:
+      host: {{ if or $eval .Values.orchestration.enabled }}${env.POSTGRES_HOST}{{ else }}${env.POSTGRES_HOST:=pgvector}{{ end }}
+      port: ${env.POSTGRES_PORT:=5432}
+      db: {{ if or $eval .Values.orchestration.enabled }}${env.POSTGRES_DBNAME}{{ else }}${env.POSTGRES_DBNAME:=rag_blueprint}{{ end }}
+      user: {{ if or $eval .Values.orchestration.enabled }}${env.POSTGRES_USER}{{ else }}${env.POSTGRES_USER:=postgres}{{ end }}
+      password: {{ if or $eval .Values.orchestration.enabled }}${env.POSTGRES_PASSWORD}{{ else }}${env.POSTGRES_PASSWORD:=rag_password}{{ end }}
+      persistence:
+        namespace: vector_io::pgvector
+        backend: kv_default
+  file_processors:
+  - provider_id: auto
+    provider_type: inline::auto
+    config:
+      # clean_text would collapse whitespace runs and drop blank
+      # lines before chunking; the seed job's pre-chunked uploads
+      # (static single-chunk strategy, bootstrap.seed_corpus
+      # ATTACH_CHUNKING_STRATEGY) must land byte-exact, so it is off.
+      clean_text: false
+  files:
+  - provider_id: meta-reference-files
+    provider_type: inline::localfs
+    config:
+      storage_dir: ${env.FILES_STORAGE_DIR:=~/.llama/distributions/starter/files}
+      metadata_store:
+        table_name: files_metadata
+        backend: sql_default
+  responses:
+  - provider_id: builtin
+    provider_type: inline::builtin
+    config:
+      {{- if $eval }}
+      moderation_endpoint: ${env.NOKA_EVAL_MODERATION_ENDPOINT}
+      {{- else if .Values.guardrails.enabled }}
+      # OpenAI-compatible moderations adapter on the BFF,
+      # translating to NeMo Guardrails /v1/checks. OGX only moderates
+      # requests whose body sets guardrails: true (the BFF adds it).
+      moderation_endpoint: {{ printf "http://%s:8000/moderations" (include "noka.serviceName" (dict "root" . "name" "bff")) }}
+      {{- else }}
+      # `${env.X:=}` resolves empty when the env var is unset, so
+      # deploy-time overrides work without chart changes.
+      moderation_endpoint: ${env.MODERATION_ENDPOINT:=}
+      {{- end }}
+      persistence:
+        agent_state:
+          namespace: agents
+          backend: kv_default
+        responses:
+          table_name: responses
+          backend: sql_default
+          max_write_queue_size: 10000
+          num_writers: 4
+  tool_runtime:
+  - provider_id: brave-search
+    provider_type: remote::brave-search
+    config:
+      api_key: ${env.BRAVE_SEARCH_API_KEY:=}
+      max_results: 3
+  - provider_id: tavily-search
+    provider_type: remote::tavily-search
+    config:
+      api_key: ${env.TAVILY_SEARCH_API_KEY:=}
+      max_results: 3
+  - provider_id: model-context-protocol
+    provider_type: remote::model-context-protocol
+  batches:
+  - provider_id: reference
+    provider_type: inline::reference
+    config:
+      sqlstore:
+        table_name: batches
+        backend: sql_default
+storage:
+  backends:
+    kv_default:
+      type: kv_sqlite
+      db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/kvstore.db
+    sql_default:
+      type: sql_sqlite
+      db_path: ${env.SQLITE_STORE_DIR:=~/.llama/distributions/starter}/sql_store.db
+  stores:
+    metadata:
+      namespace: registry
+      backend: kv_default
+    inference:
+      table_name: inference_store
+      backend: sql_default
+      max_write_queue_size: 10000
+      num_writers: 4
+    conversations:
+      table_name: openai_conversations
+      backend: sql_default
+registered_resources:
+  models:
+  - metadata: {}
+    model_id: {{ if $eval }}${env.NOKA_EVAL_MODEL}{{ else }}{{ .Values.serving.modelId }}{{ end }}
+    provider_id: noka-llm
+    model_type: llm
+  # Static embedding registration: the provider's own list_models()
+  # is not consulted for validation (the inline provider hardcodes
+  # nomic; the remote provider is unreachable while downloading), so
+  # the configured model must be registered explicitly — OGX's
+  # startup check on vector_stores.default_embedding_model resolves
+  # against this table.
+  - metadata:
+      embedding_dimension: {{ .Values.embedding.dimension }}
+    model_id: {{ if $eval }}${env.NOKA_EVAL_EMBEDDING_MODEL}{{ else }}{{ .Values.embedding.modelId }}{{ end }}
+    provider_id: {{ if $eval }}sentence-transformers{{ else }}{{ $embeddingProviderId }}{{ end }}
+    model_type: embedding
+  vector_dbs: []
+  datasets: []
+  scoring_fns: []
+  benchmarks: []
+  tool_groups:
+  - toolgroup_id: builtin::websearch
+    provider_id: tavily-search
+server:
+  port: 8321
+telemetry:
+  enabled: {{ not $eval }}
+vector_stores:
+  default_provider_id: pgvector
+  default_embedding_model:
+    provider_id: {{ if $eval }}sentence-transformers{{ else }}{{ $embeddingProviderId }}{{ end }}
+    model_id: {{ if $eval }}${env.NOKA_EVAL_EMBEDDING_MODEL}{{ else }}{{ .Values.embedding.modelId }}{{ end }}
+{{- end -}}
+{{- end -}}
+{{- if index .Values "ogx-ai" "enabled" }}
+{{- /* Embedding provider guards: a typo'd provider would render the chart
+       with no embedding server (OGX registration still passes — the
+       routing table swallows provider listing errors), and a non-positive
+       dimension would reach the seed job as a pgvector column width. */}}
+{{- if not (has .Values.embedding.provider (list "inline" "vllm")) }}
+{{- fail (printf "embedding.provider must be \"inline\" or \"vllm\", got %q" .Values.embedding.provider) }}
+{{- end }}
+{{- /* toString normalizes the scalar's source (YAML ints arrive as
+       float64, --set ints as int64, --set-string as string): the regex
+       accepts exactly a positive decimal integer, no sign, exponent,
+       fraction, or unit suffix. */}}
+{{- if not (mustRegexMatch "^[1-9][0-9]*$" (toString .Values.embedding.dimension)) }}
+{{- fail (printf "embedding.dimension must be a positive integer, got %v" .Values.embedding.dimension) }}
+{{- end }}
+{{- $embeddingProviderId := include "noka.embeddingProviderId" . }}
+{{- /* Render-time model-swap guard: ogx-ai.models.noka-llm.url cannot be
+       templated by this chart (the subchart probes the raw value in its
+       wait-for-models init container, and a stale URL hangs the OGX pod
+       in an unbounded retry loop), so a swap that forgets to repoint it
+       fails here instead.
+
+       Heuristic: the URL targets an llm-service predictor when its
+       host's first DNS label (scheme stripped) ends in -vllm and
+       differs from noka.predictorService, AND it names a predictor this
+       chart renders (an enabled llm-service.models key) or is an
+       in-cluster-shaped host (:80/no port on a bare single-label
+       Service name or a .svc DNS suffix). Anything else — llama-server,
+       an external -vllm endpoint on any port including 80, any other
+       host — passes through. Residual limit: an external host that is
+       both a single DNS label and port-80/port-less is indistinguishable
+       from an in-cluster Service name and still fails. */}}
+{{- if index .Values "llm-service" "enabled" }}
+{{- $llmHost := regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://" (index .Values "ogx-ai" "models" "noka-llm" "url") "" }}
+{{- $llmLabel := regexFind "^[^.:/]+" $llmHost }}
+{{- $llmPort := regexFind ":[0-9]+" $llmHost }}
+{{- /* Port :80/no-port alone must not condemn an external -vllm host
+       (port 80 is a legitimate custom-endpoint port), so the port
+       disjunct also requires an in-cluster-shaped hostname: no dot (a
+       bare Service name) or a .svc DNS suffix. */}}
+{{- $llmHostname := regexReplaceAll ":[0-9]+$" $llmHost "" }}
+{{- $inClusterHostname := or (not (contains "." $llmHostname)) (contains ".svc" $llmHostname) }}
+{{- $predictor := include "noka.predictorService" . }}
+{{- $chartPredictors := list }}
+{{- range $key, $model := index .Values "llm-service" "models" }}
+{{- if or (not (hasKey $model "enabled")) $model.enabled }}
+{{- $chartPredictors = append $chartPredictors (printf "%s-vllm" $key) }}
+{{- end }}
+{{- end }}
+{{- if and (hasSuffix "-vllm" $llmLabel) (ne $llmLabel $predictor) (or (has $llmLabel $chartPredictors) (and (or (eq $llmPort ":80") (eq $llmPort "")) $inClusterHostname)) }}
+{{- fail (printf "ogx-ai.models.noka-llm.url host %q names an llm-service predictor that serving.modelId (%s) does not render (it renders %q) — repoint the url at the swapped model's predictor or a custom endpoint so OGX registers the served model" $llmLabel .Values.serving.modelId $predictor) }}
+{{- end }}
+{{- end }}
+{{- /* Rewrite a llama-server host in the model URL when
+       global.prefixedServiceNames is set; other URLs pass through. */}}
+{{- $llmBaseUrl := include "noka.rewriteServiceUrls" (dict "root" . "url" (index .Values "ogx-ai" "models" "noka-llm" "url")) }}
+{{- /* Rendered by the parent chart because the ogx-ai subchart has no
+       values hook for the apis list or extra providers, and its config
+       omits the file_processors API OGX's vector-store attach flow
+       requires. Mirrors the distribution-starter image's run-config;
+       tracks this quickstart's pinned ogx-ai values — changing those
+       toggles requires updating this template too. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ogx-run-config
+  labels:
+    app.kubernetes.io/name: ogx-run-config
+    app.kubernetes.io/part-of: {{ .Chart.Name }}
+data:
+  config.yaml: |
+    {{- include "noka.ogxRunConfig" (dict "root" . "llmBaseUrl" $llmBaseUrl "embeddingProviderId" $embeddingProviderId "evaluation" false) | trim | nindent 4 }}
+  {{- if .Values.pipelines.enabled }}
+  eval-config.yaml: |
+    {{- include "noka.ogxRunConfig" (dict "root" . "llmBaseUrl" $llmBaseUrl "embeddingProviderId" $embeddingProviderId "evaluation" true) | trim | nindent 4 }}
+  {{- end }}
+{{- end }}
