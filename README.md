@@ -340,9 +340,11 @@ On OpenShift, `make up` reconciles the Helm release and seeds and verifies the c
 
 ### Fine-tuning pipelines
 
-Set `SERVING_DEVICE=gpu` and `RUN_FINETUNE_PIPELINE=true` in `.env`. The cluster needs Data Science Pipelines, Kubeflow Trainer v2, an Eval Hub tenant, and MLflow. Set `EVAL_HUB_URL`, `EVAL_HUB_NAMESPACE`, and `EVAL_HUB_PROVIDER_ID` for the tenant that runs the benchmark jobs.
+Set `SERVING_DEVICE=gpu` and `RUN_FINETUNE_PIPELINE=true` in `.env`. The cluster needs Data Science Pipelines, Kubeflow Trainer v2, MLflow, and an Eval Hub (the TrustyAI operator's EVALHUB service).
 
-Build and push the `noka-evals` image. Register the digest-pinned image in Eval Hub with a token that can manage providers in the selected tenant. Use the returned provider ID in `.env`.
+**Fresh cluster (recommended)**: set `EVAL_HUB_CREATE=true` in `.env`. `make up` creates the project's own EvalHub instance in the release namespace, waits for its route, registers the digest-pinned `noka-evals` image as the `telecom-qa` benchmark provider, and wires both into the gate automatically — no manual Eval Hub setup.
+
+**Existing Eval Hub tenant**: set `EVAL_HUB_URL`, `EVAL_HUB_NAMESPACE`, and `EVAL_HUB_PROVIDER_ID` instead. To register the digest-pinned `noka-evals` image with a token that can manage providers in the selected tenant, use the returned provider ID in `.env`.
 
 ```bash
 EVAL_HUB_TOKEN="$(oc whoami -t)" uv run --package noka-evals --group evalhub \

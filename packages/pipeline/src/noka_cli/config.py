@@ -735,11 +735,15 @@ def configure_gate(values: dict, env: dict[str, str], namespace: str) -> bool:
     gate = values["pipelines"].setdefault("gate", {})
     url = public_url(env, "EVAL_HUB_URL", gate.get("url", ""))
     provider = env.get("EVAL_HUB_PROVIDER_ID") or gate.get("providerId", "")
-    if bool(url) != bool(provider):
-        raise ValueError("Supply EVAL_HUB_URL and EVAL_HUB_PROVIDER_ID together")
-    if not url:
+    # EVAL_HUB_CREATE=true lets make up create the project's own EvalHub
+    # instance and register the provider, so a fresh cluster needs no
+    # manual Eval Hub setup.
+    create = boolean(env, "EVAL_HUB_CREATE", False)
+    if not url and not create:
         return False
-    if not url.startswith("https://"):
+    if bool(url) != bool(provider) and not create:
+        raise ValueError("Supply EVAL_HUB_URL and EVAL_HUB_PROVIDER_ID together")
+    if url and not url.startswith("https://"):
         raise ValueError("EVAL_HUB_URL must use HTTPS")
     tenant = env.get("EVAL_HUB_NAMESPACE") or gate.get("namespace") or namespace
     name_for_cluster({"EVAL_HUB_NAMESPACE": tenant}, "EVAL_HUB_NAMESPACE", 63)
@@ -754,6 +758,8 @@ def configure_gate(values: dict, env: dict[str, str], namespace: str) -> bool:
         validate_demo_min_correct(gate.get("demoMinCorrect", DEFAULT_DEMO_MIN_CORRECT)),
         minimum=0,
     )
+    if not url:
+        gate["create"] = True
     gate.update(
         url=url,
         providerId=provider,

@@ -329,6 +329,9 @@ pipelines:
     url: ""
     namespace: ""
     providerId: ""
+    # Set by the operator (EVAL_HUB_CREATE=true) when `make up` creates
+    # the project's own EvalHub instance and registers the provider.
+    create: false
   # -- Separate from the teacher: tuned checkpoints need the newer
   # Transformers tokenizer serialization.
   evalVllmImage: vllm/vllm-openai:v0.35.0

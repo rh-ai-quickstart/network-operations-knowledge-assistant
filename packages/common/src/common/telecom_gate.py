@@ -1,6 +1,8 @@
 """Receipt contract shared by the Eval Hub gate and checkpoint promotion."""
 
 BENCHMARK_ID = "telecom-qa"
+PROVIDER_NAME = "NOKA Telecom QA"
+METRICS = ("accuracy", "correct_count", "sample_count")
 SAMPLE_COUNT = 5
 DEFAULT_DEMO_MIN_CORRECT = 2
 # Four correct answers is the smallest five-question score that meets 70%.
@@ -8,6 +10,41 @@ PASS_CORRECT_COUNT = 4
 POLICY = "noka-telecom-qa-v2"
 GATE_PHASES = {"base", "candidate", "rag"}
 REPORT_PHASES = {"candidate"}
+# The provider runtime executes the bundled adapter from the noka-evals image.
+PROVIDER_ENTRYPOINT = ("/app/.venv/bin/python", "-m", "evals.telecom_adapter")
+
+
+def provider_definition(image: str) -> dict:
+    """Eval Hub provider payload for the digest-pinned noka-evals image.
+
+    Single source of truth: the in-cluster gate jobs and the deploying
+    operator's registration call must agree on the provider identity.
+    """
+    return {
+        "name": PROVIDER_NAME,
+        "description": (
+            f"NOKA accuracy on a seeded random sample of {SAMPLE_COUNT} GSMA TeleQnA questions"
+        ),
+        "runtime": {
+            "k8s": {
+                "image": image,
+                "entrypoint": list(PROVIDER_ENTRYPOINT),
+                "cpu_request": "100m",
+                "memory_request": "256Mi",
+                "cpu_limit": "1",
+                "memory_limit": "512Mi",
+            }
+        },
+        "benchmarks": [
+            {
+                "id": BENCHMARK_ID,
+                "name": PROVIDER_NAME,
+                "category": "general",
+                "metrics": list(METRICS),
+                "primary_score": {"metric": "accuracy", "lower_is_better": False},
+            }
+        ],
+    }
 
 
 def validate_demo_min_correct(minimum: int) -> int:

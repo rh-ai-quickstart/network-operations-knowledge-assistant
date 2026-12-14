@@ -8,44 +8,23 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from common.mlflow import MlflowEvalsClient
-from common.telecom_gate import BENCHMARK_ID, SAMPLE_COUNT, correct_count
+from common.telecom_gate import (
+    BENCHMARK_ID,
+    METRICS,
+    PROVIDER_NAME,
+    SAMPLE_COUNT,
+    correct_count,
+    provider_definition,
+)
 from evalhub import SyncEvalHubClient
 from evalhub.models.api import BenchmarkConfig, JobSubmissionRequest, ModelConfig
 
 from evals.base_score_cache import load_base, save_base
 
-PROVIDER_NAME = "NOKA Telecom QA"
 PROVIDERS_PATH = "/api/v1/evaluations/providers"
-METRICS = ("accuracy", "correct_count", "sample_count")
 TOKEN_FILE = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 JOB_TIMEOUT_SECONDS = 7200
 PROVIDER_REQUEST_TIMEOUT_SECONDS = 30
-
-
-def provider_definition(image: str) -> dict:
-    return {
-        "name": PROVIDER_NAME,
-        "description": f"NOKA accuracy on a seeded random sample of {SAMPLE_COUNT} GSMA TeleQnA questions",
-        "runtime": {
-            "k8s": {
-                "image": image,
-                "entrypoint": ["/app/.venv/bin/python", "-m", "evals.telecom_adapter"],
-                "cpu_request": "100m",
-                "memory_request": "256Mi",
-                "cpu_limit": "1",
-                "memory_limit": "512Mi",
-            }
-        },
-        "benchmarks": [
-            {
-                "id": BENCHMARK_ID,
-                "name": PROVIDER_NAME,
-                "category": "general",
-                "metrics": list(METRICS),
-                "primary_score": {"metric": "accuracy", "lower_is_better": False},
-            }
-        ],
-    }
 
 
 def register_provider(client: httpx.Client, image: str) -> str:
