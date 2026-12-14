@@ -50,7 +50,7 @@ def _wait_for_ready(cluster: Cluster) -> str:
     )
 
 
-def _register_provider(cluster: Cluster, url: str, image: str) -> str:
+def _register_provider(cluster: Cluster, url: str, image: str, tenant: str) -> str:
     """Upsert the NOKA provider against the instance's REST API."""
     try:
         import httpx
@@ -59,23 +59,40 @@ def _register_provider(cluster: Cluster, url: str, image: str) -> str:
     if "@sha256:" not in image:
         raise UpError("Register the provider with a digest-pinned noka-evals image.")
     token = cluster.oc("whoami", "-t").strip()
-    headers = {"Authorization": f"Bearer {token}"}
-    with httpx.Client(base_url=url, headers=headers, timeout=API_TIMEOUT) as client:
-        response = client.get(PROVIDERS_PATH, params={"scope": "tenant"})
-        response.raise_for_status()
-        matches = [
-            provider for provider in response.json()["items"] if provider["name"] == PROVIDER_NAME
-        ]
-        if len(matches) > 1:
-            raise UpError(f"Multiple Eval Hub providers named {PROVIDER_NAME}.")
-        definition = provider_definition(image)
-        if matches:
-            provider_id = matches[0]["resource"]["id"]
-            response = client.put(f"{PROVIDERS_PATH}/{provider_id}", json=definition)
-        else:
-            response = client.post(PROVIDERS_PATH, json=definition)
-        response.raise_for_status()
-        return response.json()["resource"]["id"]
+    headers = {"Authorization": f"Bearer {token}", "X-Tenant": tenant}
+    # A freshly created instance can answer 503 for a few seconds after
+    # the operator reports Ready, while its API warms up: retry 5xx and
+    # transport errors, fail fast on anything else.
+    deadline = time.monotonic() + READY_TIMEOUT_SECONDS
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with httpx.Client(base_url=url, headers=headers, timeout=API_TIMEOUT) as client:
+                response = client.get(PROVIDERS_PATH, params={"scope": "tenant"})
+                response.raise_for_status()
+                matches = [
+                    provider
+                    for provider in response.json()["items"]
+                    if provider["name"] == PROVIDER_NAME
+                ]
+                if len(matches) > 1:
+                    raise UpError(f"Multiple Eval Hub providers named {PROVIDER_NAME}.")
+                definition = provider_definition(image)
+                if matches:
+                    provider_id = matches[0]["resource"]["id"]
+                    response = client.put(f"{PROVIDERS_PATH}/{provider_id}", json=definition)
+                else:
+                    response = client.post(PROVIDERS_PATH, json=definition)
+                response.raise_for_status()
+                return response.json()["resource"]["id"]
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code < 500:
+                raise
+            last_error = error
+        except httpx.TransportError as error:
+            last_error = error
+        time.sleep(POLL_SECONDS)
+    raise UpError(f"Eval Hub registration did not succeed: {last_error}")
 
 
 def ensure_evalhub_url(cluster: Cluster, gate: dict, namespace: str) -> None:
@@ -89,9 +106,9 @@ def ensure_evalhub_url(cluster: Cluster, gate: dict, namespace: str) -> None:
     print(f"Using EVAL_HUB_URL={gate['url']}", flush=True)
 
 
-def register_evalhub_provider(cluster: Cluster, gate: dict, image: str) -> None:
+def register_evalhub_provider(cluster: Cluster, gate: dict, image: str, tenant: str) -> None:
     """Resolve the provider ID in place, registering when missing."""
     if gate.get("providerId"):
         return
-    gate["providerId"] = _register_provider(cluster, gate["url"], image)
+    gate["providerId"] = _register_provider(cluster, gate["url"], image, tenant)
     print(f"Registered Eval Hub provider {gate['providerId']}", flush=True)

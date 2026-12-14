@@ -161,6 +161,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 cluster,
                 gate,
                 _pin_image("EVAL_RUNNER_IMAGE", config_from_values(config.values).images.evals),
+                gate.get("namespace") or config.namespace,
             )
     if args.action == "compile":
         if gate.get("url"):

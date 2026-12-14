@@ -90,7 +90,7 @@ def test_register_provider_upserts_by_name():
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(httpx, "Client", lambda **kwargs: client)
-        provider_id = _register_provider(cluster, URL, IMAGE)
+        provider_id = _register_provider(cluster, URL, IMAGE, "noka-ofridman")
     assert provider_id == "existing-id"
     client.get.assert_called_once_with("/api/v1/evaluations/providers", params={"scope": "tenant"})
     client.put.assert_called_once_with(
@@ -101,11 +101,37 @@ def test_register_provider_upserts_by_name():
 
 def test_register_provider_requires_a_digest_pinned_image():
     with pytest.raises(UpError, match="digest-pinned"):
-        _register_provider(_cluster(), URL, "quay.io/example/noka-evals:0.1.0")
+        _register_provider(_cluster(), URL, "quay.io/example/noka-evals:0.1.0", "noka-ofridman")
 
 
 def test_register_evalhub_provider_skips_an_existing_registration():
     cluster = _cluster()
     gate = {"url": URL, "providerId": "provider-id"}
-    register_evalhub_provider(cluster, gate, IMAGE)
+    register_evalhub_provider(cluster, gate, IMAGE, "noka-ofridman")
     cluster.oc.assert_not_called()
+
+
+def test_register_provider_sends_the_tenant_header():
+    cluster = _cluster()
+    cluster.oc.return_value = "token\n"
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.get.return_value.json.return_value = {"items": []}
+    client.post.return_value.json.return_value = {"resource": {"id": "new-id"}}
+    import httpx
+
+    captured = {}
+
+    def fake_client(**kwargs):
+        captured.update(kwargs)
+        return client
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(httpx, "Client", fake_client)
+        provider_id = _register_provider(cluster, URL, IMAGE, "noka-ofridman")
+    assert provider_id == "new-id"
+    assert captured["headers"]["X-Tenant"] == "noka-ofridman"
+    assert captured["base_url"] == URL
+    client.post.assert_called_once_with(
+        "/api/v1/evaluations/providers", json=provider_definition(IMAGE)
+    )

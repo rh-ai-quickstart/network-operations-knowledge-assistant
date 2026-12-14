@@ -205,4 +205,25 @@ subjects:
   - kind: ServiceAccount
     name: pipeline-runner-{{ .Values.pipelines.name }}
     namespace: {{ .Release.Namespace }}
+{{- if .Values.pipelines.gate.create }}
+---
+# Own-instance gate: the TrustyAI operator provisions the
+# evalhub-tenant-admin Role (full job lifecycle: evaluations,
+# providers, collections, status-events, experiments) in the
+# instance namespace; bind the run SA to it. The Role above stays
+# for external instances with narrower pre-provisioned RBAC.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-tenant-admin
+  namespace: {{ $tenant }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: evalhub-tenant-admin
+subjects:
+  - kind: ServiceAccount
+    name: pipeline-runner-{{ .Values.pipelines.name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}
