@@ -18,7 +18,11 @@ export function ServicesView() {
         Services &amp; workflow
       </Title>
       {isError ? (
-        <Alert variant="danger" title="Could not load service statuses" className="services-alert" />
+        <Alert
+          variant="danger"
+          title="Could not load service statuses"
+          className="services-alert"
+        />
       ) : status?.status === "degraded" ? (
         <Alert
           variant="warning"

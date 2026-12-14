@@ -1,11 +1,4 @@
-import {
-  Card,
-  CardBody,
-  CardHeader,
-  CardTitle,
-  Label,
-  Spinner,
-} from "@patternfly/react-core"
+import { Card, CardBody, CardHeader, CardTitle, Label, Spinner } from "@patternfly/react-core"
 import type { ServiceStatus } from "../../services/api"
 
 const SERVICE_LABELS: Record<string, string> = {

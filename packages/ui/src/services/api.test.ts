@@ -102,9 +102,7 @@ describe("streamChat", () => {
     const encoder = new TextEncoder()
     const neverClosing = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(
-          encoder.encode('data: {"type":"delta","text":"partial answer"}\n\n'),
-        )
+        controller.enqueue(encoder.encode('data: {"type":"delta","text":"partial answer"}\n\n'))
         controller.enqueue(
           encoder.encode('data: {"type":"done","model":"m","deps":{"status":"ok"}}\n\n'),
         )

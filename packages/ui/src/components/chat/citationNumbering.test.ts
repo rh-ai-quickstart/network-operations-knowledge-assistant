@@ -46,7 +46,13 @@ describe("reindexCitationAnchors", () => {
     // file-b's card, and must not render identical to a live reference
     // either — it keeps its number with a dagger.
     const citations: Citation[] = [
-      { file_id: "file-b", filename: "amf-registration.md", quote: "quote B1", score: 0.7, anchor: 2 },
+      {
+        file_id: "file-b",
+        filename: "amf-registration.md",
+        quote: "quote B1",
+        score: 0.7,
+        anchor: 2,
+      },
     ]
     expect(reindexCitationAnchors("Check [1], then [2].", citations)).toBe("Check [1]†, then [1].")
   })
@@ -86,7 +92,13 @@ describe("reindexCitationAnchors", () => {
     // (anchor 1, no card) while [2] is a real card, renumbered to 1. The
     // rendered text must let a reader tell them apart.
     const citations: Citation[] = [
-      { file_id: "file-b", filename: "amf-registration.md", quote: "quote B1", score: 0.7, anchor: 2 },
+      {
+        file_id: "file-b",
+        filename: "amf-registration.md",
+        quote: "quote B1",
+        score: 0.7,
+        anchor: 2,
+      },
     ]
     expect(reindexCitationAnchors("See [1] and [2].", citations)).toBe("See [1]† and [1].")
   })
