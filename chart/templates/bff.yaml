@@ -81,6 +81,11 @@ spec:
                    is silently ignored and the default cap of 1 applies. */}}
             - name: MAX_FILE_SEARCH_CALLS
               value: {{ .Values.bff.maxFileSearchCalls | quote }}
+            {{- /* Empty keeps OGX/vLLM's default reasoning effort; "low"
+                   stops the tuned gpt-oss burning its output budget on
+                   thinking in the file_search agent loop (APPENG-7279). */}}
+            - name: OGX_REASONING_EFFORT
+              value: {{ .Values.bff.ogxReasoningEffort | quote }}
             - name: S4_HEALTH_URL
               value: http://s4:7480
             {{- if .Values.mlflow.enabled }}

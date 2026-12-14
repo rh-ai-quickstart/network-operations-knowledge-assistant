@@ -20,6 +20,7 @@ def make_settings(**overrides) -> SimpleNamespace:
         ogx_vector_store_id="",
         ogx_api_key="",
         ogx_max_output_tokens=32768,
+        ogx_reasoning_effort="",
         guardrails_enabled=False,
         model_timeout_seconds=60.0,
         ogx_vector_store_ttl_seconds=300.0,
@@ -165,3 +166,23 @@ async def test_chat_retries_a_stale_store_once(make_ogx, explicit_id, second_sta
         json.loads(call.request.content)["tools"][0]["vector_store_ids"][0] for call in route.calls
     ]
     assert store_ids == ([explicit_id] if explicit_id else ["vs-1", "vs-2"])
+
+
+@pytest.mark.parametrize(
+    ("effort", "expected_field"),
+    [("", None), ("low", {"effort": "low"}), ("high", {"effort": "high"})],
+)
+@respx.mock
+async def test_request_body_reasoning_effort(make_ogx, effort, expected_field):
+    """The reasoning.effort knob is forwarded when set, omitted when empty."""
+    ogx = make_ogx(ogx_reasoning_effort=effort)
+    respx.get(VECTOR_STORES_URL).mock(return_value=Response(200, json=store_page("vs-1")))
+    route = respx.post("http://ogx-test:8321/v1/responses").mock(
+        return_value=Response(200, text='data: {"type":"response.output_text.delta","delta":"ok"}\n')
+    )
+    messages = [{"role": "user", "content": "BGP flap?"}]
+    assert [event async for event in ogx.stream_chat(messages)] == [
+        {"type": "delta", "text": "ok"},
+    ]
+    body = json.loads(route.calls.last.request.content)
+    assert body.get("reasoning") == expected_field

@@ -164,6 +164,8 @@ class OgxClient:
             # once file-search results inflate the prompt.
             "max_output_tokens": self._settings.ogx_max_output_tokens,
         }
+        if self._settings.ogx_reasoning_effort:
+            body["reasoning"] = {"effort": self._settings.ogx_reasoning_effort}
         if vector_store_id:
             body["tools"] = [
                 {

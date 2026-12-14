@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     # exceed the largest expected prompt. The CPU demo path (8k ctx) should
     # override lower via OGX_MAX_OUTPUT_TOKENS.
     ogx_max_output_tokens: int = 32768
+    # OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
+    # "high"; empty omits the field). The tuned gpt-oss defaults to high and
+    # can burn the whole output budget on thinking when the file_search agent
+    # loop feeds tool results back (vLLM 0.34.0 harmony mis-parse,
+    # APPENG-7279); "low" eliminates the token-burn loop.
+    ogx_reasoning_effort: str = ""
     # How long a name-resolved vector-store id stays cached. A re-seed
     # recreates the store under a new vs_<uuid>; without expiry (or a 404
     # invalidation on /search) the BFF would serve the stale id until a
