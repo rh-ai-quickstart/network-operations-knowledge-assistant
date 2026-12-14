@@ -75,6 +75,9 @@ osft:
     - key: nvidia.com/gpu
       effect: NoSchedule
       operator: Exists
+    - key: g5-gpu
+      effect: NoSchedule
+      operator: Exists
     - key: g6e-gpu
       effect: NoSchedule
       operator: Exists
