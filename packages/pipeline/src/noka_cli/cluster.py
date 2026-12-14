@@ -28,6 +28,10 @@ PORT_FORWARD_ADDRESS = re.compile(r"Forwarding from 127\.0\.0\.1:(\d+) ->")
 class UpError(Exception):
     """An actionable deployment error."""
 
+    # Raw command stderr when the user-facing message hides it (payload
+    # commands redact their echo because it may contain Secret data).
+    detail: str = ""
+
 
 def command(*args: str, payload: str | None = None, timeout: int = API_TIMEOUT) -> str:
     try:
@@ -39,9 +43,14 @@ def command(*args: str, payload: str | None = None, timeout: int = API_TIMEOUT) 
     except subprocess.TimeoutExpired as error:
         raise UpError(f"{args[0]} timed out after {timeout}s.") from error
     except subprocess.CalledProcessError as error:
-        # An API error may echo a rejected manifest, including Secret data.
-        detail = error.stderr.strip() if payload is None else "request rejected"
-        raise UpError(f"{args[0]} failed: {detail}") from error
+        # An API error may echo a rejected manifest, including Secret data:
+        # payload commands hide the echo from the message but keep it on
+        # .detail for callers that know their manifest is safe to name.
+        detail = error.stderr.strip()
+        message = f"{args[0]} failed: {detail}" if payload is None else f"{args[0]} failed: request rejected"
+        failure = UpError(message)
+        failure.detail = detail
+        raise failure from error
     return completed.stdout
 
 
@@ -121,16 +130,25 @@ class Cluster:
         output = self.oc("get", kind, *names, *flags, "-o", "json", "--ignore-not-found")
         return json.loads(output) if output.strip() else {}
 
-    def apply(self, manifest: dict) -> None:
+    def apply(self, manifest: dict, *, force: bool = False) -> None:
         self.check_write()
-        self.oc(
-            "apply",
-            "--server-side",
-            "--field-manager=noka-up",
-            "-f",
-            "-",
-            payload=json.dumps(manifest),
-        )
+        try:
+            self.oc(
+                "apply",
+                "--server-side",
+                "--field-manager=noka-up",
+                *(("--force-conflicts",) if force else ()),
+                "-f",
+                "-",
+                payload=json.dumps(manifest),
+            )
+        except UpError as error:
+            if manifest.get("kind") == "Secret" or not error.detail:
+                raise
+            # Non-secret manifests are safe to name: surface the API's
+            # own conflict or validation message instead of a bare
+            # "request rejected" that hides the fix.
+            raise UpError(f"oc apply failed: {error.detail}") from error
 
     def delete(self, kind: str, name: str) -> None:
         self.check_write()

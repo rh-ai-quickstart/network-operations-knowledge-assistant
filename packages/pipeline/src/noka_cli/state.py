@@ -35,7 +35,10 @@ class ReleaseState:
         self.values.update(values)
         record = _resource("ConfigMap", "v1", self.name, self.cluster.namespace)
         record["data"] = {"state.json": json.dumps(self.values, sort_keys=True)}
-        self.cluster.apply(record)
+        # The state ConfigMap is wholly the orchestrator's: a manual edit
+        # (oc patch) would otherwise take field ownership and wedge every
+        # later save behind a managed-fields conflict.
+        self.cluster.apply(record, force=True)
 
 
 class _ReleaseLease:

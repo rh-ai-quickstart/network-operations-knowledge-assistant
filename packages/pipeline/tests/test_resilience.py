@@ -5,6 +5,7 @@ killing ``helm``/``oc`` mid-activation, and the same blips forfeiting the
 deployment lease through a single failed renewal.
 """
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -99,3 +100,65 @@ def test_lease_renewal_stops_once_another_holder_could_acquire(monkeypatch):
     lease = _lease_with_update(Mock(side_effect=UpError("oc failed: connection refused")))
     lease.renew()
     assert lease.lost.is_set()
+
+
+class _RecordingCluster:
+    """Minimal cluster double for apply-level regression checks."""
+
+    namespace = "test"
+
+    def __init__(self, record=b""):
+        self.record = record
+        self.applied = []
+
+    def get(self, kind, name="", *flags):
+        return {"data": {"state.json": self.record}} if self.record else {}
+
+    def apply(self, manifest, *, force=False):
+        self.applied.append((manifest, force))
+
+
+def test_state_save_forces_field_ownership():
+    # A manual oc patch on the state ConfigMap takes field ownership;
+    # every later save must take it back instead of wedging behind a
+    # managed-fields conflict reported as a bare "request rejected".
+    recording = _RecordingCluster(record='{"failure": "manual edit"}')
+    release_state = state.ReleaseState(recording, "noka")
+    release_state.save(attempt="noka-abc")
+    manifest, force = recording.applied[0]
+    assert force, "state.save must apply with --force-conflicts"
+    saved = json.loads(manifest["data"]["state.json"])
+    assert saved["attempt"] == "noka-abc"
+
+
+def test_apply_names_the_api_error_for_non_secret_manifests(monkeypatch):
+    def conflict(*args, payload=None, timeout=None):
+        failure = UpError("oc failed: request rejected")
+        failure.detail = (
+            "Apply failed with 1 conflict: conflict with kubectl-patch "
+            "using v1: .data.state.json"
+        )
+        raise failure
+
+    monkeypatch.setattr(cluster, "command", conflict)
+    cluster_obj = cluster.Cluster("test", context="dummy")
+    cluster_obj.check_write = lambda: None
+    manifest = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "noka-up"}}
+    with pytest.raises(UpError) as raised:
+        cluster_obj.apply(manifest)
+    assert "conflict with kubectl-patch" in str(raised.value)
+
+
+def test_apply_keeps_secret_echo_redacted(monkeypatch):
+    def rejected(*args, payload=None, timeout=None):
+        failure = UpError("oc failed: request rejected")
+        failure.detail = "secret data leaked in the echo"
+        raise failure
+
+    monkeypatch.setattr(cluster, "command", rejected)
+    cluster_obj = cluster.Cluster("test", context="dummy")
+    cluster_obj.check_write = lambda: None
+    manifest = {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "noka-up"}}
+    with pytest.raises(UpError) as raised:
+        cluster_obj.apply(manifest)
+    assert "leaked" not in str(raised.value)
