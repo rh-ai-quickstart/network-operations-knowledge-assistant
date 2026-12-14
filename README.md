@@ -91,6 +91,13 @@ The chat API sends questions to OGX, which retrieves indexed runbook passages an
 - GPU: 1 NVIDIA GPU — verified on L40S; A10G and A100 80GB also work (the predictor tolerates the standard GPU-node taints)
 - Storage: 30 GiB persistent model-cache PVC (holds the ~13 GB GPT-OSS 20B MXFP4 snapshot across restarts) plus 10 GiB ephemeral scratch
 
+**Fine-tuning pipeline (`make up` with `RUN_FINETUNE_PIPELINE=true`):**
+- GPU: at least 3 GPU workers — FSDP2 shards the ~39 GiB BF16 GPT-OSS 20B across workers, and a single card OOMs at any sequence length. Verified on 5 nodes with one L40S (48 GB) each, peaking at ~17.6 GiB per card; the chart defaults to 8 workers on 48 GB cards (4 on A100 80GB). Set `OSFT_NUM_NODES` to the cards free at submit time — `make up` preflight fails fast with "Profile needs N GPU nodes. Reduce OSFT_NUM_NODES or add capacity." instead of hanging mid-train.
+- One GPU per node is enough; A10G (24 GB) and L40S (48 GB) both work — the trainer tolerates the standard GPU taints plus the `g5-gpu` and `g6e-gpu` taints.
+- Memory: 52 GiB (request) / 56 GiB (limit) per trainer pod; rank0 additionally lands on a node meeting `OSFT_RANK0_MIN_NODE_MEMORY_GIB`.
+- The candidate-gate leg reuses GPU capacity the trainer vacates, so no extra cards are needed for evaluation.
+- Training speed is interconnect-bound, not GPU-bound: extra workers beyond ~3 barely change step time; `OSFT_EFFECTIVE_BATCH_SIZE` is the real speed lever.
+
 **LLM — CPU path (vLLM CPU ServingRuntime + KServe, chart default):**
 - CPU: 4 vCPU (request) / 8 vCPU (limit)
 - Memory: 12 GiB (request) / 24 GiB (limit)
