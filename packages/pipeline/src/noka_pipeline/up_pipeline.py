@@ -193,10 +193,12 @@ def _request(operation, **kwargs):
         return operation(_request_timeout=REQUEST_TIMEOUT_SECONDS, **kwargs)
     except ApiException as error:
         status = error.status
-        raise PipelineError(
+        failure = PipelineError(
             f"DSPA {operation.__name__} failed (HTTP {status})",
             retryable=status in {0, 408, 429, 500, 502, 503, 504},
-        ) from None
+        )
+        failure.status = status
+        raise failure from None
     except HTTPError:
         raise PipelineError(
             f"DSPA {operation.__name__} could not connect", retryable=True
@@ -207,28 +209,6 @@ def _display_name_filter(name: str) -> str:
     return json.dumps(
         {"predicates": [{"key": "display_name", "operation": "EQUALS", "stringValue": name}]}
     )
-
-
-def _matching_records(operation, field: str, display_name: str, **kwargs):
-    page_token = ""
-    seen_tokens = set()
-    while True:
-        page = _request(
-            operation,
-            filter=_display_name_filter(display_name),
-            page_size=PAGE_SIZE,
-            page_token=page_token,
-            **kwargs,
-        )
-        yield from (
-            record for record in getattr(page, field) or () if record.display_name == display_name
-        )
-        page_token = page.next_page_token
-        if not page_token:
-            return
-        if page_token in seen_tokens:
-            raise PipelineError(f"DSPA returned a repeated page while listing {field}")
-        seen_tokens.add(page_token)
 
 
 def _one_record(records, description: str):
@@ -249,26 +229,69 @@ class Pipeline:
         *,
         ca_file: str | Path | None = None,
         read_object: Callable[[str], bytes | None] | None = None,
+        token_provider: Callable[[], str] | None = None,
     ):
         url = urlsplit(host)
         if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
             raise PipelineError("the DSPA endpoint must be an HTTPS URL without credentials")
         if not token:
             raise PipelineError("an OpenShift access token is required for DSPA")
-        config = Configuration(host=host.rstrip("/"), api_key={"authorization": token})
+        self._host = host
+        self._ca_file = ca_file
+        self._token_provider = token_provider
+        self._build_client(token)
+        self._namespace = namespace
+        self._read_object = read_object
+
+    def _build_client(self, token: str) -> None:
+        config = Configuration(host=self._host.rstrip("/"), api_key={"authorization": token})
         config.api_key_prefix["authorization"] = "Bearer"
         config.verify_ssl = True
-        config.ssl_ca_cert = str(ca_file) if ca_file else None
+        config.ssl_ca_cert = str(self._ca_file) if self._ca_file else None
         config.retries = False
         api = ApiClient(config)
         self._pipelines = PipelineServiceApi(api)
         self._runs = RunServiceApi(api)
-        self._namespace = namespace
-        self._read_object = read_object
+
+    def _call(self, operation_getter, **kwargs):
+        """Run one DSPA call, rebuilding the client once if the token expired.
+
+        ``oc`` sessions expire mid-run on long waits; without a refresh the
+        orchestrator would die at ``Waiting for KFP run``. The operation is
+        passed as a getter because the retry must rebind to the fresh client.
+        """
+        try:
+            return _request(operation_getter(), **kwargs)
+        except PipelineError as error:
+            if getattr(error, "status", None) != 401 or self._token_provider is None:
+                raise
+            self._build_client(self._token_provider())
+            return _request(operation_getter(), **kwargs)
+
+    def _matching_records(self, operation_getter, field: str, display_name: str, **kwargs):
+        page_token = ""
+        seen_tokens = set()
+        while True:
+            page = self._call(
+                operation_getter,
+                filter=_display_name_filter(display_name),
+                page_size=PAGE_SIZE,
+                page_token=page_token,
+                **kwargs,
+            )
+            yield from (
+                record for record in getattr(page, field) or () if record.display_name == display_name
+            )
+            page_token = page.next_page_token
+            if not page_token:
+                return
+            if page_token in seen_tokens:
+                raise PipelineError(f"DSPA returned a repeated page while listing {field}")
+            seen_tokens.add(page_token)
 
     def find_version(self, compiled: CompiledPipeline) -> PipelineVersion | None:
-        pipelines = _matching_records(
-            self._pipelines.pipeline_service_list_pipelines,
+        pipelines = self._matching_records(
+            lambda: self._pipelines.pipeline_service_list_pipelines,
             "pipelines",
             GATE_DISPLAY_NAME if compiled.pipeline_name == GATE_NAME else PIPELINE_DISPLAY_NAME,
             namespace=self._namespace,
@@ -285,8 +308,8 @@ class Pipeline:
             return None
         if pipeline.error or not pipeline.pipeline_id:
             raise PipelineError(f"DSPA has no usable ID for pipeline {compiled.pipeline_name}")
-        versions = _matching_records(
-            self._pipelines.pipeline_service_list_pipeline_versions,
+        versions = self._matching_records(
+            lambda: self._pipelines.pipeline_service_list_pipeline_versions,
             "pipeline_versions",
             compiled.version_name,
             pipeline_id=pipeline.pipeline_id,
@@ -300,8 +323,8 @@ class Pipeline:
 
     def find_attempt(self, name: str, version: PipelineVersion) -> str | None:
         """Look up an exact attempt. An empty list cannot prove a POST failed."""
-        attempts = _matching_records(
-            self._runs.run_service_list_runs,
+        attempts = self._matching_records(
+            lambda: self._runs.run_service_list_runs,
             "runs",
             name,
             namespace=self._namespace,
@@ -339,13 +362,13 @@ class Pipeline:
             runtime_config=V2beta1RuntimeConfig(parameters=params),
             **(plugin_options if disable_native_mlflow else {}),
         )
-        submitted = _request(self._runs.run_service_create_run, run=run)
+        submitted = self._call(lambda: self._runs.run_service_create_run, run=run)
         if not submitted.run_id:
             raise PipelineError(f"DSPA did not return a run ID for attempt {name}")
         return submitted.run_id
 
     def get_run(self, run_id: str) -> RunStatus:
-        run = _request(self._runs.run_service_get_run, run_id=run_id)
+        run = self._call(lambda: self._runs.run_service_get_run, run_id=run_id)
         if run.run_id != run_id:
             raise PipelineError("DSPA returned a different run")
         details = run.run_details.task_details if run.run_details else None

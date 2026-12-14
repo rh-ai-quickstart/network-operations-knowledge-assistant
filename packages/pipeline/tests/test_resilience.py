@@ -162,3 +162,99 @@ def test_apply_keeps_secret_echo_redacted(monkeypatch):
     with pytest.raises(UpError) as raised:
         cluster_obj.apply(manifest)
     assert "leaked" not in str(raised.value)
+
+
+def _pipeline_with_fake_runs(monkeypatch, token_provider=None):
+    """A Pipeline whose run API is replaced by a recording fake."""
+    from noka_pipeline import up_pipeline
+
+    pipeline = up_pipeline.Pipeline(
+        "https://dspa.example", "stale-token", "noka", token_provider=token_provider
+    )
+    monkeypatch.setattr(pipeline, "_build_client", lambda token: None)
+    return pipeline
+
+
+def test_expired_token_is_refreshed_and_call_retried(monkeypatch):
+    from kfp_server_api.exceptions import ApiException
+
+    pipeline = _pipeline_with_fake_runs(
+        monkeypatch, token_provider=lambda: "fresh-token"
+    )
+    attempts = []
+
+    class _Runs:
+        def run_service_get_run(self, run_id, _request_timeout=None):
+            attempts.append(run_id)
+            if len(attempts) == 1:
+                raise ApiException(status=401, reason="Unauthorized")
+            return Mock(run_id=run_id, state="RUNNING", run_details=None)
+
+    pipeline._runs = _Runs()
+    status = pipeline.get_run("run-1")
+    assert attempts == ["run-1", "run-1"]
+    assert status.state == "running"
+
+
+def test_retry_rebinds_to_the_rebuilt_client(monkeypatch):
+    from kfp_server_api.exceptions import ApiException
+
+    pipeline = _pipeline_with_fake_runs(
+        monkeypatch, token_provider=lambda: "fresh-token"
+    )
+    served_by = []
+
+    class _Runs:
+        def __init__(self, name):
+            self.name = name
+
+        def run_service_get_run(self, run_id, _request_timeout=None):
+            served_by.append(self.name)
+            if self.name == "stale-token":
+                raise ApiException(status=401, reason="Unauthorized")
+            return Mock(run_id=run_id, state="RUNNING", run_details=None)
+
+    def build(token):
+        pipeline._runs = _Runs(token)
+
+    monkeypatch.setattr(pipeline, "_build_client", build)
+    build("stale-token")
+    pipeline.get_run("run-1")
+    assert served_by == ["stale-token", "fresh-token"]
+
+
+def test_401_without_provider_still_fails(monkeypatch):
+    from kfp_server_api.exceptions import ApiException
+
+    pipeline = _pipeline_with_fake_runs(monkeypatch)
+
+    class _Runs:
+        def run_service_get_run(self, run_id, _request_timeout=None):
+            raise ApiException(status=401, reason="Unauthorized")
+
+    pipeline._runs = _Runs()
+    with pytest.raises(Exception) as raised:
+        pipeline.get_run("run-1")
+    assert "HTTP 401" in str(raised.value)
+    assert not getattr(raised.value, "retryable", False)
+
+
+def test_non_401_failure_is_not_refreshed(monkeypatch):
+    from kfp_server_api.exceptions import ApiException
+
+    provider_calls = []
+
+    pipeline = _pipeline_with_fake_runs(
+        monkeypatch,
+        token_provider=lambda: provider_calls.append("called") or "fresh-token",
+    )
+
+    class _Runs:
+        def run_service_get_run(self, run_id, _request_timeout=None):
+            raise ApiException(status=404, reason="Not Found")
+
+    pipeline._runs = _Runs()
+    with pytest.raises(Exception) as raised:
+        pipeline.get_run("run-1")
+    assert "HTTP 404" in str(raised.value)
+    assert provider_calls == []

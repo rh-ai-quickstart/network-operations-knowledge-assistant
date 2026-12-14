@@ -778,6 +778,10 @@ class Orchestrator:
             self.config.namespace,
             ca_file=self.config.kfp_ca_file,
             read_object=storage.read,
+            # An oc session can expire while a run is observed for hours;
+            # on HTTP 401 the client re-reads the token from the kubeconfig
+            # instead of dying at "Waiting for KFP run".
+            token_provider=lambda: self.cluster.oc("whoami", "-t").strip(),
         )
 
     def _get_or_submit(
