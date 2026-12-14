@@ -239,6 +239,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--reuse-checkpoint-run-id", default="")
     parser.add_argument(
+        "--reuse-in-place",
+        action="store_true",
+        help="evaluate the reused checkpoint at its existing S4 prefix (no copy)",
+    )
+    parser.add_argument(
         "--resources-json",
         default="{}",
         help="trainer resourcesPerNode as JSON (requests/limits)",

@@ -9,7 +9,12 @@ from httpx import ASGITransport, AsyncClient, Response
 from noka_bff import create_app
 from noka_bff.config import Settings
 from noka_bff.routes.chat import EVAL_REQUEST_HEADER
-from noka_bff.services.chat_service import BLOCKED_REPLY, OFF_TOPIC_RAIL, OFF_TOPIC_REPLY
+from noka_bff.services.chat_service import (
+    BLOCKED_REPLY,
+    OFF_TOPIC_RAIL,
+    OFF_TOPIC_REPLY,
+    REFUSAL_REPLY,
+)
 from noka_bff.services.guardrails_client import HEALTH_CANARY_TEXT
 from respx import mock
 
@@ -36,6 +41,19 @@ def _ogx_completion(
             },
         }
     )
+    return "\n".join(f"data: {json.dumps(event)}" for event in events)
+
+
+def _ogx_incomplete(reason: str = "max_output_tokens") -> str:
+    """A response the server deliberately ends without an answer (budget /
+    length / iteration cut, or a truncated tool-call stream returned to the
+    client)."""
+    events = [
+        {
+            "type": "response.incomplete",
+            "response": {"status": "incomplete", "incomplete_reason": reason},
+        }
+    ]
     return "\n".join(f"data: {json.dumps(event)}" for event in events)
 
 
@@ -133,11 +151,124 @@ async def test_guarded_completion_only_output_is_published_if_present(part):
 
     events = parse_sse(reply.text)
     assert upstream.call_count == (1 if part else 2)
-    assert events[-1]["eval_status"] == ("ok" if part else "error")
+    assert events[-1]["eval_status"] == ("ok" if part else "policy_refusal")
     assert (ANSWER in reply.text) is bool(part)
     moderation.moderate_text.assert_not_awaited()
     if not part:
-        assert not any(event["type"] == "eval_evidence" for event in events)
+        # A refusal-shaped completion publishes the standard refusal reply,
+        # keeps the retrieval evidence (the rag-up probe proves stack
+        # readiness from it), and records policy_refusal so the quality gate
+        # scores the outcome.
+        assert REFUSAL_REPLY in reply.text
+        evidence_events = [e for e in events if e["type"] == "eval_evidence"]
+        assert len(evidence_events) == 1
+        assert REDACTED_PASSAGE in evidence_events[0]["retrieved_contexts"][0]
+    else:
+        assert REFUSAL_REPLY not in reply.text
+
+
+@mock
+async def test_incomplete_response_scores_as_a_refusal_for_evaluation():
+    """The server ending the response incomplete (spend-class cut) is a
+    scored no-answer outcome for evaluation — not a dependency failure: the
+    leg completes and the quality gate judges the candidate."""
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        return_value=Response(200, text=_ogx_incomplete())
+    )
+    app = create_app(
+        Settings(
+            ogx_base_url=OGX_URL,
+            ogx_model="candidate",
+            ogx_vector_store_id="store",
+            guardrails_enabled=True,
+            eval_evidence_enabled=True,
+        )
+    )
+    moderation = app.state.guardrails
+    moderation.healthy = AsyncMock(return_value=(True, ""))
+    moderation.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post(
+                "/api/chat", json={"message": "BGP"}, headers={EVAL_REQUEST_HEADER: str(uuid4())}
+            )
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2  # one retry, then the refusal is recorded
+    assert events[-1]["eval_status"] == "policy_refusal"
+    assert events[-1]["deps"]["status"] == "ok"
+    assert REFUSAL_REPLY in reply.text
+
+
+@mock
+async def test_incomplete_response_degrades_production_chat():
+    """Without an evaluation header the same incomplete response retries
+    once and then degrades — production never publishes a silent refusal."""
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        return_value=Response(200, text=_ogx_incomplete())
+    )
+    app = create_app(
+        Settings(
+            ogx_base_url=OGX_URL,
+            ogx_model="candidate",
+            ogx_vector_store_id="store",
+            guardrails_enabled=True,
+            eval_evidence_enabled=True,
+        )
+    )
+    moderation = app.state.guardrails
+    moderation.healthy = AsyncMock(return_value=(True, ""))
+    moderation.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2
+    done = events[-1]
+    assert done["deps"]["status"] == "degraded"
+    assert "eval_status" not in done
+    from noka_bff.services.chat_service import FALLBACK_REPLY
+
+    assert FALLBACK_REPLY in reply.text
+
+
+@mock
+async def test_guarded_production_empty_answer_degrades_instead_of_refusing():
+    """Without an evaluation header, an empty completion must degrade.
+
+    The policy_refusal scoring path is evaluation-only: a human user gets the
+    fallback reply and a degraded terminal, never a silent refusal."""
+    completion = _ogx_completion([], stream_text=False, content=[])
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        return_value=Response(200, text=completion)
+    )
+    app = create_app(
+        Settings(
+            ogx_base_url=OGX_URL,
+            ogx_model="candidate",
+            ogx_vector_store_id="store",
+            guardrails_enabled=True,
+            eval_evidence_enabled=True,
+        )
+    )
+    moderation = app.state.guardrails
+    moderation.healthy = AsyncMock(return_value=(True, ""))
+    moderation.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["deps"]["status"] == "degraded"
+    assert "eval_status" not in done
+    assert REFUSAL_REPLY not in reply.text
+    from noka_bff.services.chat_service import FALLBACK_REPLY
+
+    assert FALLBACK_REPLY in reply.text
 
 
 @pytest.mark.parametrize(

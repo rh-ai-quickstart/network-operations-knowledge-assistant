@@ -15,6 +15,7 @@ quality legs. Contrast (over-refusal canary) is report-only.
 import json
 import math
 
+from common.evaluation_policy import RAGAS_METRICS
 from common.mlflow import MlflowResultsError
 
 PASS_THRESHOLD = 0.70
@@ -26,8 +27,6 @@ JUDGE_REFUSAL_THRESHOLD = 0.90
 
 # Judge metrics that gate; contrast is tracked but never gates (report-only).
 JUDGE_GATING_METRICS = ("correctness", "refusal")
-
-RAGAS_METRICS = ("faithfulness", "answer_relevancy", "context_precision", "context_recall")
 
 LM_EVAL_ACC_KEYS = ("acc,none", "acc")
 

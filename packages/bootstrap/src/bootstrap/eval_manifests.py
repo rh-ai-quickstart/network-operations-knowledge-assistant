@@ -282,6 +282,12 @@ def bff_deployment(
         "OGX_VECTOR_STORE_NAME": store_name,
         "MODEL_HEALTH_URL": run.model_url("candidate") + "/health",
         "MODEL_TIMEOUT_SECONDS": profile["bff_model_timeout_seconds"],
+        # Name must match the BFF Settings field exactly (pydantic-settings
+        # maps env names 1:1 to field names and ignores everything else).
+        # The old BFF_MAX_FILE_SEARCH_CALLS spelling was silently dropped, so
+        # the eval BFF kept the default cap of 1 and heavy fixtures burned
+        # their accumulated output budget re-trying skipped file_search calls.
+        "MAX_FILE_SEARCH_CALLS": profile.get("bff_max_tool_calls", "1"),
         "OGX_MAX_OUTPUT_TOKENS": profile["bff_max_output_tokens"],
         "S4_HEALTH_URL": profile.get("s4_endpoint", "http://s4:7480"),
         "GUARDRAILS_ENABLED": "true",

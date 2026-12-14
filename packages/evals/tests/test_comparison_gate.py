@@ -219,6 +219,188 @@ def test_demo_profile_uses_frozen_lower_floors_and_still_validates_evidence(bund
     assert compare(bundle)[1]["status"] == "error"
 
 
+PRIOR_RUN_ID = "ef870282-cac2-4f47-b250-d37fa6bee62a"
+
+
+def _freeze_legs_to_prior_run(bundle):
+    """Rewrite every leg manifest to a PRIOR run: run id replaced, the
+    inputs hash set to an unreproducible archival value (content evidence
+    still validates — file digests are untouched)."""
+    for leg in ("base", "osft", "osft-rag"):
+        manifest_path = bundle / leg / "leg.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["run_id"] = PRIOR_RUN_ID
+        manifest["inputs_sha256"] = "0" * 64
+        write_json(manifest_path, manifest)
+
+
+def test_pinned_collection_reuse_passes_cross_run_identity(bundle):
+    """Score/gate-only retries: legs frozen to a prior run still gate when
+    the manifest pins that run (collection_reuse_run_id) — exactly the
+    run-scoped identity fields are exempt; digests and scores still gate."""
+    inputs_path = bundle / "inputs.json"
+    inputs = json.loads(inputs_path.read_text())
+    inputs["collection_reuse_run_id"] = PRIOR_RUN_ID
+    write_json(inputs_path, inputs)
+    _freeze_legs_to_prior_run(bundle)
+
+    exit_code, report = compare(bundle)
+    assert exit_code == 0 and report["status"] == "pass"
+    assert report["collection_reuse_run_id"] == PRIOR_RUN_ID
+
+
+def test_prior_run_legs_without_the_pin_are_rejected(bundle):
+    _freeze_legs_to_prior_run(bundle)
+    exit_code, report = compare(bundle)
+    assert exit_code == 1 and report["status"] == "error"
+    assert "identity differs" in report["errors"][0]["message"]
+
+
+def _freeze_inputs_key(bundle, key, value):
+    inputs_path = bundle / "inputs.json"
+    inputs = json.loads(inputs_path.read_text())
+    inputs[key] = value
+    write_json(inputs_path, inputs)
+    for leg in ("base", "osft", "osft-rag"):
+        manifest_path = bundle / leg / "leg.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["inputs_sha256"] = digest(inputs_path)
+        write_json(manifest_path, manifest)
+
+
+def _freeze_min_coverage(bundle, value):
+    _freeze_inputs_key(bundle, "ragas_min_coverage", value)
+
+
+def _make_ragas_sparse(bundle, covered_ids):
+    """Rewrite ragas.json with answer_relevancy scored on only
+    ``covered_ids`` (the judge-gateway hard cut), keeping every other
+    metric fully scored."""
+    leg = bundle / "osft-rag"
+    full = dict.fromkeys(RAGAS_METRICS, 0.7)
+    reduced = {metric: 0.7 for metric in RAGAS_METRICS if metric != "answer_relevancy"}
+    details = [
+        {"id": fixture_id, "values": dict(full) if fixture_id in covered_ids else dict(reduced)}
+        for fixture_id in ANSWERABLE_IDS
+    ]
+    row_count = len(ANSWERABLE_IDS)
+    write_json(
+        leg / "ragas.json",
+        {
+            # Every scored value is 0.7, so every mean is 0.7 however many
+            # rows a metric is missing — the counts are what differ.
+            "means": dict.fromkeys(RAGAS_METRICS, 0.7),
+            "scored_counts": {
+                metric: row_count if metric != "answer_relevancy" else len(covered_ids)
+                for metric in RAGAS_METRICS
+            },
+            "expected_counts": dict.fromkeys(RAGAS_METRICS, row_count),
+            "details": details,
+        },
+    )
+    refresh_file_digest(leg, "ragas.json")
+
+
+def test_sparse_metric_below_the_frozen_floor_is_an_error(bundle):
+    covered_ids = set(ANSWERABLE_IDS[:30])  # 30/49 ≈ 0.61
+    _freeze_min_coverage(bundle, 0.7)
+    _make_ragas_sparse(bundle, covered_ids)
+    exit_code, report = compare(bundle)
+    assert exit_code == 1 and report["status"] == "error"
+    assert (
+        "answer_relevancy coverage 0.612 is below the manifest minimum 0.7"
+        in report["errors"][0]["message"]
+    )
+
+
+def test_sparse_metric_meeting_the_frozen_floor_gates(bundle):
+    covered_ids = set(ANSWERABLE_IDS[:30])  # 30/49 ≈ 0.61 >= 0.6
+    _freeze_min_coverage(bundle, 0.6)
+    _make_ragas_sparse(bundle, covered_ids)
+    exit_code, report = compare(bundle)
+    assert exit_code == 0 and report["status"] == "pass"
+
+
+def test_sparse_metric_needs_an_explicit_lowered_floor(bundle):
+    """Default floor is full evidence: without ragas_min_coverage in the
+    frozen inputs, partial evidence is exactly the old hard error."""
+    _make_ragas_sparse(bundle, set(ANSWERABLE_IDS[:30]))
+    exit_code, report = compare(bundle)
+    assert exit_code == 1 and report["status"] == "error"
+    assert "below the manifest minimum 1.0" in report["errors"][0]["message"]
+
+
+def _write_ragas_subset(bundle, names):
+    leg = bundle / "osft-rag"
+    means = {metric: 0.7 for metric in names}
+    counts = {metric: len(ANSWERABLE_IDS) for metric in names}
+    write_json(
+        leg / "ragas.json",
+        {
+            "means": means,
+            "scored_counts": counts,
+            "expected_counts": counts,
+            "details": [{"id": fixture_id, "values": dict(means)} for fixture_id in ANSWERABLE_IDS],
+        },
+    )
+    refresh_file_digest(leg, "ragas.json")
+
+
+def test_frozen_metric_subset_gates_over_exactly_those_metrics(bundle):
+    # The manifest froze a three-metric set (the deployment's answer to a
+    # judge that cannot produce answer_relevancy); the report and the
+    # composite carry exactly that set.
+    names = [name for name in RAGAS_METRICS if name != "answer_relevancy"]
+    _freeze_inputs_key(bundle, "ragas_metrics", names)
+    _write_ragas_subset(bundle, names)
+    exit_code, report = compare(bundle)
+    assert exit_code == 0 and report["status"] == "pass"
+    assert set(report["legs"]["osft-rag"]["ragas"]) == set(names)
+
+
+def test_metric_subset_rejects_evidence_for_unfrozen_metrics(bundle):
+    # A report carrying a metric outside the frozen set is an error —
+    # dropping a metric must be a manifest decision, not report drift.
+    names = [name for name in RAGAS_METRICS if name != "answer_relevancy"]
+    _freeze_inputs_key(bundle, "ragas_metrics", names)
+    exit_code, report = compare(bundle)  # default ragas.json carries all four
+    assert exit_code == 1 and report["status"] == "error"
+    assert "invalid or incomplete keys" in report["errors"][0]["message"]
+
+
+def test_metric_subset_must_name_supported_metrics(bundle):
+    _freeze_inputs_key(bundle, "ragas_metrics", ["bogus"])
+    exit_code, report = compare(bundle)
+    assert exit_code == 1 and report["status"] == "error"
+    assert "subset of the supported RAGAS metrics" in report["errors"][0]["message"]
+
+
+CHECKPOINT_PIN = str(UUID(int=7))
+
+
+def test_candidate_uri_may_address_the_frozen_checkpoint_run(bundle):
+    """In-place checkpoint reuse keeps the candidate under the ORIGIN
+    run's S4 prefix; the frozen checkpoint_run_id authorizes exactly
+    that prefix (mirrors the collection-reuse run-scoped exemption)."""
+    _freeze_inputs_key(bundle, "checkpoint_run_id", CHECKPOINT_PIN)
+    candidate_path = bundle / "candidate.json"
+    candidate = json.loads(candidate_path.read_text())
+    candidate["raw_uri"] = (
+        f"s3://models/checkpoints/example_platform-model/pipeline-{CHECKPOINT_PIN}"
+    )
+    write_json(candidate_path, candidate)
+    exit_code, report = compare(bundle)
+    assert exit_code == 0 and report["status"] == "pass"
+    assert CHECKPOINT_PIN in report["candidate_uri"]
+
+
+def test_candidate_uri_not_matching_the_frozen_checkpoint_run_is_an_error(bundle):
+    _freeze_inputs_key(bundle, "checkpoint_run_id", CHECKPOINT_PIN)
+    exit_code, report = compare(bundle)  # candidate still addresses this run
+    assert exit_code == 1 and report["status"] == "error"
+    assert "does not address" in report["errors"][0]["message"]
+
+
 def test_digest_mismatch_is_an_error_before_scores_are_read(bundle):
     write_judge(bundle / "osft-rag", 50)
     exit_code, report = compare(bundle)

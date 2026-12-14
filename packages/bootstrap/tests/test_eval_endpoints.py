@@ -1,6 +1,7 @@
 """Exercise phased eval orchestration without access to a cluster."""
 
 import json
+import time
 from copy import deepcopy
 from dataclasses import replace
 from urllib.parse import urlparse
@@ -66,6 +67,7 @@ RAG_PROFILE = {
     "retrieval_probe_query": "How can a BGP session flap be diagnosed?",
     "bff_model_timeout_seconds": 300,
     "bff_max_output_tokens": 4096,
+    "bff_max_tool_calls": "1",
     "system_prompt": INPUTS["system_prompt"],
 }
 
@@ -178,6 +180,34 @@ def _container(deployment):
     return deployment["spec"]["template"]["spec"]["containers"][0]
 
 
+def test_bff_env_names_match_the_bff_settings_schema():
+    """Every name rendered onto the eval BFF must be a noka_bff.Settings field.
+
+    pydantic-settings maps env names 1:1 to Settings field names (no prefix)
+    and ignores unknown ones, so a misspelled name silently deploys the field
+    default. BFF_MAX_FILE_SEARCH_CALLS shipped here for four pipeline attempts
+    before anyone noticed the cap was still 1. Keep this list equal to the
+    Settings fields consumed by the eval BFF."""
+    bff = bff_deployment(RUN, "bff:tested", INPUTS["base_model"], "noc-corpus", RAG_PROFILE)
+    names = {entry["name"] for entry in _container(bff)["env"]}
+    assert names == {
+        "OGX_BASE_URL",
+        "OGX_MODEL",
+        "OGX_VECTOR_STORE_NAME",
+        "MODEL_HEALTH_URL",
+        "MODEL_TIMEOUT_SECONDS",
+        "MAX_FILE_SEARCH_CALLS",
+        "OGX_MAX_OUTPUT_TOKENS",
+        "S4_HEALTH_URL",
+        "GUARDRAILS_ENABLED",
+        "GUARDRAILS_BASE_URL",
+        "GUARDRAILS_CONFIG_ID",
+        "GUARDRAILS_CHECK_MODEL",
+        "EVAL_EVIDENCE_ENABLED",
+        "CHAT_SYSTEM_PROMPT",
+    }
+
+
 def test_owned_create_refuses_collision_and_drift():
     cluster = Cluster()
     own = predictor_manifest(RUN, "base", INPUTS, None, PROFILE)
@@ -285,6 +315,53 @@ def test_cli_rag_verifies_source_and_publishes_endpoint_identity(tmp_path, monke
     report = json.loads(out.read_text())
     assert report["candidate_manifest_sha256"] == MANIFEST_DIGEST
     assert report["bff_url"] == RUN.bff_url
+
+
+def _probe_lines(request_id, status, contexts=("BGP dampening thresholds",)):
+    events = []
+    if contexts:
+        events.append(
+            {"type": "eval_evidence", "request_id": request_id, "retrieved_contexts": contexts}
+        )
+    events.append(
+        {
+            "type": "done",
+            "request_id": request_id,
+            "deps": {"status": "ok"},
+            "eval_status": status,
+        }
+    )
+    return [f"data: {json.dumps(event)}".encode() for event in events]
+
+
+def test_probe_accepts_a_model_refusal_with_retrieval_evidence():
+    """The probe verifies retrieval plumbing, not model willingness: a
+    policy_refusal whose response carried retrieved passages proves the RAG
+    stack ready (the tuned candidate deterministically refuses the BGP
+    probe family — waiting for an ok answer wedges rag-up until timeout)."""
+    request_id = "probe-1"
+    # deadline far in the future; lines iterator terminates before it.
+    assert endpoints._probe_evidence(
+        iter(_probe_lines(request_id, "policy_refusal")), request_id, deadline=time.monotonic() + 60
+    )
+    # An ok answer with evidence is still the nominal ready signal.
+    assert endpoints._probe_evidence(
+        iter(_probe_lines(request_id, "ok")), request_id, deadline=time.monotonic() + 60
+    )
+
+
+def test_probe_rejects_refusals_without_retrieval_evidence():
+    request_id = "probe-2"
+    assert not endpoints._probe_evidence(
+        iter(_probe_lines(request_id, "policy_refusal", contexts=())),
+        request_id,
+        deadline=time.monotonic() + 60,
+    )
+    assert not endpoints._probe_evidence(
+        iter(_probe_lines(request_id, "error", contexts=())),
+        request_id,
+        deadline=time.monotonic() + 60,
+    )
 
 
 def test_only_current_predictor_pod_can_make_service_ready(monkeypatch):

@@ -16,6 +16,7 @@ from common.mlflow import MlflowRegistryError
 from tests.fake_s3 import FakeS3Client
 
 RUN_ID = "1a3f212c-5d44-48e6-afdd-b5ef1bd17158"
+ORIGIN_ID = "00000000-0000-4000-8000-000000000001"
 BUCKET = "noka-artifacts"
 MODEL = "openai/gpt-oss-20b"
 REVISION = "a" * 40
@@ -24,8 +25,10 @@ DESTINATION_PREFIX = f"models/{MODEL}/osft/pipeline-{RUN_ID}"
 RAW_URI = f"s3://{BUCKET}/{RAW_PREFIX}"
 
 
-@pytest.fixture
-def comparison(tmp_path, monkeypatch):
+def _comparison_env(tmp_path, monkeypatch, *, origin: str | None = None):
+    raw_owner = origin or RUN_ID
+    raw_prefix = f"checkpoints/openai_gpt-oss-20b/pipeline-{raw_owner}"
+    raw_uri = f"s3://{BUCKET}/{raw_prefix}"
     client = FakeS3Client(page_size=2)
     client.buckets.add(BUCKET)
     monkeypatch.setenv("S4_BUCKET", BUCKET)
@@ -43,14 +46,14 @@ def comparison(tmp_path, monkeypatch):
     (model_dir / "model.safetensors").write_bytes(b"candidate weights")
     write_manifest(model_dir)
     for path in model_dir.iterdir():
-        client.put_object(Bucket=BUCKET, Key=f"{RAW_PREFIX}/{path.name}", Body=path.read_bytes())
-    client.put_object(Bucket=BUCKET, Key=f"{RAW_PREFIX}/_complete")
+        client.put_object(Bucket=BUCKET, Key=f"{raw_prefix}/{path.name}", Body=path.read_bytes())
+    client.put_object(Bucket=BUCKET, Key=f"{raw_prefix}/_complete")
     inputs = tmp_path / "inputs.json"
     inputs.write_text(
         json.dumps({"run_id": RUN_ID, "base_model": MODEL, "base_revision": REVISION})
     )
     candidate = tmp_path / "candidate.json"
-    write_candidate(client, RAW_URI, RUN_ID, inputs, candidate)
+    write_candidate(client, raw_uri, RUN_ID, inputs, candidate, origin)
 
     report = {
         "schema_version": 1,
@@ -58,7 +61,7 @@ def comparison(tmp_path, monkeypatch):
         "run_id": RUN_ID,
         "base_model": MODEL,
         "base_revision": REVISION,
-        "candidate_uri": RAW_URI,
+        "candidate_uri": raw_uri,
         "candidate_manifest_sha256": json.loads(candidate.read_bytes())["manifest_sha256"],
         "inputs_sha256": hashlib.sha256(inputs.read_bytes()).hexdigest(),
         "composite": 0.82,
@@ -76,7 +79,7 @@ def comparison(tmp_path, monkeypatch):
         "--run-id",
         RUN_ID,
         "--checkpoint-s3-uri",
-        RAW_URI,
+        raw_uri,
         "--candidate",
         str(candidate),
         "--gate-report",
@@ -86,6 +89,14 @@ def comparison(tmp_path, monkeypatch):
         "--promotion-output",
         str(receipt),
     ]
+    if origin:
+        args[3:3] = ["--checkpoint-run-id", origin]
+    return client, report, gate, receipt, args, raw_prefix, raw_uri
+
+
+@pytest.fixture
+def comparison(tmp_path, monkeypatch):
+    client, report, gate, receipt, args, _, _ = _comparison_env(tmp_path, monkeypatch)
     return client, report, gate, receipt, args
 
 
@@ -105,6 +116,32 @@ def test_strict_promotion_binds_report_and_served_manifest(comparison, tmp_path)
         client.objects[(BUCKET, f"{DESTINATION_PREFIX}/{MANIFEST_NAME}")]
         == (client.objects[(BUCKET, f"{RAW_PREFIX}/{MANIFEST_NAME}")])
     )
+
+
+def test_write_candidate_requires_the_declared_origin_binding(tmp_path, monkeypatch):
+    client, _, _, _, _, _, raw_uri = _comparison_env(tmp_path, monkeypatch, origin=ORIGIN_ID)
+    with pytest.raises(ModelSyncError, match="does not belong"):
+        write_candidate(
+            client, raw_uri, RUN_ID, tmp_path / "inputs.json", tmp_path / "candidate2.json"
+        )
+
+
+def test_in_place_reuse_promotes_the_origin_bound_checkpoint(tmp_path, monkeypatch, capsys):
+    client, report, gate, receipt, args, raw_prefix, raw_uri = _comparison_env(
+        tmp_path, monkeypatch, origin=ORIGIN_ID
+    )
+    assert main(args) == 0
+    promoted = json.loads(receipt.read_bytes())
+    origin_destination = f"s3://{BUCKET}/models/{MODEL}/osft/pipeline-{ORIGIN_ID}"
+    assert promoted["promoted_checkpoint_uri"] == origin_destination
+    assert client.objects[(BUCKET, f"models/{MODEL}/osft/pipeline-{ORIGIN_ID}/_complete")] == b""
+
+    # Without the declared origin, the same evidence must be refused.
+    mismatch_args = list(args)
+    mismatch_args[mismatch_args.index("--checkpoint-run-id") + 1] = RUN_ID
+    client.objects.pop((BUCKET, f"models/{MODEL}/osft/pipeline-{ORIGIN_ID}/_complete"))
+    assert main(mismatch_args) == 1
+    assert "belong to the exact run" in capsys.readouterr().err
 
 
 def test_demo_promotion_requires_explicit_profile_and_absolute_checks(comparison, monkeypatch):

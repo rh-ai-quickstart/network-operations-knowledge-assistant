@@ -12,7 +12,7 @@ from uuid import UUID
 
 import httpx
 from common.chat_prompt import DEFAULT_SYSTEM_PROMPT
-from common.evaluation_policy import DEMO_RUBRIC, RUBRICS, STRICT_RUBRIC
+from common.evaluation_policy import DEMO_RUBRIC, RAGAS_METRICS, RUBRICS, STRICT_RUBRIC
 from common.k8s import RUN_LOCAL_EMBEDDING, evaluation_ogx_url
 
 from evals.fixtures import load_contrast_questions, load_off_topic_questions, load_questions
@@ -196,6 +196,50 @@ def configured_rubric() -> str:
     return RUBRICS[profile]
 
 
+RAGAS_MIN_COVERAGE_ENV = "EVAL_RAGAS_MIN_COVERAGE"
+
+
+def configured_ragas_min_coverage() -> float:
+    """Minimum share of answerable fixtures each RAGAS metric must have
+    scored for the gate to accept it (default 1.0 = full evidence — the
+    historical behavior). Frozen into the manifest so accepting partial
+    evidence is a deliberate, auditable deployment decision, and the gate
+    still rejects a coverage below the floor."""
+    raw = os.environ.get(RAGAS_MIN_COVERAGE_ENV, "").strip()
+    if not raw:
+        return 1.0
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise PreflightError(
+            f"{RAGAS_MIN_COVERAGE_ENV} must be a fraction in (0, 1], got {raw!r}"
+        ) from error
+    if not 0 < value <= 1:
+        raise PreflightError(f"{RAGAS_MIN_COVERAGE_ENV} must be a fraction in (0, 1], got {raw!r}")
+    return value
+
+
+RAGAS_METRICS_ENV = "EVAL_RAGAS_METRICS"
+_SUPPORTED_RAGAS = ", ".join(RAGAS_METRICS)
+
+
+def configured_ragas_metrics() -> tuple[str, ...]:
+    """RAGAS metrics this deployment scores: a comma-separated subset of
+    the supported names, default = all of them. Frozen into the manifest
+    at preflight, and the gate then accepts evidence for exactly this
+    set — dropping a metric is an explicit, auditable acceptance that the
+    judge endpoint cannot produce it (2026-12-13: the shared judge
+    gateway's ~120s generation cut makes answer_relevancy unattainable;
+    the other three metrics score over every answerable fixture)."""
+    raw = os.environ.get(RAGAS_METRICS_ENV, "").strip()
+    if not raw:
+        return RAGAS_METRICS
+    names = [name.strip() for name in raw.split(",") if name.strip()]
+    if not names or set(names) - set(RAGAS_METRICS) or len(set(names)) != len(names):
+        raise PreflightError(f"{RAGAS_METRICS_ENV} must be a subset of: {_SUPPORTED_RAGAS}")
+    return tuple(name for name in RAGAS_METRICS if name in set(names))
+
+
 def build_judge(judge: dict, rubric: str = STRICT_RUBRIC) -> tuple:
     from evals.judge import (
         KNOWLEDGE_GAP_GUIDELINE,
@@ -306,6 +350,30 @@ def _immutable_inputs(args: argparse.Namespace) -> dict:
     }
 
 
+def _configured_collection_reuse(raw: str) -> str | None:
+    """Canonical prior-run UUID when the run reuses another run's
+    collections, else None. Frozen into the manifest so the score/gate's
+    cross-run identity exemptions are an explicit, auditable decision."""
+    if not raw:
+        return None
+    if str(UUID(raw)) != raw:
+        raise PreflightError("collection reuse run ID must be a lowercase, hyphenated UUID")
+    return raw
+
+
+def _configured_checkpoint_run_id(raw: str) -> str:
+    """Run ID whose S4 ``pipeline-<id>`` checkpoint prefix the evaluated
+    candidate lives under. It equals this run unless checkpoint reuse
+    pins an origin run in place — the reused checkpoint stays under the
+    origin run's prefix, so freezing the owner here lets the gate bind the
+    candidate raw URI to the checkpoint the legs actually evaluated."""
+    if not raw:
+        raise PreflightError("checkpoint run ID is required for the comparison legs")
+    if str(UUID(raw)) != raw:
+        raise PreflightError("checkpoint run ID must be a lowercase, hyphenated UUID")
+    return raw
+
+
 def _full_inputs(args: argparse.Namespace) -> dict:
     _qualified_resources(args.serving_resources_json)
     _qualified_rag(args.rag_profile_json)
@@ -317,10 +385,14 @@ def _full_inputs(args: argparse.Namespace) -> dict:
     custom_prompt = os.getenv("EVAL_CHAT_SYSTEM_PROMPT")
     return {
         **frozen_sources,
+        "collection_reuse_run_id": _configured_collection_reuse(args.collection_reuse_run_id),
+        "checkpoint_run_id": _configured_checkpoint_run_id(args.checkpoint_run_id),
         "fixtures": fixture_metadata,
         "judge": judge,
         "embedding": embedding,
         "rubric_version": configured_rubric(),
+        "ragas_min_coverage": configured_ragas_min_coverage(),
+        "ragas_metrics": list(configured_ragas_metrics()),
         "system_prompt": custom_prompt or DEFAULT_SYSTEM_PROMPT,
         "direct_system_prompt": custom_prompt or DIRECT_SYSTEM_PROMPT,
     }
@@ -344,6 +416,7 @@ def _qualified_rag(raw_profile: str) -> None:
         "embedding_dimension",
         "bff_model_timeout_seconds",
         "bff_max_output_tokens",
+        "bff_max_tool_calls",
     )
     missing = [field for field in required if not profile.get(field)]
     if missing:
@@ -360,6 +433,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--base-model", required=True)
     parser.add_argument("--base-revision", default="")
+    parser.add_argument("--collection-reuse-run-id", default="")
+    parser.add_argument("--checkpoint-run-id", default="")
     parser.add_argument("--dataset-s3-key", default="")
     parser.add_argument(
         "--evaluate-reused-dataset", type=str.lower, choices=("true", "false"), default="false"
@@ -380,7 +455,13 @@ def main(argv: list[str] | None = None) -> int:
         run_id = str(UUID(args.run_id))
         if run_id != args.run_id:
             raise PreflightError("run ID must be a lowercase, hyphenated UUID")
+        reuse_run_id = _configured_collection_reuse(args.collection_reuse_run_id)
         evaluate = not args.dataset_s3_key or args.evaluate_reused_dataset == "true"
+        # A training-only run never reaches the comparison legs, so a pin
+        # there would silently drop out of the manifest and resurface as a
+        # confusing score-stage failure hours later — fail at preflight.
+        if reuse_run_id and not evaluate:
+            raise PreflightError("collection reuse requires the evaluation legs")
         manifest = {
             "schema_version": SCHEMA_VERSION,
             "run_id": run_id,

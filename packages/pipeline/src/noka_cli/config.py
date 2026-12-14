@@ -11,7 +11,7 @@ from pathlib import Path
 from secrets import token_hex
 from urllib.parse import urlsplit
 
-from common.evaluation_policy import RUBRICS
+from common.evaluation_policy import RAGAS_METRICS, RUBRICS
 from common.k8s import RUN_LOCAL_EMBEDDING
 from dotenv.parser import parse_stream
 from noka_pipeline.compile import deep_merge, load_values
@@ -123,6 +123,29 @@ def integer(env: dict[str, str], name: str, default: int, minimum: int = 1) -> i
     if value < minimum:
         raise ValueError(f"{name} must be at least {minimum}")
     return value
+
+
+def fraction(env: dict[str, str], name: str, default: float) -> float:
+    value = env.get(name) or default
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a fraction in (0, 1]") from None
+    if not 0 < parsed <= 1:
+        raise ValueError(f"{name} must be a fraction in (0, 1]")
+    return parsed
+
+
+def metric_subset(env: dict[str, str], name: str, default: str) -> list[str]:
+    """A comma-separated subset of the supported RAGAS metrics, in the
+    canonical order; empty or unset means every supported metric."""
+    raw = (env.get(name) or "").strip() or default
+    names = [part.strip() for part in raw.split(",") if part.strip()]
+    if not names:
+        return []
+    if set(names) - set(RAGAS_METRICS) or len(set(names)) != len(names):
+        raise ValueError(f"{name} must be a subset of: {', '.join(RAGAS_METRICS)}")
+    return [metric for metric in RAGAS_METRICS if metric in set(names)]
 
 
 def name_for_cluster(env: dict[str, str], variable: str, max_length: int) -> str:
@@ -535,6 +558,9 @@ def configure_corpus(values: dict, env: dict[str, str]) -> None:
         if budget >= int(values["serving"]["promotedMaxModelLen"]):
             raise ValueError("BFF_PROMOTED_MAX_OUTPUT_TOKENS must leave room for model input")
         bff["promotedMaxOutputTokens"] = budget
+    bff["maxFileSearchCalls"] = str(
+        integer(env, "BFF_MAX_FILE_SEARCH_CALLS", int(bff.get("maxFileSearchCalls", 1)))
+    )
     embedding = values["embedding"]
     providers = {"inline-cpu": "inline", "vllm-pooling-gpu": "vllm"}
     embedding_mode = choice(
@@ -597,6 +623,10 @@ def configure_training(
                 "OSFT_REUSE_CHECKPOINT_RUN_ID requires fine-tuning with DATASET_S3_KEY and no training resume"
             )
         osft["reuseCheckpointRunId"] = reuse
+        # Retry cycles evaluate the reused checkpoint where it lives instead of
+        # paying the 12.84 GiB copy (and its S4 headroom) on every attempt.
+        if boolean(env, "OSFT_REUSE_CHECKPOINT_IN_PLACE", False):
+            osft["reuseCheckpointInPlace"] = True
     if run and dataset:
         osft["trainDataS3Key"] = dataset
     pipelines = values["pipelines"]
@@ -668,9 +698,34 @@ def configure_comparison_profile(values: dict, env: dict[str, str]) -> None:
     pipelines["evalQualityProfile"] = choice(
         "EVAL_QUALITY_PROFILE", env.get("EVAL_QUALITY_PROFILE", "strict"), tuple(RUBRICS)
     )
+    # Score/gate-only retry path (2026-12-12): reuse another run's three
+    # comparison collections instead of re-serving both models on GPU.
+    # Pin only a run whose collect-path config (checkpoint, fixtures,
+    # collect images) matches — score validates the checkpoint manifest
+    # digest and the fixture-answer coverage, but cannot see image drift.
+    if reuse_collections := _typed(env, "EVAL_REUSE_COLLECTIONS_RUN_ID", RUN_UUID):
+        pipelines["evalReuseCollectionsRunId"] = reuse_collections
     ragas_judge = pipelines.setdefault("ragasJudge", {})
     ragas_judge["maxWorkers"] = integer(
         env, "EVAL_RAGAS_MAX_WORKERS", ragas_judge.get("maxWorkers", 2)
+    )
+    ragas_judge["strictness"] = integer(
+        env, "EVAL_RAGAS_STRICTNESS", ragas_judge.get("strictness", 3)
+    )
+    # Manifest-frozen partial-evidence floor (2026-12-12): preflight
+    # freezes it into inputs.json and the gate rejects a RAGAS metric
+    # whose coverage falls below it. Default 1.0 = full evidence.
+    ragas_judge["minCoverage"] = fraction(
+        env, "EVAL_RAGAS_MIN_COVERAGE", ragas_judge.get("minCoverage", 1.0)
+    )
+    # Manifest-frozen metric set (2026-12-13): the deployment scores
+    # exactly these metrics and the gate accepts evidence for no others.
+    # Empty/unset = every supported metric; dropping one is an explicit,
+    # auditable acceptance that the judge endpoint cannot produce it.
+    ragas_judge["metrics"] = metric_subset(
+        env,
+        "EVAL_RAGAS_METRICS",
+        ",".join(ragas_judge.get("metrics") or []),
     )
     values["osft"]["baseRevision"] = _typed(env, "OSFT_BASE_REVISION", COMMIT_SHA)
     pipelines["evalMcqRevision"] = _typed(env, "EVAL_MCQ_REVISION", COMMIT_SHA)

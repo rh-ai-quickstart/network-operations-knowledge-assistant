@@ -17,7 +17,7 @@ SSE_DATA_PREFIX = "data: "
 # httpx applies this as a per-read gap, not a total duration: the BFF's
 # SSE keepalive pings (15s) keep reads flowing while a CPU-served model
 # thinks for minutes, so this is a ceiling over a fully silent stream.
-DEFAULT_REQUEST_TIMEOUT_SECONDS = 900.0
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 1800.0
 
 
 class BffClient:

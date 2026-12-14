@@ -77,7 +77,7 @@ def test_request_timeout_env_overrides_default(monkeypatch):
 def test_request_timeout_defaults_when_env_unset(monkeypatch):
     monkeypatch.delenv("REQUEST_TIMEOUT_SECONDS", raising=False)
     bff = make_bff(events=[], chunks=[])
-    assert bff._client.timeout == httpx.Timeout(900.0)
+    assert bff._client.timeout == httpx.Timeout(1800.0)
 
 
 def test_build_eval_pairs_maps_fixture_fields():

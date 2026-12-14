@@ -28,6 +28,7 @@ RAG_PROFILE = {
     "embedding_dimension": 384,
     "bff_model_timeout_seconds": 60,
     "bff_max_output_tokens": 512,
+    "bff_max_tool_calls": "1",
 }
 
 

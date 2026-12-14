@@ -1,5 +1,12 @@
 """Versioned comparison profiles shared by evaluation and promotion."""
 
+# The canonical RAGAS metric set, in canonical order. Single home on
+# purpose: the pipeline compile validates deployment metric-subset
+# overlays against it, and the evals scorer/gate freeze the subset into
+# the manifest and bind the evidence to exactly this set. evals.composite
+# re-exports it under the same name.
+RAGAS_METRICS = ("faithfulness", "answer_relevancy", "context_precision", "context_recall")
+
 STRICT_RUBRIC = "noka-three-way-v1"
 DEMO_RUBRIC = "noka-three-way-demo-v2"
 RUBRICS = {"strict": STRICT_RUBRIC, "demo": DEMO_RUBRIC}

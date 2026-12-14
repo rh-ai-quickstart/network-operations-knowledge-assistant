@@ -46,6 +46,12 @@ class Settings(BaseSettings):
     # restart.
     ogx_vector_store_ttl_seconds: float = 300.0
     model_timeout_seconds: float = 60.0
+    # Per-request cap on built-in file_search calls forwarded to OGX as
+    # max_tool_calls. Default 1 keeps the production behavior; the eval and
+    # production overlays can raise it — models that ask for more searches
+    # get their extra calls executed instead of skipped (skipped calls left
+    # intermittent degraded evidence in the 2026-12-10 RAG eval leg).
+    max_file_search_calls: int = 1
     chat_system_prompt: str = DEFAULT_SYSTEM_PROMPT
     # Services-status probes (GET /api/status); an empty URL skips the probe.
     model_health_url: str = DEFAULT_MODEL_HEALTH_URL

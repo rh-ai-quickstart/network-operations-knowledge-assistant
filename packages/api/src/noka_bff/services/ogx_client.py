@@ -25,6 +25,9 @@ FILE_SEARCH_CALL_TYPE = "file_search_call"
 # score, text) on the completed response — annotations alone omit the
 # relevance score and usually the quote.
 FILE_SEARCH_RESULTS_INCLUDE = "file_search_call.results"
+# Historical default for max_tool_calls (see Settings.max_file_search_calls;
+# kept for importers/tests). Production renders keep this value unless the
+# overlay raises it.
 MAX_FILE_SEARCH_CALLS = 1
 FOLLOW_UP_GROUNDING = (
     "Answer the latest user message. Use file search for new facts or runbook details. "
@@ -61,6 +64,20 @@ class OgxUnavailableError(Exception):
 
 class OgxGenerationError(OgxUnavailableError):
     """OGX explicitly failed an in-progress generation."""
+
+
+class OgxIncompleteError(OgxUnavailableError):
+    """OGX deliberately ended the response incomplete.
+
+    The server decided the response cannot continue — accumulated output
+    budget exhausted, per-call length cut, iteration ceiling, or a pending
+    client-side tool call (a truncated tool-call stream surfaces as an
+    unrecognized tool name that ogx returns to the caller). Distinguishable
+    from transport failures: evaluation callers score the no-answer outcome
+    instead of treating it as a dependency failure (2026-12-11: the tuned
+    candidate spends > the accumulated budget on some RAG fixtures and ends
+    mid-tool-call; those rows belong in the quality gate, not the leg's
+    fatal path)."""
 
 
 class OgxClient:
@@ -159,7 +176,7 @@ class OgxClient:
                 body["input"] = _with_follow_up_grounding(messages)
             else:
                 body["tool_choice"] = {"type": FILE_SEARCH_TOOL_TYPE}
-            body["max_tool_calls"] = MAX_FILE_SEARCH_CALLS
+            body["max_tool_calls"] = self._settings.max_file_search_calls
             # Without this the completed response carries only bare
             # annotations — no passage scores, usually no quotes.
             body["include"] = [FILE_SEARCH_RESULTS_INCLUDE]
@@ -260,7 +277,9 @@ class OgxClient:
                 if self._settings.guardrails_enabled:
                     return
             elif event_type == EVENT_RESPONSE_INCOMPLETE and self._settings.guardrails_enabled:
-                raise OgxUnavailableError("OGX response did not complete")
+                response = payload.get("response") or {}
+                reason = response.get("incomplete_reason") or "unknown"
+                raise OgxIncompleteError(f"OGX response did not complete ({reason})")
             elif event_type == EVENT_RESPONSE_FAILED:
                 # Server-side generation failure after the stream opened —
                 # surface it so chat degrades instead of an empty answer.

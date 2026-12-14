@@ -13,6 +13,7 @@ from noka_bff.services.guardrails_client import GuardrailsUnavailableError
 from noka_bff.services.ogx_client import (
     EVENT_RETRIEVED_CONTEXTS,
     OgxGenerationError,
+    OgxIncompleteError,
     OgxUnavailableError,
 )
 from noka_bff.services.sessions import ROLE_ASSISTANT, ROLE_USER
@@ -25,6 +26,10 @@ EVENT_CITATIONS = "citations"
 EVENT_DONE = "done"
 EVENT_PING = "ping"
 EVENT_EVAL_EVIDENCE = "eval_evidence"
+# Internal stream marker (never forwarded to clients): the model completed
+# without visible answer text, so the terminal event must carry
+# EVAL_POLICY_REFUSAL instead of EVAL_OK.
+EVENT_MODEL_REFUSAL = "model_refusal"
 EVAL_OK = "ok"
 EVAL_POLICY_REFUSAL = "policy_refusal"
 EVAL_ERROR = "error"
@@ -57,6 +62,16 @@ OFF_TOPIC_RAIL = "check_network_operations_topic"
 OFF_TOPIC_REPLY = (
     "This assistant covers network operations only. "
     "Please rephrase your question around a network operations issue."
+)
+# The model finished its response without visible answer text (a
+# refusal-shaped completion — gpt-oss can end in the analysis channel with no
+# final answer). Evaluation requests record this as a policy_refusal outcome so
+# the quality gate scores it; human users still get a readable reply instead
+# of an empty chat bubble.
+REFUSAL_REPLY = (
+    "I could not produce a grounded answer for this question from the "
+    "knowledge base. Please try rephrasing the question, or consult the "
+    "NOC runbooks directly."
 )
 CITATION_TEXT_FIELDS = ("filename", "quote")
 REDACTED = "[REDACTED]"
@@ -145,6 +160,7 @@ class ChatService:
             return
 
         assistant_text, citations = [], []
+        status = EVAL_OK
         stream = self._keepalive_wrapped(
             self._response_events(self._messages(session_id), eval_request_id)
         )
@@ -154,6 +170,9 @@ class ChatService:
                     assistant_text.append(event["text"])
                 elif event["type"] == EVENT_CITATIONS:
                     citations.extend(event["citations"])
+                elif event["type"] == EVENT_MODEL_REFUSAL:
+                    status = EVAL_POLICY_REFUSAL
+                    continue
                 yield event
         if assistant_text:
             answer = {
@@ -162,7 +181,7 @@ class ChatService:
                 "citations": citations,
             }
             self._sessions.append(self._owner, session_id, answer)
-        yield _done_event(checks, self._settings.ogx_model, eval_request_id, EVAL_OK)
+        yield _done_event(checks, self._settings.ogx_model, eval_request_id, status)
 
     async def _response_events(
         self, messages: list[dict], eval_request_id: str | None
@@ -176,11 +195,40 @@ class ChatService:
         # Buffer until completion so PII split across deltas can be redacted
         # before any text is published. Keepalives continue during collection.
         async with asyncio.timeout(self._settings.model_timeout_seconds):
-            try:
-                answer, citations, contexts = await self._collect_output(messages, eval_request_id)
-            except OgxGenerationError:
-                logger.info("Retrying failed OGX generation before publishing any reply")
-                answer, citations, contexts = await self._collect_output(messages, eval_request_id)
+            answer, citations, contexts = await self._collected_reply(messages, eval_request_id)
+            if not answer.strip():
+                if not eval_request_id:
+                    # Production chat never publishes an empty assistant turn:
+                    # degrade the request instead.
+                    raise OgxGenerationError("OGX completed without a visible answer")
+                # Both attempts finished without visible answer text — a
+                # refusal-shaped completion. Publish the standard refusal
+                # reply and mark the request so the terminal event carries
+                # policy_refusal: the quality gate scores the outcome instead
+                # of the collection leg retrying it to death (2026-12-11: the
+                # tuned candidate did this deterministically on RAG fixture
+                # noc-005 after its file_search results, and the leg failed
+                # 3/3 draws despite healthy infrastructure).
+                logger.warning(
+                    "OGX completed without a visible answer (request=%s); "
+                    "recording a refusal for scoring",
+                    eval_request_id,
+                )
+                yield {"type": EVENT_DELTA, "text": REFUSAL_REPLY}
+                if eval_request_id:
+                    # Retrieval telemetry survives the refusal: the rag-up
+                    # probe proves stack readiness from it, and the collected
+                    # row keeps the passages the model refused to answer on
+                    # (empty when it refused before searching).
+                    yield {
+                        "type": EVENT_EVAL_EVIDENCE,
+                        "request_id": eval_request_id,
+                        "retrieved_contexts": [
+                            _redact_sensitive_data(context) for context in (contexts or [])
+                        ],
+                    }
+                yield {"type": EVENT_MODEL_REFUSAL}
+                return
         approved_answer = _redact_sensitive_data(answer)
         citations = [_redact_citation(citation) for citation in citations]
         if eval_request_id:
@@ -208,6 +256,27 @@ class ChatService:
             raise OgxUnavailableError("OGX returned no evaluation retrieval telemetry")
         return [_redact_sensitive_data(context) for context in contexts]
 
+    async def _collected_reply(
+        self, messages: list[dict], eval_request_id: str | None
+    ) -> tuple[str, list[dict], list[str] | None]:
+        """Buffered generation with one retry for transient failures.
+
+        Retries both a failed generation (stream error / response failed) and
+        a refusal-shaped completion that ends without visible answer text —
+        empty output is occasionally transient, never publishable. A second
+        empty result is handled by the caller (policy_refusal for evaluation
+        requests, degradation otherwise)."""
+
+        try:
+            answer, citations, contexts = await self._collect_output(messages, eval_request_id)
+        except OgxGenerationError:
+            logger.info("Retrying failed OGX generation before publishing any reply")
+            return await self._collect_output(messages, eval_request_id)
+        if not answer.strip():
+            logger.info("Retrying OGX generation that completed without a visible answer")
+            return await self._collect_output(messages, eval_request_id)
+        return answer, citations, contexts
+
     async def _collect_output(
         self, messages: list[dict], eval_request_id: str | None
     ) -> tuple[str, list[dict], list[str] | None]:
@@ -221,25 +290,37 @@ class ChatService:
             else self._ogx.stream_chat(messages)
         )
         async with aclosing(stream):
-            async for event in stream:
-                if event["type"] == EVENT_DELTA:
-                    output_bytes += _utf8_size(event["text"])
-                    fragments.append(event["text"])
-                elif event["type"] == EVENT_CITATIONS:
-                    new_citations = _safe_citations(event["citations"], len(citations))
-                    output_bytes += sum(
-                        _utf8_size(value) + 1 for value in _citation_text(new_citations)
-                    )
-                    citations.extend(new_citations)
-                elif event["type"] == EVENT_RETRIEVED_CONTEXTS:
-                    contexts = event["contexts"]
-                    output_bytes += sum(_utf8_size(context) + 1 for context in contexts)
-                if output_bytes > MAX_GUARDED_OUTPUT_BYTES:
-                    raise OgxUnavailableError("OGX reply exceeds output budget")
-        answer = "".join(fragments)
-        if not answer.strip():
-            raise OgxGenerationError("OGX completed without a visible answer")
-        return answer, citations, contexts
+            try:
+                async for event in stream:
+                    if event["type"] == EVENT_DELTA:
+                        output_bytes += _utf8_size(event["text"])
+                        fragments.append(event["text"])
+                    elif event["type"] == EVENT_CITATIONS:
+                        new_citations = _safe_citations(event["citations"], len(citations))
+                        output_bytes += sum(
+                            _utf8_size(value) + 1 for value in _citation_text(new_citations)
+                        )
+                        citations.extend(new_citations)
+                    elif event["type"] == EVENT_RETRIEVED_CONTEXTS:
+                        contexts = event["contexts"]
+                        output_bytes += sum(_utf8_size(context) + 1 for context in contexts)
+                    if output_bytes > MAX_GUARDED_OUTPUT_BYTES:
+                        raise OgxUnavailableError("OGX reply exceeds output budget")
+            except OgxIncompleteError as error:
+                # The server deliberately ended the response without an
+                # answer (accumulated-budget/length/iteration cut, or a
+                # truncated tool-call stream that OGX hands back as a
+                # client-side call). Salvage the collection as an empty
+                # answer: the caller's retry-then-refusal (evaluation) /
+                # retry-then-degradation (production) flow decides what it
+                # means. Transport and stream failures keep raising and stay
+                # infra-fatal.
+                logger.info("OGX ended the response without completing it: %s", error)
+                return "", citations, contexts
+        # An empty answer is NOT an error here: the caller (_collected_reply /
+        # _response_events) retries it once and then either records a
+        # policy_refusal (evaluation) or degrades the request (production).
+        return "".join(fragments), citations, contexts
 
     def _messages(self, session_id: str) -> list[dict]:
         history = self._sessions.history(self._owner, session_id)
@@ -292,6 +373,15 @@ class ChatService:
     def _failure_events(
         self, checks: dict[str, bool], error: Exception, eval_request_id: str | None
     ) -> list[dict]:
+        # The terminal event is intentionally terse on the wire; log the
+        # cause here so a failing request is diagnosable from the BFF log
+        # alone (the 2026-12-10 eval outage was a black box without this).
+        logger.warning(
+            "chat request ended by %s: %s (request=%s)",
+            type(error).__name__,
+            error,
+            eval_request_id,
+        )
         if isinstance(error, ModerationBlockedError):
             return self._terminal_reply(checks, str(error), eval_request_id, EVAL_POLICY_REFUSAL)
         if isinstance(error, GuardrailsUnavailableError):

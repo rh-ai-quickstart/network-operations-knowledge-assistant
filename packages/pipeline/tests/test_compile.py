@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from common.evaluation_policy import RAGAS_METRICS
 from noka_pipeline.compile import (
     DEFAULT_OUTPUT,
     DEFAULT_VALUES,
@@ -190,6 +191,26 @@ def test_config_defaults_pipelines_knobs_when_values_omit_them():
     assert config.endpoints_wait_seconds == 1800.0
     assert not config.ragas_judge_url
     assert not config.ragas_judge_model
+
+
+def test_metric_subset_follows_the_values_knob_in_canonical_order(values):
+    values["pipelines"]["ragasJudge"]["metrics"] = ["context_recall", "faithfulness"]
+    config = config_from_values(values)
+    assert config.ragas_metrics == ("faithfulness", "context_recall")
+
+
+def test_metric_subset_defaults_to_every_supported_metric(values):
+    assert config_from_values(values).ragas_metrics == RAGAS_METRICS
+
+
+@pytest.mark.parametrize(
+    "metrics",
+    [["relevance"], ["faithfulness", "faithfulness"], ["context_recall,bogus"], "faithfulness"],
+)
+def test_metric_subset_fails_loudly_outside_the_supported_names(values, metrics):
+    values["pipelines"]["ragasJudge"]["metrics"] = metrics
+    with pytest.raises(SystemExit):
+        config_from_values(values)
 
 
 def test_checked_in_manifest_matches_a_fresh_compile(values, tmp_path: Path):

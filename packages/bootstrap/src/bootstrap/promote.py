@@ -106,6 +106,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--require-comparison", action="store_true")
     parser.add_argument("--run-id")
+    parser.add_argument(
+        "--checkpoint-run-id",
+        default=None,
+        help="origin run owning the checkpoint prefix (in-place reuse); defaults to --run-id",
+    )
     parser.add_argument("--candidate")
     parser.add_argument("--promotion-output")
     parser.add_argument("--registry-required", action="store_true")

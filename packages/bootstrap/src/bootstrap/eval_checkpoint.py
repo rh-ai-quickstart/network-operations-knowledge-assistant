@@ -74,8 +74,20 @@ def verified_training_metadata(client, uri: str, files: dict) -> dict:
     return json.loads(metadata)
 
 
-def write_candidate(client, uri: str, run_id: str, inputs_path: Path, output: Path) -> None:
-    if str(UUID(run_id)) != run_id or uri.rsplit("/", 1)[-1] != f"pipeline-{run_id}":
+def write_candidate(
+    client,
+    uri: str,
+    run_id: str,
+    inputs_path: Path,
+    output: Path,
+    checkpoint_run_id: str | None = None,
+) -> None:
+    # The checkpoint prefix normally belongs to this run; with in-place
+    # reuse it belongs to the declared origin run instead.
+    owner = checkpoint_run_id or run_id
+    if str(UUID(run_id)) != run_id or str(UUID(owner)) != owner:
+        raise ModelSyncError("run ids must be lowercase, hyphenated UUIDs")
+    if uri.rsplit("/", 1)[-1] != f"pipeline-{owner}":
         raise ModelSyncError("checkpoint prefix does not belong to the run")
     inputs = json.loads(inputs_path.read_bytes())
     if inputs["run_id"] != run_id:
@@ -125,6 +137,11 @@ def main(argv: list[str] | None = None) -> int:
     candidate = sub.add_parser("candidate")
     candidate.add_argument("--uri", required=True)
     candidate.add_argument("--run-id", required=True)
+    candidate.add_argument(
+        "--checkpoint-run-id",
+        default=None,
+        help="origin run owning the checkpoint prefix (in-place reuse); defaults to --run-id",
+    )
     candidate.add_argument("--inputs", type=Path, required=True)
     candidate.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -133,7 +150,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "fetch":
             fetch_verified(client, args.uri, args.manifest_sha256, args.destination)
         else:
-            write_candidate(client, args.uri, args.run_id, args.inputs, args.output)
+            write_candidate(
+                client, args.uri, args.run_id, args.inputs, args.output, args.checkpoint_run_id
+            )
     except (BotoCoreError, ClientError, ModelSyncError, ValueError, KeyError, OSError) as error:
         print(f"eval checkpoint failed: {error}", file=sys.stderr)
         return 1

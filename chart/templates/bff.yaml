@@ -70,6 +70,11 @@ spec:
               value: {{ $modelHealthUrl | quote }}
             - name: MODEL_TIMEOUT_SECONDS
               value: {{ .Values.bff.modelTimeoutSeconds | quote }}
+            {{- /* Named for the BFF Settings field (pydantic-settings maps env
+                   names 1:1 to field names, no BFF_ prefix); a mismatched name
+                   is silently ignored and the default cap of 1 applies. */}}
+            - name: MAX_FILE_SEARCH_CALLS
+              value: {{ .Values.bff.maxFileSearchCalls | quote }}
             - name: S4_HEALTH_URL
               value: http://s4:7480
             {{- if .Values.mlflow.enabled }}

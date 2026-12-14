@@ -113,6 +113,11 @@ bff:
   # timeout, not a whole-request budget. Keep it above the longest silent
   # mid-chat gap (CPU-served models go silent for minutes).
   modelTimeoutSeconds: "900"
+  # -- Per-request cap on built-in file_search calls (OGX max_tool_calls).
+  # Models that ask for additional searches mid-answer get them executed
+  # when this is raised; at 1 the extras are skipped server-side, which
+  # intermittently degraded RAG eval requests (2026-12-10).
+  maxFileSearchCalls: "1"
   # -- Completion cap for promoted checkpoints, leaving room for RAG input.
   promotedMaxOutputTokens: 16384
   resources:
@@ -316,6 +321,23 @@ pipelines:
     url: ""
     model: ""
     maxWorkers: 2
+    # -- ResponseRelevancy question generations per answer (RAGAS
+    # strictness). A gateway-capped external judge (hard cut near 120s)
+    # deterministically kills heavy rows at the default 3 — 1 keeps the
+    # metric protocol while fitting under the cut.
+    strictness: 3
+    # -- Minimum share of answerable fixtures each RAGAS metric must have
+    # scored for the gate to accept it (1 = full evidence, the default;
+    # frozen at preflight into inputs.json). Lower only as a deliberate,
+    # auditable acceptance of partial evidence against a capacity-limited
+    # judge.
+    minCoverage: 1
+    # -- RAGAS metrics this deployment scores; empty or unset = all four
+    # (faithfulness, answer_relevancy, context_precision, context_recall;
+    # frozen at preflight into inputs.json, and the gate then accepts
+    # evidence for exactly this set). Drop a metric only as a deliberate,
+    # auditable acceptance that the judge endpoint cannot produce it.
+    metrics: []
   # -- Digest-pinned overrides for bootstrap, trainer, evals, bff and vllm.
   # Required by the three-way preflight. Training-only runs may use tags.
   evalImages: {}
@@ -357,15 +379,31 @@ pipelines:
   # -- S3 basePath (under bootstrap.bucket) for run artifacts, clear of the
   # prefixes the other Jobs use.
   artifactBasePath: pipelines
+  # -- Prior KFP run whose three comparison collections this run reuses
+  # verbatim (copied from the artifact store) instead of re-serving both
+  # models on GPU — the score/gate-only retry path for attempts whose fix
+  # touches nothing in the collection stack. Empty collects fresh. The
+  # value is frozen into the run's inputs manifest (collection_reuse_run_id)
+  # so score's and the gate's cross-run identity exemptions are auditable;
+  # content digests and the fixture-answer coverage still validate.
+  # Pin only a run whose collect-path inputs (checkpoint, fixtures, collect
+  # images) match this run's.
+  evalReuseCollectionsRunId: ""
   # -- Per-step wall-clock caps (seconds), each carried as
   # activeDeadlineSeconds so a wedged step fails instead of hanging. On
   # the train leg the cap bounds the launch-trainjob launcher pod; the
   # TrainJob it applied keeps running past it. Raise per deployment when
   # a leg needs longer. Baked at compile time.
+  # evals 4h -> 6h (2026-12-12): the score leg died exactly at the 14400s
+  # cap when the external judge endpoint slowed mid-sweep — two RAGAS
+  # answer_relevancy retry rounds at ~133s/it pushed the leg past 4h.
+  # The judge legs (~50m) + 160-record sweep (~1h45m) fit comfortably in
+  # 4h only while the judge endpoint is healthy; the cap must absorb a
+  # degraded-judge sweep plus per-metric retries.
   timeouts:
     sdgSeconds: 14400
     trainSeconds: 43200
-    evalsSeconds: 14400
+    evalsSeconds: 21600
     endpointsSeconds: 7200
     promoteSeconds: 1800
   # -- Wait for the per-run InferenceService health probe (GPU cold starts

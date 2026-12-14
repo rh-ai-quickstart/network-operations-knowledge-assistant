@@ -7,14 +7,13 @@ import math
 import os
 import shutil
 import sys
-from functools import partial
 from pathlib import Path
 from statistics import fmean
 
 from common.evaluation_policy import DEMO_RUBRIC
 
 from evals.collect import LEG_PHASES
-from evals.composite import RAGAS_METRICS, as_finite_score
+from evals.composite import as_finite_score
 from evals.pairs import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from evals.pipeline_inputs import (
     DEFAULT_EVAL_DIR,
@@ -22,6 +21,7 @@ from evals.pipeline_inputs import (
     build_judge,
     configured_embedding,
     configured_judge,
+    configured_ragas_metrics,
     configured_rubric,
     read_object,
     sanitized_error_message,
@@ -35,8 +35,10 @@ from evals.pipeline_inputs import (
 
 RESULT_SET_MAPPING = {"noc": "correctness", "off_topic": "refusal", "contrast": "contrast"}
 DEFAULT_RAGAS_MAX_WORKERS = 2
+DEFAULT_RAGAS_STRICTNESS = 3
 RAGAS_RATE_LIMIT_ATTEMPTS = 9
 RAGAS_METRIC_RETRIES = 2
+STRICTNESS_ENV = "EVAL_RAGAS_STRICTNESS"
 
 
 def _grade_answers(
@@ -67,7 +69,7 @@ def _grade_answers(
     }
 
 
-def _ragas_evaluate(records: list[dict], judge: dict, embedding: dict) -> list[dict]:
+def _ragas_evaluate(records: list[dict], judge: dict, embedding: dict, metric_names) -> list[dict]:
     os.environ["RAGAS_DO_NOT_TRACK"] = "true"
     from langchain_openai import ChatOpenAI, OpenAIEmbeddings
     from ragas import EvaluationDataset, evaluate
@@ -85,47 +87,78 @@ def _ragas_evaluate(records: list[dict], judge: dict, embedding: dict) -> list[d
     workers = int(os.environ.get("EVAL_RAGAS_MAX_WORKERS", DEFAULT_RAGAS_MAX_WORKERS))
     if workers < 1:
         raise ValueError("EVAL_RAGAS_MAX_WORKERS must be positive")
-    scoring_model = ChatOpenAI(
-        base_url=judge["url"],
-        model=judge["model"],
-        temperature=0,
-        timeout=timeout,
-        api_key=os.getenv("EVAL_JUDGE_API_KEY") or "EMPTY",
-        max_retries=0,
-        model_kwargs=(
-            {"response_format": {"type": "json_object"}}
-            if configured_rubric() == DEMO_RUBRIC
-            else {}
-        ),
-    )
-    scoring_embeddings = OpenAIEmbeddings(
-        base_url=embedding["url"],
-        model=embedding["model"],
-        request_timeout=timeout,
-        api_key=os.getenv("EVAL_EMBEDDING_API_KEY") or "EMPTY",
-        max_retries=0,
-        check_embedding_ctx_length=False,
-    )
-    evaluate_rows = partial(
-        evaluate,
-        llm=LangchainLLMWrapper(scoring_model),
-        embeddings=LangchainEmbeddingsWrapper(scoring_embeddings),
-        run_config=RunConfig(
-            timeout=timeout, max_workers=workers, max_retries=RAGAS_RATE_LIMIT_ATTEMPTS
-        ),
-        raise_exceptions=False,
-        show_progress=True,
-    )
-    metrics = [
-        Faithfulness(),
-        ResponseRelevancy(),
-        LLMContextPrecisionWithReference(name="context_precision"),
-        LLMContextRecall(),
-    ]
+    # ResponseRelevancy generates `strictness` questions per answer to
+    # average over. The RAGAS default of 3 triples each row's judge calls,
+    # and the shared maas judge gateway hard-cuts requests needing more
+    # than ~120s — so heavy rows deterministically die at strictness 3
+    # (observed 2026-12-12: identical 40-of-answerable fixture rows NaN in
+    # the main sweep AND both retry rounds across two runs; 2026-12-13 the
+    # cut proved strictness-independent — 0/40 at strictness 1 — so this
+    # deployment drops the metric from its frozen set instead).
+    strictness = int(os.environ.get(STRICTNESS_ENV, DEFAULT_RAGAS_STRICTNESS))
+    if strictness < 1:
+        raise ValueError(f"{STRICTNESS_ENV} must be positive")
+
+    def metric_for(name: str):
+        if name == "faithfulness":
+            return Faithfulness()
+        if name == "answer_relevancy":
+            return ResponseRelevancy(strictness=strictness)
+        if name == "context_precision":
+            return LLMContextPrecisionWithReference(name="context_precision")
+        if name == "context_recall":
+            return LLMContextRecall()
+        raise ValueError(f"unknown RAGAS metric: {name}")
+
+    # The frozen metric set (EVAL_RAGAS_METRICS): scoring skips the
+    # metrics the judge endpoint cannot produce, so their doomed rows
+    # never even queue.
+    metrics = [metric_for(name) for name in metric_names]
 
     def score_rows(subset, selected_metrics):
+        # Fresh client wrappers per evaluation round: RAGAS's executor closes
+        # its event loop after each evaluate() call, and langchain's clients
+        # bind their async connections to that loop — reusing the same
+        # wrapper across rounds kills every later retry row with
+        # RuntimeError("Event loop is closed") (2026-12-12: the score stage
+        # died on a second retry round exactly this way).
+        llm = LangchainLLMWrapper(
+            ChatOpenAI(
+                base_url=judge["url"],
+                model=judge["model"],
+                temperature=0,
+                timeout=timeout,
+                api_key=os.getenv("EVAL_JUDGE_API_KEY") or "EMPTY",
+                max_retries=0,
+                model_kwargs=(
+                    {"response_format": {"type": "json_object"}}
+                    if configured_rubric() == DEMO_RUBRIC
+                    else {}
+                ),
+            )
+        )
+        embeddings = LangchainEmbeddingsWrapper(
+            OpenAIEmbeddings(
+                base_url=embedding["url"],
+                model=embedding["model"],
+                request_timeout=timeout,
+                api_key=os.getenv("EVAL_EMBEDDING_API_KEY") or "EMPTY",
+                max_retries=0,
+                check_embedding_ctx_length=False,
+            )
+        )
         return list(
-            evaluate_rows(EvaluationDataset.from_list(subset), metrics=selected_metrics).scores
+            evaluate(
+                EvaluationDataset.from_list(subset),
+                llm=llm,
+                embeddings=embeddings,
+                run_config=RunConfig(
+                    timeout=timeout, max_workers=workers, max_retries=RAGAS_RATE_LIMIT_ATTEMPTS
+                ),
+                raise_exceptions=False,
+                show_progress=True,
+                metrics=selected_metrics,
+            ).scores
         )
 
     # The executor logs raw parser input at INFO; WARNING keeps metric
@@ -143,6 +176,15 @@ def _ragas_evaluate(records: list[dict], judge: dict, embedding: dict) -> list[d
 
 
 def _retry_missing_metric(records: list[dict], scores: list[dict], metric, score_rows) -> None:
+    """Drive a metric's non-finite rows through bounded retry rounds.
+
+    Rows that stay non-finite are kept as-is: the caller records them as
+    unscored for that metric (partial evidence) instead of failing the
+    whole leg. A mass failure still cannot sneak through — the gate
+    enforces a manifest-frozen minimum coverage per metric (2026-12-12:
+    the shared maas judge gateway hard-cuts long-prompt generations at
+    ~120s, deterministically killing the same fixtures regardless of
+    strictness; see EVAL_RAGAS_STRICTNESS above)."""
     for _ in range(RAGAS_METRIC_RETRIES):
         pending = [index for index, row in enumerate(scores) if not math.isfinite(row[metric.name])]
         if not pending:
@@ -151,12 +193,20 @@ def _retry_missing_metric(records: list[dict], scores: list[dict], metric, score
         retried = score_rows([records[index] for index in pending], [metric])
         for index, row in zip(pending, retried, strict=True):
             scores[index][metric.name] = row[metric.name]
-    if any(not math.isfinite(row[metric.name]) for row in scores):
-        print(f"RAGAS {metric.name} is incomplete after retries", file=sys.stderr)
-        raise ValueError(f"RAGAS {metric.name} is incomplete after retries")
+    remaining = sum(not math.isfinite(row[metric.name]) for row in scores)
+    if remaining:
+        print(
+            f"RAGAS {metric.name} is unavailable for {remaining} of {len(scores)} fixtures "
+            "after retries; continuing with partial evidence",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _score_rag(fixtures: list[dict], answers: dict, judge: dict, embedding: dict) -> dict:
+    # The frozen metric set: the report over exactly these metrics, and
+    # the gate accepts evidence for exactly these metrics.
+    active = configured_ragas_metrics()
     scores, records, evaluation_ids = {}, [], []
     for fixture in fixtures:
         if fixture["unanswerable"]:
@@ -165,7 +215,7 @@ def _score_rag(fixtures: list[dict], answers: dict, judge: dict, embedding: dict
         response = answers[("noc", fixture_id)]
         contexts = response["retrieved_contexts"]
         if response["status"] == "policy_refusal" or not contexts:
-            scores[fixture_id] = dict.fromkeys(RAGAS_METRICS, 0.0)
+            scores[fixture_id] = dict.fromkeys(active, 0.0)
             continue
         records.append(
             {
@@ -177,19 +227,32 @@ def _score_rag(fixtures: list[dict], answers: dict, judge: dict, embedding: dict
         )
         evaluation_ids.append(fixture_id)
     if records:
-        qualified_scores = _ragas_evaluate(records, judge, embedding)
+        qualified_scores = _ragas_evaluate(records, judge, embedding, active)
         for fixture_id, row in zip(evaluation_ids, qualified_scores, strict=True):
-            scores[fixture_id] = {
-                metric: as_finite_score(row[metric], metric) for metric in RAGAS_METRICS
-            }
+            values = {}
+            for metric in active:
+                try:
+                    # A metric missing from the RAGAS row (or NaN: the
+                    # judge endpoint could not grade it after retries) is
+                    # recorded as unscored for that fixture.
+                    values[metric] = as_finite_score(row.get(metric), metric)
+                except ValueError:
+                    # The judge endpoint could not produce this metric for
+                    # this fixture after retries; it is recorded as unscored
+                    # (scored_counts below) instead of poisoning the mean.
+                    continue
+            scores[fixture_id] = values
+
+    def mean_or_none(metric: str) -> float | None:
+        values = [row[metric] for row in scores.values() if metric in row]
+        return fmean(values) if values else None
+
     return {
-        "means": {
-            metric: fmean(row[metric] for row in scores.values()) for metric in RAGAS_METRICS
+        "means": {metric: mean_or_none(metric) for metric in active},
+        "scored_counts": {
+            metric: sum(metric in row for row in scores.values()) for metric in active
         },
-        "scored_counts": dict.fromkeys(RAGAS_METRICS, len(scores)),
-        "expected_counts": dict.fromkeys(
-            RAGAS_METRICS, sum(not row["unanswerable"] for row in fixtures)
-        ),
+        "expected_counts": dict.fromkeys(active, sum(not row["unanswerable"] for row in fixtures)),
         "details": [{"id": fixture_id, "values": values} for fixture_id, values in scores.items()],
     }
 
@@ -232,11 +295,20 @@ def _validate_collection(
     directory: Path, leg: str, inputs: dict, inputs_hash: str, candidate_hash: str
 ) -> dict:
     metadata = read_object(directory / "leg.json")
+    # Under collection reuse the legs carry the PRIOR run's identity: the
+    # pin (frozen into the manifest at preflight) authorizes exactly the
+    # run-scoped exemptions — the leg's run id must equal the pin, and the
+    # prior inputs hash cannot be re-derived (that manifest embeds the
+    # prior run id). Every content-bearing identity still validates
+    # against THIS run: schema/leg names, the checkpoint manifest digest,
+    # the predictor model, each file's SHA-256, and the answer set's exact
+    # fixture coverage checked by _read_answers.
+    reuse_run_id = inputs.get("collection_reuse_run_id")
     if (
         metadata["schema_version"] != SCHEMA_VERSION
         or metadata["leg"] != leg
-        or metadata["run_id"] != inputs["run_id"]
-        or metadata["inputs_sha256"] != inputs_hash
+        or metadata["run_id"] != (reuse_run_id or inputs["run_id"])
+        or (reuse_run_id is None and metadata["inputs_sha256"] != inputs_hash)
         or metadata["candidate_manifest_sha256"] != (None if leg == "base" else candidate_hash)
         or metadata["predictor"]["model"] != inputs["base_model"]
     ):

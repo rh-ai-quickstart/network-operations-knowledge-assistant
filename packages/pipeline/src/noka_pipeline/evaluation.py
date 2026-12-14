@@ -24,6 +24,7 @@ from noka_pipeline.definition import (
     _hf_token,
     _mlflow_env,
     _s4_env,
+    tolerate_gpu_pool,
 )
 
 
@@ -32,6 +33,7 @@ def configure_task(task: dsl.PipelineTask, timeout: int) -> None:
     set_image_pull_policy(task, "Always")
     set_timeout(task, timeout)
     use_field_path_as_env(task, RUN_ID_ENV, RUN_ID_FIELD)
+    tolerate_gpu_pool(task)
 
 
 def configure_eval(task: dsl.PipelineTask, config: PipelineConfig) -> None:
@@ -52,6 +54,8 @@ def _judge_env(task: dsl.PipelineTask, config: PipelineConfig) -> None:
         "EVAL_JUDGE_MODEL": config.ragas_judge_model,
         "EVAL_JUDGE_REVISION": config.judge_revision,
         "EVAL_QUALITY_PROFILE": config.eval_quality_profile,
+        "EVAL_RAGAS_MIN_COVERAGE": str(config.ragas_min_coverage),
+        "EVAL_RAGAS_METRICS": ",".join(config.ragas_metrics),
         "EVAL_EMBEDDING_API_URL": config.embedding_url,
         "EVAL_EMBEDDING_MODEL": config.embedding_model,
         "EVAL_EMBEDDING_REVISION": config.embedding_revision,
@@ -116,6 +120,13 @@ def _up_args(config: PipelineConfig) -> list[str]:
 def evaluation_components(config: PipelineConfig):
     images = config.images
     checkpoint_uri = config.checkpoint_s3_uri()
+    # Which run id the checkpoint prefix must be bound to: with in-place
+    # reuse, the reused (origin) run owns the evaluated checkpoint.
+    checkpoint_run_id = (
+        config.reuse_checkpoint_run_id
+        if config.reuse_checkpoint_run_id and config.reuse_checkpoint_in_place
+        else RUN_ID
+    )
 
     @dsl.container_component
     def eval_preflight(
@@ -136,6 +147,13 @@ def evaluation_components(config: PipelineConfig):
                 config.base_model,
                 "--base-revision",
                 config.base_revision,
+                "--collection-reuse-run-id",
+                config.reuse_collections_run_id,
+                # The gate binds the candidate raw URI to this run id
+                # (frozen into inputs.json; equals this run unless
+                # in-place checkpoint reuse pins an origin run).
+                "--checkpoint-run-id",
+                checkpoint_run_id,
                 "--dataset-s3-key",
                 dataset_s3_key,
                 "--evaluate-reused-dataset",
@@ -168,6 +186,8 @@ def evaluation_components(config: PipelineConfig):
             args=[
                 "--run-id",
                 RUN_ID,
+                "--checkpoint-run-id",
+                checkpoint_run_id,
                 "--uri",
                 checkpoint_uri,
                 "--inputs",
@@ -263,6 +283,31 @@ def evaluation_components(config: PipelineConfig):
         )
 
     @dsl.container_component
+    def eval_collect_reuse(
+        leg: str,
+        inputs: dsl.Input[dsl.Artifact],
+        responses: dsl.Output[dsl.Artifact],
+    ):
+        # Score/gate-only retry: copy this leg's collection from the pinned
+        # prior run's KFP artifacts instead of serving both models on GPU.
+        return dsl.ContainerSpec(
+            image=images.evals,
+            command=["evals-collect"],
+            args=[
+                "--leg",
+                leg,
+                "--inputs",
+                inputs.path,
+                "--output-dir",
+                responses.path,
+                "--reuse-prior",
+                config.reuse_collections_run_id,
+                "--artifact-root",
+                f"{config.artifact_base_path}/{config.name}",
+            ],
+        )
+
+    @dsl.container_component
     def eval_score(
         inputs: dsl.Input[dsl.Artifact],
         candidate: dsl.Input[dsl.Artifact],
@@ -330,6 +375,8 @@ def evaluation_components(config: PipelineConfig):
                 "--require-comparison",
                 "--run-id",
                 RUN_ID,
+                "--checkpoint-run-id",
+                checkpoint_run_id,
                 "--checkpoint-s3-uri",
                 checkpoint_uri,
                 "--candidate",
@@ -351,6 +398,7 @@ def evaluation_components(config: PipelineConfig):
         rag_up=rag_up,
         down=eval_endpoints_down,
         collect=eval_collect,
+        collect_reuse=eval_collect_reuse,
         score=eval_score,
         gate=eval_gate,
         reject=reject_candidate,
@@ -376,21 +424,20 @@ def _collect(components, config, leg, inputs, up):
     return task.outputs["responses"]
 
 
-def _bring_up(task, config, display_name):
-    task.set_display_name(display_name)
+def _reuse_collect(components, config, leg, inputs, predecessor):
+    task = components.collect_reuse(leg=leg, inputs=inputs)
+    task.set_display_name(f"Reuse {leg} collection")
+    task.after(predecessor)
     configure_task(task, config.step_timeouts.endpoints)
+    configure_eval(task, config)
     _s4_env(task, config.bucket)
     return task
 
 
-def collect_comparison(components, config, inputs, train):
-    verify = components.verify(inputs=inputs).after(train)
-    _bring_up(verify, config, "Verify candidate artifact")
-    candidate = verify.outputs["candidate"]
-    release_trainer = components.down(phase="trainer").after(verify)
-    configure_task(release_trainer, config.step_timeouts.endpoints)
+def _serve_and_collect(components, config, inputs, candidate, predecessor):
+    """Bring both models up on GPU and collect the three comparison legs."""
     base_up = components.predictor_up(phase="base", inputs=inputs, candidate=candidate)
-    _bring_up(base_up.after(release_trainer), config, "Serve base")
+    _bring_up(base_up.after(predecessor), config, "Serve base")
     base = _collect(components, config, "base", inputs, base_up)
     base_down = components.down(phase="base").after(base.task)
     configure_task(base_down, config.step_timeouts.endpoints)
@@ -407,14 +454,54 @@ def collect_comparison(components, config, inputs, train):
     )
     candidate_down = components.down(phase=down_phase).after(osft_rag.task)
     configure_task(candidate_down, config.step_timeouts.endpoints)
-    score = components.score(
-        inputs=inputs, candidate=candidate, base=base, osft=osft, osft_rag=osft_rag
-    ).after(candidate_down)
+    return candidate_down, {"base": base, "osft": osft, "osft_rag": osft_rag}
+
+
+def _reuse_collections(components, config, inputs, predecessor):
+    """Copy the pinned prior run's collections; no GPU is served at all.
+
+    Keys are eval-score's parameter names (the osft-rag leg maps to
+    osft_rag), so collect_comparison can splat them as kwargs."""
+    responses = {}
+    previous = predecessor
+    for leg, parameter in (("base", "base"), ("osft", "osft"), ("osft-rag", "osft_rag")):
+        task = _reuse_collect(components, config, leg, inputs, previous)
+        responses[parameter] = task.outputs["responses"]
+        previous = task
+    return responses
+
+
+def _bring_up(task, config, display_name):
+    task.set_display_name(display_name)
+    configure_task(task, config.step_timeouts.endpoints)
+    _s4_env(task, config.bucket)
+    return task
+
+
+def collect_comparison(components, config, inputs, train):
+    verify = components.verify(inputs=inputs).after(train)
+    _bring_up(verify, config, "Verify candidate artifact")
+    candidate = verify.outputs["candidate"]
+    release_trainer = components.down(phase="trainer").after(verify)
+    configure_task(release_trainer, config.step_timeouts.endpoints)
+    if config.reuse_collections_run_id:
+        responses = _reuse_collections(components, config, inputs, release_trainer)
+        score = components.score(inputs=inputs, candidate=candidate, **responses).after(
+            responses["osft_rag"].task
+        )
+    else:
+        candidate_down, responses = _serve_and_collect(
+            components, config, inputs, candidate, release_trainer
+        )
+        score = components.score(inputs=inputs, candidate=candidate, **responses).after(
+            candidate_down
+        )
     configure_task(score, config.step_timeouts.evals)
     configure_eval(score, config)
     add_pod_label(score, "noka-eval-role", "score")
     _judge_env(score, config)
     score.set_env_variable("EVAL_RAGAS_MAX_WORKERS", str(config.ragas_max_workers))
+    score.set_env_variable("EVAL_RAGAS_STRICTNESS", str(config.ragas_strictness))
     return candidate, score.outputs["comparison"]
 
 

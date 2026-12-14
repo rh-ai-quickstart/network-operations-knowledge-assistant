@@ -4,8 +4,10 @@ import dataclasses
 import json
 from dataclasses import dataclass
 
+from common.evaluation_policy import RAGAS_METRICS
 from kfp import dsl
 from kfp.kubernetes import (
+    add_toleration,
     set_image_pull_policy,
     set_timeout,
     use_config_map_as_volume,
@@ -21,6 +23,18 @@ PIPELINE_DISPLAY_NAME = "NOKA fine-tuning chain"
 RUN_ID_ENV = "NOKA_PIPELINE_RUN_ID"
 RUN_ID_FIELD = "metadata.labels['pipeline/runid']"
 RUN_ID = f"$({RUN_ID_ENV})"
+
+
+def tolerate_gpu_pool(task: dsl.PipelineTask) -> None:
+    """Let the tiny KFP executor pods land on the tainted GPU pool.
+
+    dev02 keeps general pods off GPU nodes with the g6e-gpu NoSchedule
+    taint and the shared CPU pool is saturated, so CPU executors starve
+    while the GPU nodes sit idle. Every executor here is GPU-free and
+    <=2 CPU; without this they stay Pending until a general-pool slot
+    frees up."""
+    add_toleration(task, key="g6e-gpu", operator="Exists", effect="NoSchedule")
+
 
 # Secrets/ConfigMaps the chart renders that the steps mount.
 S4_CREDENTIALS_SECRET = "s4-credentials"
@@ -44,7 +58,10 @@ class StepTimeouts:
 
     sdg: int = 14400
     train: int = 43200
-    evals: int = 14400
+    # 6h (2026-12-12): a degraded-maas score leg — 1h45 main sweep plus two
+    # ~1.5h answer_relevancy retry rounds — died at exactly the old 4h cap.
+    # Keep chart values.yaml `pipelines.timeouts.evalsSeconds` in sync.
+    evals: int = 21600
     endpoints: int = 7200
     promote: int = 1800
 
@@ -129,6 +146,21 @@ class PipelineConfig:
     judge_revision: str = ""
     judge_key_secret: str = ""
     ragas_max_workers: int = 2
+    # ResponseRelevancy question generations per answer (RAGAS strictness,
+    # default 3). See score.py for why a capacity-limited judge gateway may
+    # need 1.
+    ragas_strictness: int = 3
+    # Minimum share of answerable fixtures each RAGAS metric must have
+    # scored for the gate to accept it (1.0 = full evidence, the default).
+    # A lower value is an explicit per-deployment acceptance of partial
+    # evidence against a capacity-limited judge.
+    ragas_min_coverage: float = 1.0
+    # RAGAS metrics this deployment scores and the gate accepts evidence
+    # for (default = every supported metric). Dropping one is an explicit
+    # per-deployment acceptance that the judge endpoint cannot produce it
+    # (2026-12-13: the shared judge gateway's ~120s generation cut makes
+    # answer_relevancy unattainable at any strictness).
+    ragas_metrics: tuple[str, ...] = RAGAS_METRICS
     eval_quality_profile: str = "strict"
     embedding_url: str = ""
     embedding_revision: str = ""
@@ -140,13 +172,28 @@ class PipelineConfig:
     vector_store_name: str = "noc-corpus"
     eval_resources: dict | None = None
     registry_required: bool = True
+    reuse_checkpoint_in_place: bool = False
+    # Prior KFP run whose three collected comparison legs are reused
+    # verbatim instead of re-served on GPU (score/gate-only retry cycles).
+    # Empty means collect fresh.
+    reuse_collections_run_id: str = ""
+    # Chart value pipelines.artifactBasePath — S4 prefix root under which
+    # KFP stores per-run step artifacts (`<base>/<pipeline>/<run-id>/`).
+    artifact_base_path: str = "pipelines"
 
     def checkpoint_s3_uri(self) -> str:
         """Raw S4 prefix the TrainJob uploads to (bootstrap's sanitized
         base-model layout), with the run id left as a launcher
         placeholder — substituted in args at runtime."""
         sanitized_base = self.base_model.replace("/", "_")
-        return f"s3://{self.bucket}/{self.checkpoint_s3_prefix}/{sanitized_base}/pipeline-{RUN_ID}"
+        # In-place reuse evaluates the reused checkpoint where it already
+        # lives: no per-attempt 12.84 GiB copy, no S4 headroom spent.
+        source = (
+            self.reuse_checkpoint_run_id
+            if self.reuse_checkpoint_run_id and self.reuse_checkpoint_in_place
+            else RUN_ID
+        )
+        return f"s3://{self.bucket}/{self.checkpoint_s3_prefix}/{sanitized_base}/pipeline-{source}"
 
 
 def _s4_env(task: dsl.PipelineTask, bucket: str) -> None:
@@ -268,6 +315,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
                     if config.reuse_checkpoint_run_id
                     else []
                 ),
+                *(["--reuse-in-place"] if config.reuse_checkpoint_in_place else []),
             ],
         )
 
@@ -305,6 +353,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             # Stable dev tag is re-pushed on rebuilds; without Always a node
             # that cached the older build runs stale code.
             set_image_pull_policy(sdg_task, "Always")
+            tolerate_gpu_pool(sdg_task)
             sdg_task.set_env_variable("VLLM_API_BASE", config.teacher_url)
             sdg_task.set_env_variable("TEACHER_MODEL", config.teacher_model)
             if config.teacher_key_secret:
@@ -345,6 +394,7 @@ def build_fine_tuning_pipeline(config: PipelineConfig):
             )
             train_task.set_caching_options(False)
             set_image_pull_policy(train_task, "Always")
+            tolerate_gpu_pool(train_task)
             set_timeout(train_task, config.step_timeouts.train)
             train_task.after(sdg_task)
             if config.reuse_checkpoint_run_id:

@@ -217,6 +217,7 @@ def test_reuse_requires_verified_weights_and_matching_dataset(tmp_path, dataset_
     s3._put(bucket, "retry.jsonl", b"teacher rows" if dataset_matches else b"other rows")
     args = SimpleNamespace(
         reuse_checkpoint_run_id=source,
+        reuse_in_place=False,
         run_id=run,
         base_model=base,
         base_revision=revision,
@@ -235,6 +236,48 @@ def test_reuse_requires_verified_weights_and_matching_dataset(tmp_path, dataset_
         with pytest.raises(ModelSyncError, match="different dataset"):
             reuse_checkpoint(s3, args)
         assert not s3.list_objects_v2(Bucket=bucket, Prefix=destination)["Contents"]
+
+
+def test_reuse_in_place_returns_the_source_prefix_without_copying(tmp_path):
+    source = "00000000-0000-4000-8000-000000000001"
+    run = "00000000-0000-4000-8000-000000000002"
+    bucket = "noka-artifacts"
+    base = "org/student"
+    revision = "a" * 40
+    root = "checkpoints/org_student"
+    (tmp_path / "train_metadata.json").write_text(
+        json.dumps(
+            {
+                "base_model": base,
+                "base_revision": revision,
+                "train_data_path": f"s3://{bucket}/retry.jsonl",
+            }
+        )
+    )
+    (tmp_path / "model.safetensors").write_bytes(b"weights")
+    write_manifest(tmp_path)
+    s3 = FakeS3Client()
+    for file in tmp_path.iterdir():
+        s3._put(bucket, f"{root}/pipeline-{source}/{file.name}", file.read_bytes())
+    s3._put(bucket, f"{root}/pipeline-{source}/_complete", b"")
+    s3._put(bucket, "retry.jsonl", b"teacher rows")
+    args = SimpleNamespace(
+        reuse_checkpoint_run_id=source,
+        reuse_in_place=True,
+        run_id=run,
+        base_model=base,
+        base_revision=revision,
+        bucket=bucket,
+        checkpoint_s3_prefix="checkpoints",
+        train_data_s3_key="retry.jsonl",
+        resume_from_checkpoint="",
+    )
+    destination = f"{root}/pipeline-{run}"
+
+    assert reuse_checkpoint(s3, args) == f"s3://{bucket}/{root}/pipeline-{source}"
+    # Nothing was copied and no completion marker was written.
+    assert s3.put_calls == []
+    assert not s3.list_objects_v2(Bucket=bucket, Prefix=destination).get("Contents")
 
 
 def test_cli_prints_checkpoint_uri_and_exits_zero(monkeypatch, capsys):

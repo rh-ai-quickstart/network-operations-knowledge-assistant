@@ -35,10 +35,12 @@ match the default serving shape.
 import argparse
 import copy
 import math
+import re
 import sys
 from pathlib import Path
 
 import yaml
+from common.evaluation_policy import RAGAS_METRICS
 from kfp.compiler import Compiler
 from kfp.compiler.compiler_utils import KubernetesManifestOptions
 
@@ -246,6 +248,7 @@ def _eval_profile(values: dict, pipelines: dict) -> dict:
         "retrieval_probe_query": rag.get("retrievalProbeQuery", ""),
         "bff_max_output_tokens": bff.get("promotedMaxOutputTokens", 16384),
         "bff_model_timeout_seconds": bff.get("modelTimeoutSeconds", "900"),
+        "bff_max_tool_calls": bff.get("maxFileSearchCalls", "1"),
     }
 
 
@@ -333,9 +336,13 @@ def config_from_values(values: dict) -> PipelineConfig:
         base_revision=values["osft"].get("baseRevision", ""),
         parent_checkpoint=values["osft"].get("resumeFromCheckpoint", ""),
         reuse_checkpoint_run_id=values["osft"].get("reuseCheckpointRunId", ""),
+        reuse_checkpoint_in_place=values["osft"].get("reuseCheckpointInPlace", False),
         judge_revision=judge.get("revision", ""),
         judge_key_secret=judge.get("secretName") or judge.get("keySecret", ""),
         ragas_max_workers=(pipelines_values.get("ragasJudge") or {}).get("maxWorkers", 2),
+        ragas_strictness=(pipelines_values.get("ragasJudge") or {}).get("strictness", 3),
+        ragas_min_coverage=_ragas_min_coverage(pipelines_values),
+        ragas_metrics=_ragas_metrics(pipelines_values),
         eval_quality_profile=pipelines_values.get("evalQualityProfile", "strict"),
         embedding_url=embedding.get("url", ""),
         embedding_revision=embedding.get("revision", ""),
@@ -347,7 +354,61 @@ def config_from_values(values: dict) -> PipelineConfig:
         vector_store_name=values["bff"].get("ogxVectorStoreName", "noc-corpus"),
         eval_resources=values["evals"]["job"].get("resources"),
         registry_required=registry_required,
+        reuse_collections_run_id=_reuse_collections_run_id(pipelines_values),
+        artifact_base_path=pipelines_values.get("artifactBasePath") or "pipelines",
     )
+
+
+def _ragas_min_coverage(pipelines_values: dict) -> float:
+    """``pipelines.ragasJudge.minCoverage``: minimum share of answerable
+    fixtures each RAGAS metric must have scored for the gate to accept
+    it (default 1.0 = full evidence, the historical behavior). Lowering
+    it is an explicit per-deployment acceptance of partial evidence
+    against a capacity-limited judge — fail loudly at compile if the
+    value is not a real fraction in (0, 1]."""
+    value = (pipelines_values.get("ragasJudge") or {}).get("minCoverage", 1.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 1:
+        raise SystemExit(
+            f"pipelines.ragasJudge.minCoverage must be a fraction in (0, 1], got {value!r}"
+        )
+    return float(value)
+
+
+def _ragas_metrics(pipelines_values: dict) -> tuple[str, ...]:
+    """``pipelines.ragasJudge.metrics``: the RAGAS metric set this
+    deployment scores (empty or omitted = every supported metric, the
+    default). The scorer freezes the set into inputs.json at preflight
+    and the gate accepts evidence for exactly these metrics — dropping
+    one is an explicit, auditable acceptance that the judge endpoint
+    cannot produce it. Fail loudly at compile on names outside the
+    supported set or duplicates."""
+    names = (pipelines_values.get("ragasJudge") or {}).get("metrics")
+    if names is None or names == []:
+        return RAGAS_METRICS
+    if (
+        not isinstance(names, list)
+        or set(names) - set(RAGAS_METRICS)
+        or len(set(names)) != len(names)
+    ):
+        raise SystemExit(
+            f"pipelines.ragasJudge.metrics must be a subset of: {', '.join(RAGAS_METRICS)}"
+        )
+    return tuple(name for name in RAGAS_METRICS if name in set(names))
+
+
+def _reuse_collections_run_id(pipelines_values: dict) -> str:
+    """``pipelines.evalReuseCollectionsRunId``: reuse another run's three
+    comparison collections instead of re-serving both models on GPU.
+
+    Empty (unset) is the default. A set value must be a canonical lowercase
+    run UUID — fail loudly at compile, not three hours into a run whose
+    collector then cannot find the artifacts."""
+    value = pipelines_values.get("evalReuseCollectionsRunId") or ""
+    if value and not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
+        raise SystemExit(
+            f"pipelines.evalReuseCollectionsRunId must be a lowercase run UUID or empty, got {value!r}"
+        )
+    return value
 
 
 def pipeline_parameters(values: dict) -> dict:

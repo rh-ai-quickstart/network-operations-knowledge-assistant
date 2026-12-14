@@ -40,6 +40,13 @@ def reuse_checkpoint(client, args) -> str:
     destination_uri = f"s3://{args.bucket}/{destination}"
     digest, files = verified_manifest(client, source_uri)
     _require_matching_training(client, source_uri, files, args)
+    if args.reuse_in_place:
+        # Evaluate the reused checkpoint where it already lives: no
+        # 12.84 GiB copy per retry attempt, no S4 headroom spent. The
+        # checkpoint-run binding for downstream verification is the
+        # origin run, not this evaluation-only run.
+        verify_objects(client, args.bucket, source, files)
+        return source_uri
     marker = f"{destination}/{COMPLETE_MARKER}"
     complete = marker in _list_keys_bounded(client, args.bucket, destination)
     if not complete:

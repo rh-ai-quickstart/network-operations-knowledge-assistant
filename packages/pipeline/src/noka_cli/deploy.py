@@ -500,12 +500,19 @@ class Orchestrator:
         if stop != "succeeded":
             raise RunFailed(_failure_message(pipeline, run_id, stop))
         try:
+            osft_values = self.config.values.get("osft") or {}
+            checkpoint_run_id = (
+                osft_values.get("reuseCheckpointRunId")
+                if osft_values.get("reuseCheckpointInPlace")
+                else None
+            )
             uri, sha = _promotion(
                 pipeline,
                 storage,
                 run_id,
                 self.config.values["serving"]["modelId"],
                 rubric=RUBRICS[self.config.values["pipelines"].get("evalQualityProfile", "strict")],
+                checkpoint_run_id=checkpoint_run_id,
             )
         except (UpError, PipelineError, BotoCoreError, ClientError) as error:
             raise RunFailed(
@@ -766,14 +773,29 @@ def _failure_message(pipeline: Pipeline, run_id: str, state: str) -> str:
 
 
 def _promotion(
-    pipeline: Pipeline, storage: Storage, run_id: str, model: str, *, rubric: str = STRICT_RUBRIC
+    pipeline: Pipeline,
+    storage: Storage,
+    run_id: str,
+    model: str,
+    *,
+    rubric: str = STRICT_RUBRIC,
+    checkpoint_run_id: str | None = None,
 ) -> tuple[str, str]:
     receipt = pipeline.read_record(run_id, "promotion.json")
     gate_bytes = pipeline.read_record_bytes(run_id, "gate.json")
     if not receipt or not gate_bytes:
         raise UpError(f"KFP run {run_id} did not publish its promotion evidence.")
     gate = parse_record(run_id, gate_bytes)
-    return _validate_promotion(storage, run_id, model, receipt, gate, gate_bytes, rubric=rubric)
+    return _validate_promotion(
+        storage,
+        run_id,
+        model,
+        receipt,
+        gate,
+        gate_bytes,
+        rubric=rubric,
+        checkpoint_run_id=checkpoint_run_id,
+    )
 
 
 def _validate_promotion(
@@ -785,6 +807,7 @@ def _validate_promotion(
     gate_bytes: bytes,
     *,
     rubric: str = STRICT_RUBRIC,
+    checkpoint_run_id: str | None = None,
 ) -> tuple[str, str]:
     registry = receipt.get("registry") or {}
     uri = receipt.get("promoted_checkpoint_uri")
@@ -805,7 +828,10 @@ def _validate_promotion(
         and uri
     ):
         raise UpError(f"KFP run {run_id} published ineligible or inconsistent promotion evidence.")
-    if storage.check_checkpoint(uri, model) != f"pipeline-{run_id}":
+    # The raw checkpoint belongs to the run itself, or — with in-place
+    # reuse — to the declared origin run the whole run evaluated.
+    checkpoint_owner = checkpoint_run_id or run_id
+    if storage.check_checkpoint(uri, model) != f"pipeline-{checkpoint_owner}":
         raise UpError("Promotion URI is not bound to the submitted run.")
     _check_staged_manifest(storage, uri, candidate)
     return uri, candidate

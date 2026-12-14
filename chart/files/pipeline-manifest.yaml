@@ -958,6 +958,10 @@ spec:
             - openai/gpt-oss-20b
             - --base-revision
             - ''
+            - --collection-reuse-run-id
+            - ''
+            - --checkpoint-run-id
+            - $(NOKA_PIPELINE_RUN_ID)
             - --dataset-s3-key
             - '{{$.inputs.parameters[''dataset_s3_key'']}}'
             - --evaluate-reused-dataset
@@ -980,7 +984,7 @@ spec:
               "database_resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
               "limits": {"cpu": "1", "memory": "2Gi"}}, "ogx_storage": "", "database_storage":
               "", "retrieval_probe_query": "", "bff_max_output_tokens": 16384, "bff_model_timeout_seconds":
-              "900"}'
+              "900", "bff_max_tool_calls": "1"}'
             - --output
             - '{{$.outputs.artifacts[''inputs''].path}}'
             - --evaluate-output
@@ -1001,6 +1005,10 @@ spec:
             - name: EVAL_JUDGE_REVISION
             - name: EVAL_QUALITY_PROFILE
               value: strict
+            - name: EVAL_RAGAS_MIN_COVERAGE
+              value: '1.0'
+            - name: EVAL_RAGAS_METRICS
+              value: faithfulness,answer_relevancy,context_precision,context_recall
             - name: EVAL_EMBEDDING_API_URL
             - name: EVAL_EMBEDDING_MODEL
               value: sentence-transformers/farbodtavakkoli/OTel-Embedding-109M
@@ -1038,12 +1046,18 @@ spec:
             - name: EVAL_JUDGE_REVISION
             - name: EVAL_QUALITY_PROFILE
               value: strict
+            - name: EVAL_RAGAS_MIN_COVERAGE
+              value: '1.0'
+            - name: EVAL_RAGAS_METRICS
+              value: faithfulness,answer_relevancy,context_precision,context_recall
             - name: EVAL_EMBEDDING_API_URL
             - name: EVAL_EMBEDDING_MODEL
               value: sentence-transformers/farbodtavakkoli/OTel-Embedding-109M
             - name: EVAL_EMBEDDING_REVISION
             - name: EVAL_RAGAS_MAX_WORKERS
               value: '2'
+            - name: EVAL_RAGAS_STRICTNESS
+              value: '3'
             image: quay.io/rh-ai-quickstart/noka-evals:0.1.0
             resources:
               cpuLimit: 2.0
@@ -1139,7 +1153,7 @@ spec:
               "database_resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
               "limits": {"cpu": "1", "memory": "2Gi"}}, "ogx_storage": "", "database_storage":
               "", "retrieval_probe_query": "", "bff_max_output_tokens": 16384, "bff_model_timeout_seconds":
-              "900"}'
+              "900", "bff_max_tool_calls": "1"}'
             - --vector-store-name
             - noc-corpus
             - --wait-seconds
@@ -1203,7 +1217,7 @@ spec:
               "database_resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
               "limits": {"cpu": "1", "memory": "2Gi"}}, "ogx_storage": "", "database_storage":
               "", "retrieval_probe_query": "", "bff_max_output_tokens": 16384, "bff_model_timeout_seconds":
-              "900"}'
+              "900", "bff_max_tool_calls": "1"}'
             - --vector-store-name
             - noc-corpus
             - --wait-seconds
@@ -1227,6 +1241,8 @@ spec:
             args:
             - --require-comparison
             - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --checkpoint-run-id
             - $(NOKA_PIPELINE_RUN_ID)
             - --checkpoint-s3-uri
             - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)
@@ -1311,7 +1327,7 @@ spec:
               "database_resources": {"requests": {"cpu": "250m", "memory": "512Mi"},
               "limits": {"cpu": "1", "memory": "2Gi"}}, "ogx_storage": "", "database_storage":
               "", "retrieval_probe_query": "", "bff_max_output_tokens": 16384, "bff_model_timeout_seconds":
-              "900"}'
+              "900", "bff_max_tool_calls": "1"}'
             - --vector-store-name
             - noc-corpus
             - --wait-seconds
@@ -1372,6 +1388,8 @@ spec:
           container:
             args:
             - --run-id
+            - $(NOKA_PIPELINE_RUN_ID)
+            - --checkpoint-run-id
             - $(NOKA_PIPELINE_RUN_ID)
             - --uri
             - s3://noka-artifacts/checkpoints/openai_gpt-oss-20b/pipeline-$(NOKA_PIPELINE_RUN_ID)
@@ -1487,49 +1505,77 @@ spec:
         deploymentSpec:
           executors:
             exec-eval-collect:
-              activeDeadlineSeconds: '14400'
+              activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-collect-2:
-              activeDeadlineSeconds: '14400'
+              activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-collect-3:
-              activeDeadlineSeconds: '14400'
+              activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-endpoints-down:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-endpoints-down-2:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-endpoints-down-3:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-endpoints-down-4:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-gate:
-              activeDeadlineSeconds: '14400'
+              activeDeadlineSeconds: '21600'
               configMapAsVolume:
               - configMapName: noka-pipeline-service-ca
                 configMapNameParameter:
@@ -1552,14 +1598,22 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-preflight:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-eval-score:
-              activeDeadlineSeconds: '14400'
+              activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
@@ -1567,12 +1621,20 @@ spec:
               podMetadata:
                 labels:
                   noka-eval-role: score
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-osft-train:
               activeDeadlineSeconds: '43200'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-predictor-up:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
@@ -1590,6 +1652,10 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-predictor-up-2:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
@@ -1607,6 +1673,10 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-promote:
               activeDeadlineSeconds: '1800'
               configMapAsVolume:
@@ -1631,6 +1701,10 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-rag-up:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
@@ -1648,12 +1722,20 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-reject-candidate:
-              activeDeadlineSeconds: '14400'
+              activeDeadlineSeconds: '21600'
               fieldPathAsEnv:
               - fieldPath: metadata.labels['pipeline/runid']
                 name: NOKA_PIPELINE_RUN_ID
               imagePullPolicy: Always
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-sdg:
               activeDeadlineSeconds: '14400'
               fieldPathAsEnv:
@@ -1671,6 +1753,10 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists
             exec-verify-candidate:
               activeDeadlineSeconds: '7200'
               fieldPathAsEnv:
@@ -1688,3 +1774,7 @@ spec:
                 secretNameParameter:
                   runtimeValue:
                     constant: s4-credentials
+              tolerations:
+              - effect: NoSchedule
+                key: g6e-gpu
+                operator: Exists

@@ -71,8 +71,12 @@
        release-prefixed names when global.prefixedServiceNames is set. */}}
 {{- $modeArg := "--kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE" }}
 {{- $modeLine := printf "(?m)^ *- %s\\n" $modeArg }}
-{{- if not (regexMatch $modeLine $manifest) }}
-{{- fail "chart/files/pipeline-manifest.yaml lacks the KServe deployment mode argument — re-run make pipelines-compile" }}
+{{- /* Collection-reuse manifests (pipelines.evalReuseCollectionsRunId) compile
+       without any serving components, so no step carries the KServe mode
+       argument; their collect steps carry --reuse-prior instead. */}}
+{{- $reuseArg := "--reuse-prior" }}
+{{- if and (not (regexMatch $modeLine $manifest)) (not (regexMatch $reuseArg $manifest)) }}
+{{- fail "chart/files/pipeline-manifest.yaml lacks the KServe deployment mode argument (or is not a valid collection-reuse manifest) — re-run make pipelines-compile" }}
 {{- end }}
 {{- $mode := include "noka.kserveDeploymentMode" . }}
 {{- $rendered := $manifest | replace "NAMESPACE" .Release.Namespace }}

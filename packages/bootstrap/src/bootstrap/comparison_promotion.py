@@ -42,8 +42,15 @@ ABSOLUTE_CHECKS = {
 REQUIRED_CHECKS = BASELINE_CHECKS | ABSOLUTE_CHECKS
 
 
-def validate_comparison(report, candidate, run_id: str, uri: str, base_model: str) -> str:
-    if str(UUID(run_id)) != run_id or uri.rsplit("/", 1)[-1] != f"pipeline-{run_id}":
+def validate_comparison(
+    report, candidate, run_id: str, uri: str, base_model: str, checkpoint_run_id: str | None = None
+) -> str:
+    # The checkpoint prefix normally belongs to this run; with in-place
+    # reuse it belongs to the declared origin run instead.
+    owner = checkpoint_run_id or run_id
+    if str(UUID(run_id)) != run_id or str(UUID(owner)) != owner:
+        raise CheckpointGateError("run ids must be lowercase, hyphenated UUIDs")
+    if uri.rsplit("/", 1)[-1] != f"pipeline-{owner}":
         raise CheckpointGateError("checkpoint URI must belong to the exact run")
     bucket, prefix = parse_s3_uri(uri)
     if not bucket or prefix.rpartition("/")[0].rsplit("/", 1)[-1] != base_model.replace("/", "_"):
@@ -118,7 +125,9 @@ def promote_comparison(args) -> str:
     report = json.loads(gate_bytes)
     candidate = json.loads(Path(args.candidate).read_bytes())
     uri = args.checkpoint_s3_uri
-    digest = validate_comparison(report, candidate, args.run_id, uri, args.base_model)
+    digest = validate_comparison(
+        report, candidate, args.run_id, uri, args.base_model, args.checkpoint_run_id
+    )
     if args.registry_required and not all(
         os.environ.get(name) for name in ("MLFLOW_TRACKING_URI", "MLFLOW_WORKSPACE")
     ):

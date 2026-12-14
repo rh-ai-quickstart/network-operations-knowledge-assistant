@@ -368,7 +368,14 @@ def _probe_evidence(lines, request_id: str, deadline: float) -> bool:
                 status,
                 dependencies,
             )
-            return evidence and matched and status == dependencies == "ok"
+            # A policy_refusal with retrieval evidence still proves the stack
+            # ready: the probe verifies retrieval plumbing, not the model's
+            # willingness to answer — quality is the gate's business. The
+            # tuned candidate can deterministically refuse the BGP-dampening
+            # probe family, which otherwise wedges rag-up until timeout.
+            return (
+                evidence and matched and dependencies == "ok" and status in {"ok", "policy_refusal"}
+            )
     return False
 
 
