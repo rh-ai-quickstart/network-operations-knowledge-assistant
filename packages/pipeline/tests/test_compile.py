@@ -41,7 +41,7 @@ def minimal_values(**overrides) -> dict:
         "bff": {"image": "noka-bff", "ogxVectorStoreName": "noc-corpus"},
         "evals": {"job": {"image": "noka-evals", "experimentName": "noka-evals"}},
         "embedding": {"modelId": "org/test-embed"},
-        "pipelines": {"evalVllmImage": "vllm/vllm-openai:v0.34.0"},
+        "pipelines": {"evalVllmImage": "vllm/vllm-openai:v0.35.0"},
         "osft": {
             "image": "noka-osft-trainer",
             "baseModel": "openai/gpt-oss-20b",
@@ -104,7 +104,7 @@ def test_config_from_real_chart_values(values):
 
     assert config.images.bootstrap == "quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0"
     assert config.images.trainer == "quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0"
-    assert config.images.vllm == "vllm/vllm-openai:v0.34.0"
+    assert config.images.vllm == "vllm/vllm-openai:v0.35.0"
     assert config.base_model == "openai/gpt-oss-20b"
     assert config.bucket == "noka-artifacts"
     # The model-cache PVC download-dir does not apply (emptyDir, no PVC).

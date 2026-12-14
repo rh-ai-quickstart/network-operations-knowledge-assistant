@@ -318,7 +318,7 @@ pipelines:
   enabled: false
   # -- Separate from the teacher: tuned checkpoints need the newer
   # Transformers tokenizer serialization.
-  evalVllmImage: vllm/vllm-openai:v0.34.0
+  evalVllmImage: vllm/vllm-openai:v0.35.0
   # -- Teacher completions per prompt for smoke runs; 0 = the counts
   # defined by each SDG flow.
   sdgMaxCompletionsPerPrompt: 0
@@ -695,7 +695,7 @@ ogx-ai:
   enabled: true
   image:
     repository: quay.io/opendatahub/odh-ogx-core
-    tag: rhoai-v3.5-ea1-latest
+    tag: rhoai-v3.6-latest
   pgvector:
     enabled: true
   route:

@@ -998,7 +998,7 @@ spec:
               value: '{"bootstrap": "quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0",
                 "evals": "quay.io/rh-ai-quickstart/noka-evals:0.1.0", "bff": "quay.io/rh-ai-quickstart/noka-bff:0.1.0",
                 "trainer": "quay.io/rh-ai-quickstart/noka-osft-trainer:0.1.0", "vllm":
-                "vllm/vllm-openai:v0.34.0", "ogx_image": "", "database_image": ""}'
+                "vllm/vllm-openai:v0.35.0", "ogx_image": "", "database_image": ""}'
             - name: EVAL_MCQ_REVISION
             - name: EVAL_JUDGE_URL
             - name: EVAL_JUDGE_MODEL
@@ -1124,7 +1124,7 @@ spec:
             - --bootstrap-image
             - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
             - --vllm-image
-            - vllm/vllm-openai:v0.34.0
+            - vllm/vllm-openai:v0.35.0
             - --bff-image
             - quay.io/rh-ai-quickstart/noka-bff:0.1.0
             - --bucket
@@ -1188,7 +1188,7 @@ spec:
             - --bootstrap-image
             - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
             - --vllm-image
-            - vllm/vllm-openai:v0.34.0
+            - vllm/vllm-openai:v0.35.0
             - --bff-image
             - quay.io/rh-ai-quickstart/noka-bff:0.1.0
             - --bucket
@@ -1298,7 +1298,7 @@ spec:
             - --bootstrap-image
             - quay.io/rh-ai-quickstart/noka-bootstrap:0.1.0
             - --vllm-image
-            - vllm/vllm-openai:v0.34.0
+            - vllm/vllm-openai:v0.35.0
             - --bff-image
             - quay.io/rh-ai-quickstart/noka-bff:0.1.0
             - --bucket
