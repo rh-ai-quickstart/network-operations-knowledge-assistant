@@ -116,32 +116,3 @@ def test_adopt_orphans_refuses_to_steal_from_another_release():
 
     with pytest.raises(UpError, match="belongs to Helm release other"):
         adopt_orphans(cluster, "noka", [_manifest("shared")])
-
-
-def _release(cluster, tmp_path):
-    from pathlib import Path
-
-    from noka_cli.release import Release
-
-    root = Path(__file__).resolve().parents[3]
-    return Release(cluster, "noka", root, tmp_path)
-
-
-def test_keep_bucket_storage_annotates_the_s4_data_pvc(tmp_path):
-    cluster = Mock()
-    release = _release(cluster, tmp_path)
-    release._keep_bucket_storage({"aws-compatible-storage": {"fullnameOverride": "s4"}})
-    cluster.oc.assert_called_once_with(
-        "annotate", "pvc", "s4-data", "helm.sh/resource-policy=keep", "--overwrite"
-    )
-
-
-def test_keep_bucket_storage_honors_existing_claim(tmp_path):
-    cluster = Mock()
-    release = _release(cluster, tmp_path)
-    release._keep_bucket_storage(
-        {"aws-compatible-storage": {"storage": {"data": {"existingClaim": "my-pvc"}}}}
-    )
-    cluster.oc.assert_called_once_with(
-        "annotate", "pvc", "my-pvc", "helm.sh/resource-policy=keep", "--overwrite"
-    )

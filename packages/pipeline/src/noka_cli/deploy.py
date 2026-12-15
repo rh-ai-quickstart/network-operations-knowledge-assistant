@@ -588,6 +588,10 @@ class Orchestrator:
         state.save(
             verified_checkpoint="",
             verified_manifest_sha256="",
+            # The training digest must go with it: a surviving digest makes
+            # _reconcile_training treat the training as still verified and
+            # hand an empty checkpoint to activation.
+            verified_training_digest="",
             training_serving_checkpoint="",
             pending_checkpoint="",
             pending_manifest_sha256="",
@@ -1030,6 +1034,7 @@ def _verified_revision(status: dict, state: ReleaseState) -> int:
         verified_revision=0,
         verified_checkpoint="",
         verified_manifest_sha256="",
+        verified_training_digest="",
         verified_phase="",
         verified_release="",
     )

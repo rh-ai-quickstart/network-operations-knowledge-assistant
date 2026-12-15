@@ -748,9 +748,9 @@ def configure_gate(values: dict, env: dict[str, str], namespace: str) -> bool:
     # instance and register the provider, so a fresh cluster needs no
     # manual Eval Hub setup.
     create = boolean(env, "EVAL_HUB_CREATE", False)
-    if not url and not create:
+    if not url and not provider and not create:
         return False
-    if bool(url) != bool(provider) and not create:
+    if bool(url) != bool(provider):
         raise ValueError("Supply EVAL_HUB_URL and EVAL_HUB_PROVIDER_ID together")
     if url and not url.startswith("https://"):
         raise ValueError("EVAL_HUB_URL must use HTTPS")

@@ -7,6 +7,7 @@ digest-pinned noka-evals image as the `telecom-qa` benchmark provider.
 """
 
 import time
+from pathlib import Path
 
 from common.telecom_gate import PROVIDER_NAME, provider_definition
 
@@ -50,7 +51,9 @@ def _wait_for_ready(cluster: Cluster) -> str:
     )
 
 
-def _register_provider(cluster: Cluster, url: str, image: str, tenant: str) -> str:
+def _register_provider(
+    cluster: Cluster, url: str, image: str, tenant: str, ca_file: Path | None = None
+) -> str:
     """Upsert the NOKA provider against the instance's REST API."""
     try:
         import httpx
@@ -60,6 +63,10 @@ def _register_provider(cluster: Cluster, url: str, image: str, tenant: str) -> s
         raise UpError("Register the provider with a digest-pinned noka-evals image.")
     token = cluster.oc("whoami", "-t").strip()
     headers = {"Authorization": f"Bearer {token}", "X-Tenant": tenant}
+    # A route signed by a private CA fails verification without the trust
+    # file; httpx surfaces that as a TransportError, which the retry loop
+    # below would spin on for the full timeout.
+    verify: bool | str = str(ca_file) if ca_file else True
     # A freshly created instance can answer 503 for a few seconds after
     # the operator reports Ready, while its API warms up: retry 5xx and
     # transport errors, fail fast on anything else.
@@ -67,7 +74,9 @@ def _register_provider(cluster: Cluster, url: str, image: str, tenant: str) -> s
     last_error: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            with httpx.Client(base_url=url, headers=headers, timeout=API_TIMEOUT) as client:
+            with httpx.Client(
+                base_url=url, headers=headers, timeout=API_TIMEOUT, verify=verify
+            ) as client:
                 response = client.get(PROVIDERS_PATH, params={"scope": "tenant"})
                 response.raise_for_status()
                 matches = [
@@ -87,7 +96,11 @@ def _register_provider(cluster: Cluster, url: str, image: str, tenant: str) -> s
                 return response.json()["resource"]["id"]
         except httpx.HTTPStatusError as error:
             if error.response.status_code < 500:
-                raise
+                # main() reports OSError/UpError/PipelineError/ValueError;
+                # a raw httpx error would traceback instead of failing clean.
+                raise UpError(
+                    f"Eval Hub provider registration failed (HTTP {error.response.status_code})."
+                ) from error
             last_error = error
         except httpx.TransportError as error:
             last_error = error
@@ -106,9 +119,11 @@ def ensure_evalhub_url(cluster: Cluster, gate: dict, namespace: str) -> None:
     print(f"Using EVAL_HUB_URL={gate['url']}", flush=True)
 
 
-def register_evalhub_provider(cluster: Cluster, gate: dict, image: str, tenant: str) -> None:
+def register_evalhub_provider(
+    cluster: Cluster, gate: dict, image: str, tenant: str, ca_file: Path | None = None
+) -> None:
     """Resolve the provider ID in place, registering when missing."""
     if gate.get("providerId"):
         return
-    gate["providerId"] = _register_provider(cluster, gate["url"], image, tenant)
+    gate["providerId"] = _register_provider(cluster, gate["url"], image, tenant, ca_file=ca_file)
     print(f"Registered Eval Hub provider {gate['providerId']}", flush=True)

@@ -148,22 +148,18 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             Cluster(namespace, context), experiment, judge
         ),
     )
-    cluster = Cluster(config.namespace, config.context)
     gate = config.values.get("pipelines", {}).get("gate", {})
-    if args.action != "preflight" and gate.get("create"):
-        # Resolve the URL before the pins so the split-gate branch runs;
-        # the provider registration follows once the image is pinned.
-        ensure_evalhub_url(cluster, gate, config.namespace)
-    if config.run_finetune and args.action != "preflight":
-        _resolve_pins(config)
-        if gate.get("create"):
-            register_evalhub_provider(
-                cluster,
-                gate,
-                _pin_image("EVAL_RUNNER_IMAGE", config_from_values(config.values).images.evals),
-                gate.get("namespace") or config.namespace,
-            )
+    # compile and compose are cluster-free: everything below the early
+    # returns needs oc, and the EvalHub steps mutate the live cluster.
     if args.action == "compile":
+        if gate.get("create") and not gate.get("url"):
+            raise UpError(
+                "Split-gate compile needs EVAL_HUB_URL. Run make up with "
+                "EVAL_HUB_CREATE=true once to create the instance, or set "
+                "EVAL_HUB_URL explicitly."
+            )
+        if config.run_finetune:
+            _resolve_pins(config)
         if gate.get("url"):
             for leg, name in (("train", TRAIN_MANIFEST), ("gate", GATE_MANIFEST)):
                 output = args.output.with_name(name)
@@ -176,6 +172,21 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if config.mode == "compose":
         _compose(root, args.env_file, args.action == "up")
         return 0
+    cluster = Cluster(config.namespace, config.context)
+    if args.action == "up" and gate.get("create"):
+        # Resolve the URL before the pins so the split-gate branch runs;
+        # the provider registration follows once the image is pinned.
+        ensure_evalhub_url(cluster, gate, config.namespace)
+    if config.run_finetune and args.action == "up":
+        _resolve_pins(config)
+        if gate.get("create"):
+            register_evalhub_provider(
+                cluster,
+                gate,
+                _pin_image("EVAL_RUNNER_IMAGE", config_from_values(config.values).images.evals),
+                gate.get("namespace") or config.namespace,
+                ca_file=config.kfp_ca_file,
+            )
     if args.action == "preflight":
         return _preflight(config, cluster, root)
     with TemporaryDirectory(prefix="noka-up-") as workdir:

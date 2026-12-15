@@ -50,6 +50,31 @@ def test_create_mode_still_requires_matching_url_and_provider(tmp_path):
         resolve(ROOT, env_file)
 
 
+def test_a_provider_without_a_url_is_rejected_instead_of_disabling_the_gate(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "EVAL_HUB_PROVIDER_ID=provider-id\n"
+        "SERVING_DEVICE=gpu\nRUN_FINETUNE_PIPELINE=true\n"
+        "TEACHER_API_URL=https://teacher.example.test/v1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="EVAL_HUB_PROVIDER_ID"):
+        resolve(ROOT, env_file)
+
+
+def test_create_mode_rejects_a_url_without_a_provider(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "EVAL_HUB_URL=" + URL + "\n"
+        "EVAL_HUB_CREATE=true\n"
+        "SERVING_DEVICE=gpu\nRUN_FINETUNE_PIPELINE=true\n"
+        "TEACHER_API_URL=https://teacher.example.test/v1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="EVAL_HUB_PROVIDER_ID"):
+        resolve(ROOT, env_file)
+
+
 def test_ensure_evalhub_url_applies_the_manifest_and_reads_the_route():
     cluster = _cluster()
     cluster.get.side_effect = [
@@ -132,6 +157,52 @@ def test_register_provider_sends_the_tenant_header():
     assert provider_id == "new-id"
     assert captured["headers"]["X-Tenant"] == "noka-ofridman"
     assert captured["base_url"] == URL
+    assert captured["verify"] is True
     client.post.assert_called_once_with(
         "/api/v1/evaluations/providers", json=provider_definition(IMAGE)
     )
+
+
+def test_register_provider_verifies_with_the_supplied_ca(tmp_path):
+    cluster = _cluster()
+    cluster.oc.return_value = "token\n"
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.get.return_value.json.return_value = {"items": []}
+    client.post.return_value.json.return_value = {"resource": {"id": "new-id"}}
+    import httpx
+
+    captured = {}
+
+    def fake_client(**kwargs):
+        captured.update(kwargs)
+        return client
+
+    ca_file = tmp_path / "ca.crt"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(httpx, "Client", fake_client)
+        provider_id = _register_provider(cluster, URL, IMAGE, "noka-ofridman", ca_file=ca_file)
+    assert provider_id == "new-id"
+    assert captured["verify"] == str(ca_file)
+
+
+def test_register_provider_fails_fast_on_a_client_error():
+    cluster = _cluster()
+    cluster.oc.return_value = "token\n"
+    client = MagicMock()
+    client.__enter__.return_value = client
+    import httpx
+
+    failed = httpx.Response(404, request=httpx.Request("GET", URL))
+    client.get.return_value = Mock(
+        raise_for_status=Mock(
+            side_effect=httpx.HTTPStatusError(
+                "Client Error", request=failed.request, response=failed
+            )
+        )
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(httpx, "Client", lambda **kwargs: client)
+        with pytest.raises(UpError, match="HTTP 404"):
+            _register_provider(cluster, URL, IMAGE, "noka-ofridman")
+    client.post.assert_not_called()

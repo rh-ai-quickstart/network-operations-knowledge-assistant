@@ -275,7 +275,7 @@ To remove the deployment:
    make undeploy NAMESPACE=<your-namespace>
    ```
 
-2. Helm keeps the model cache. Uninstall can delete the Helm-managed `s4-data` and `ogx-ai-data` claims. Back up any application data you need before uninstalling. Deleting the project also removes its remaining claims and other namespaced resources.
+2. Helm keeps the model cache and the `s4-data` bucket claim (the chart renders both with `helm.sh/resource-policy: keep`), so the frozen dataset, model mirrors, and promoted checkpoints survive a reinstall. Uninstall can still delete the Helm-managed `ogx-ai-data` claim — back up any application data you need before uninstalling. Deleting the project also removes its remaining claims and other namespaced resources.
 
 ## Repository structure
 

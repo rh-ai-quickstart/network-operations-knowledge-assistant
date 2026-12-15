@@ -1,0 +1,33 @@
+{{- $s4 := index .Values "aws-compatible-storage" }}
+{{- $data := index $s4 "storage" "data" }}
+{{- /* The S4 data claim. The aws-compatible-storage subchart has no
+       per-PVC annotation hook (commonAnnotations would keep every
+       workload on uninstall), and annotating the live object after
+       install does not survive helm uninstall — Helm decides what to
+       delete from the stored release manifest. Rendering the claim
+       here puts helm.sh/resource-policy=keep in that manifest, keeping
+       the frozen dataset, model mirrors, and promoted checkpoints
+       across undeploy/reinstall. The subchart mounts it via
+       storage.data.existingClaim=s4-data, the same name it would
+       generate for fullnameOverride=s4, so upgrades of existing
+       releases adopt the claim in place. Set existingClaim to a
+       different name to bring your own claim instead. */}}
+{{- if and ($s4.enabled | default false) (eq ($data.existingClaim | default "") "s4-data") }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: s4-data
+  labels:
+    app: {{ .Release.Name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - {{ $data.accessMode | default "ReadWriteOnce" }}
+  {{- with ($data.storageClass | default "") }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $data.size }}
+{{- end }}

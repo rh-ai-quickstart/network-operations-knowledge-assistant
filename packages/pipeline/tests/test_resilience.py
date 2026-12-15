@@ -266,13 +266,19 @@ def test_recreated_release_resets_stale_verified_revision():
     # (now at revision 7) never had, and rolling back to it fails with
     # "release has no 37 version".
     release_state, recording = _state_with(
-        {"verified_revision": 37, "verified_checkpoint": "s3://old", "verified_phase": "abc"}
+        {
+            "verified_revision": 37,
+            "verified_checkpoint": "s3://old",
+            "verified_phase": "abc",
+            "verified_training_digest": "training",
+        }
     )
     status = {"version": 7, "info": {"first_deployed": "2026-12-14 16:45:25 +0200"}}
     assert deploy._verified_revision(status, release_state) == 0
     saved = json.loads(recording.applied[0][0]["data"]["state.json"])
     assert saved["verified_revision"] == 0
     assert saved["verified_checkpoint"] == ""
+    assert saved["verified_training_digest"] == ""
     assert saved["verified_phase"] == ""
 
 

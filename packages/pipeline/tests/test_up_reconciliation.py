@@ -217,6 +217,18 @@ def test_changed_s4_inputs_invalidate_verified_training(tmp_path, changed):
     controller._train.assert_called_once_with(state, URI, "seed", "config")
 
 
+def test_dropped_checkpoint_invalidates_the_verified_training_digest(tmp_path):
+    # S4 lost the checkpoint, so its digest must go with it: a surviving
+    # digest makes _reconcile_training treat the training as still
+    # verified and hand an empty checkpoint to activation.
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    controller._checkpoint_exists = Mock(return_value=False)
+    state = _state(verified_checkpoint=URI, verified_training_digest="training")
+    assert controller._recorded_checkpoint(state) == ""
+    assert state.values["verified_checkpoint"] == ""
+    assert state.values["verified_training_digest"] == ""
+
+
 def test_submit_pins_s4_inputs_and_active_attempt_resumes_without_rereading(tmp_path):
     config = replace(_gpu_config(tmp_path), dataset_s3_key="uploads/dataset.jsonl")
     controller = deploy.Orchestrator(config, Mock(), Mock(), retry_failed=False)
