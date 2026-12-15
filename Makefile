@@ -45,6 +45,7 @@ OSFT_IMAGES := noka-osft-trainer
 	containers-build-llama-server containers-build-guardrails containers-build-evals \
 	containers-build-osft containers-push-osft push-images build-and-deploy \
 	build-all-images push-all-images build-osft-images push-osft-images \
+	build-push-images-needed \
 	helm-dep helm-lint helm-template helm-install-test test-short-e2e \
 	evals-in-cluster pipelines-compile pipeline-run
 
@@ -205,6 +206,12 @@ push-osft-images:
 		echo ">> push $(REGISTRY)/$$img:$(VERSION)"; \
 		$(CONTAINER_TOOL) push $(PUSH_TLS_ARGS) $(REGISTRY)/$$img:$(VERSION) || exit 1; \
 	done
+
+## build-push-images-needed: exit 0 when the app images need publishing.
+# CI contract (build-and-push.yaml): a nonzero exit skips build, push, and
+# retagging unless the workflow is dispatched with force_build_all=TRUE.
+build-push-images-needed:
+	@bash scripts/ci/image-publish-needed.sh
 
 # ─── Helm validation, CI & pipelines ──────────────────────────────────
 

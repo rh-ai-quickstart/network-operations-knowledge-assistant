@@ -1,6 +1,8 @@
 # Builds the application images via the Makefile CI contract
 # (REGISTRY + VERSION, `make version` / build-all-images / push-all-images)
 # and tags them with the chart appVersion, the commit SHA, and latest/dev.
+# The optional build-push-images-needed Make target skips the six-image job
+# when no app-image path changed in the push range.
 # The osft-trainer image is published by a separate path-filtered job below.
 name: Build and push images
 
@@ -55,6 +57,8 @@ jobs:
         uses: actions/checkout@v5
         with:
           ref: ${{ inputs.target_branch || github.sha }}
+          # Full history: build-push-images-needed diffs the push range.
+          fetch-depth: 0
 
       - name: Check whether image publishing is needed
         id: image-check
