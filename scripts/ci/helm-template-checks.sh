@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Helm chart render & guard checks invoked by `make helm-template`.
-set -euo pipefail
+# pipefail is off: `grep -q` exits at the first hit and SIGPIPEs the
+# writer. With pipefail that write error fails the check even when the
+# pattern is present (full-chart renders are large enough to hit it).
+set -eu
 
 HELM_RELEASE="${HELM_RELEASE:-noka}"
 NAMESPACE="${NAMESPACE:-noka}"
