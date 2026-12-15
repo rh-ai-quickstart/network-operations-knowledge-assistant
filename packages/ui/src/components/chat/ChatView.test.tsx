@@ -113,8 +113,7 @@ describe("ChatView", () => {
     expect(screen.getByText("Backend: ready")).toBeInTheDocument()
 
     // Citations collapse to the source filename; clicking reveals the
-    // retrieved passage (demo-script interaction). The collapsed content
-    // stays mounted but hidden.
+    // retrieved passage. The collapsed content stays mounted but hidden.
     expect(screen.getByText("check the link")).not.toBeVisible()
     await user.click(screen.getByRole("button", { name: "bgp-flap-recovery.md" }))
     await waitFor(() => expect(screen.getByText("check the link")).toBeVisible())

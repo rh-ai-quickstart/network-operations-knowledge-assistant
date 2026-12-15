@@ -43,7 +43,7 @@ User Browser
   → Chat UI (noka-ui, React 19 + PatternFly + nginx proxy)
   → [Optional oauth-proxy sidecar when auth.enabled=true]
   → Chatbot BFF (noka-bff, FastAPI — /api/chat SSE, /api/sessions, /api/status, /ready)
-  → [Optional NeMo Guardrails — fail-closed input & buffered output checks]
+  → [Optional NeMo Guardrails — fail-closed input safety & topic checks; BFF buffers output & citations for in-process PII redaction]
   → OGX (odh-ogx-core, /v1/responses with file_search)
       ├── PostgreSQL + pgvector (semantic retrieval)
       └── Served LLM (GPT-OSS 20B)
@@ -71,8 +71,8 @@ The bundled synthetic runbooks and optional GSMA subsets cover five telecom NOC 
 | Component | Image / Chart | Role |
 |-----------|---------------|------|
 | Chat UI | `noka-ui` (React 19 + TypeScript + Vite + PatternFly) | Chat interface, SSE streaming, inline `file_citation` cards, live **Services** status tab |
-| Chatbot BFF | `noka-bff` (FastAPI) | `/api/chat` proxy, session storage (per-user when OAuth is enabled), guardrails moderation orchestration, graceful degradation |
-| Moderation (optional) | `noka-guardrails` (NeMo Guardrails) | Fail-closed input and buffered output safety/topic checks (`guardrails.enabled`) |
+| Chatbot BFF | `noka-bff` (FastAPI) | `/api/chat` proxy, session storage (per-user when OAuth is enabled), input guardrails orchestration, in-process output/citation PII redaction, graceful degradation |
+| Moderation (optional) | `noka-guardrails` (NeMo Guardrails) | Fail-closed input safety and topic checks (`guardrails.enabled`); chat output and citations are buffered and redacted in-process by `noka-bff` |
 | RAG Orchestration | `odh-ogx-core` (`ogx-ai` subchart) | OpenAI Responses API (`/v1/responses`) with `file_search`, embedding provider, pgvector binding |
 | Vector Store | `pgvector` subchart (PostgreSQL 17 + pgvector) | Stores chunk content, embeddings, and metadata |
 | Object Storage | `aws-compatible-storage` subchart (S4) | S3-compatible store for corpus, SDG datasets, raw and promoted checkpoints |

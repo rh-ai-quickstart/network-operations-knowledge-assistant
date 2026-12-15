@@ -44,7 +44,7 @@ To deploy from your own registry instead of `quay.io/rh-ai-quickstart`, set `IMA
 ```bash
 export IMAGE_TAG=0.1.0
 make containers-build IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_TAG="$IMAGE_TAG"
-make push-all-images REGISTRY="$IMAGE_REGISTRY" VERSION="$IMAGE_TAG"
+make push-images IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_TAG="$IMAGE_TAG"
 ```
 
 This builds and pushes the six application images: `noka-bff`, `noka-ui`, `noka-bootstrap`, `noka-llama-server`, `noka-guardrails`, and `noka-evals`. If you enable OSFT fine-tuning, also build and push the trainer image:
@@ -63,21 +63,24 @@ Because pgvector stores fixed-width vectors, changing embedding models or dimens
 
 For larger embedding models that require a GPU (for example, `farbodtavakkoli/OTel-Embedding-600M` at dimension `1024`), switch to the dedicated vLLM pooling Deployment (`embedding.provider=vllm`):
 
+- **With `make up`:** Set `EMBEDDING_MODE=vllm-pooling-gpu` (default `inline-cpu`), `EMBEDDING_MODEL=farbodtavakkoli/OTel-Embedding-600M` (unprefixed model ID — `make up` writes `EMBEDDING_MODEL` directly to `embedding.modelId`, which the seed Job prefixes automatically with `sentence-transformers/` or `embedding-vllm/`), and `EMBEDDING_DIMENSION=1024` in `.env`.
+- **With `make deploy`:**
+
 ```bash
 make deploy HELM_SET="--set embedding.provider=vllm --set-string embedding.modelId=farbodtavakkoli/OTel-Embedding-600M --set embedding.dimension=1024 --set bff.ogxVectorStoreName=noc-corpus-600m"
 ```
 
 ### NeMo Guardrails (Chat Moderation)
 
-The chart can deploy **NeMo Guardrails** (`noka-guardrails`) as a private CPU workload for fail-closed input and buffered output moderation:
+The chart can deploy **NeMo Guardrails** (`noka-guardrails`) as a private CPU workload for fail-closed **input** safety and topic moderation, paired with in-process **output** redaction in `noka-bff`:
 
 - **Chart default:** `guardrails.enabled=false`.
 - **`make up` GPU profile:** enables Guardrails by default; override with `ENABLE_GUARDRAILS` in `.env`.
 - **`make deploy`:** pass `HELM_SET="--set guardrails.enabled=true"`.
 
 When enabled:
-- The BFF checks user input before forwarding to OGX and buffers the full model reply and citations until output approval.
-- A rejection blocks the response; an unavailable moderator or invalid verdict returns an error without releasing content.
+- `noka-bff` sends user prompts to `noka-guardrails` (`/v1/checks`) before forwarding to OGX; a rejection blocks the request, and an unavailable moderator or invalid verdict fails closed without calling the model.
+- For chat output, `noka-bff` buffers the completed model reply and citations in-process, applies local sensitive-data redaction (`[REDACTED]`), and enforces output size (`128 KiB`) and citation (`32`) limits before streaming to the UI (it does not call `noka-guardrails` on chat answers; only `POST /api/retrieve` moderates retrieved chunks via `noka-guardrails`).
 - Guarded deployments keep the OGX route disabled so browser traffic always flows through the BFF.
 - `make verify-deploy` probes Guardrails health and verifies both benign approval and disallowed-content blocking.
 
@@ -119,11 +122,11 @@ GSMA_3GPP_RELEASE=Rel-19
 # Standalone smoke test (Helm release, UI route, BFF health/ready, chat smoke, Helm test, Guardrails canary)
 make verify-deploy NAMESPACE=<your-namespace>
 
-# Remove the Helm release (retains s4-data and model-cache PVCs via helm.sh/resource-policy: keep)
+# Remove the Helm release (retains s4-data, model-cache, pg-data-pgvector-0, and optional sdg-teacher-cache / embedding-vllm-cache PVCs)
 make undeploy NAMESPACE=<your-namespace>
 ```
 
-Uninstalling removes the release workloads and can delete the Helm-managed `ogx-ai-data` PVC; deleting the OpenShift project removes all remaining claims and namespaced resources.
+Uninstalling removes the release workloads and can delete the Helm-managed `ogx-ai-data` PVC while retaining `s4-data`, `model-cache`, `pg-data-pgvector-0` (StatefulSet `volumeClaimTemplates`), and—when enabled—`sdg-teacher-cache` and `embedding-vllm-cache` (`helm.sh/resource-policy: keep`). Deleting the OpenShift project removes all remaining claims and namespaced resources.
 
 ## Environment Variables Reference
 
@@ -142,14 +145,14 @@ User-facing settings live in `.env` (copy from [`.env.example`](../.env.example)
 | `AUTH_ENABLED` | `false` | Layer `chart/values-auth.yaml` for OpenShift `oauth-proxy` (`make deploy` only; ignored by `make up`) |
 | `HF_TOKEN` | *(empty)* | Optional HuggingFace token applied as the `hf-token` Secret via stdin (only needed for gated models or `GSMA/ot-lite` eval pulls) |
 | `MODEL_URL` / `MODEL_NAME` | *(empty)* | `cpu-dev` GGUF download URL and optional MLflow registry name override |
-| `HELM_SET` | *(empty)* | Additional `--set` / `-f` flags forwarded to Helm |
+| `HELM_SET` | *(empty)* | Additional `--set` / `-f` flags forwarded to Helm (`make deploy` and `make helm-guard-render` only; ignored by `make up`) |
 
 ### BFF & UI
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `VITE_API_BASE_URL` | `http://localhost:8000` | BFF URL for local UI dev; leave empty in-cluster (same-origin `/api`) |
-| `OGX_BASE_URL` | `http://localhost:8321` | OGX orchestrator endpoint (set in-cluster by Helm) |
+| `OGX_BASE_URL` | `http://localhost:8321` (`.env.example`; Python defaults: `http://ogx:8321` in BFF, `http://ogx-ai:8321` in `seed-corpus`) | OGX orchestrator endpoint (set in-cluster by Helm) |
 | `OGX_MODEL` | *(empty locally)* | Served model id registered in OGX (e.g., `noka-llm/openai/gpt-oss-20b`) |
 | `OGX_VECTOR_STORE_NAME` | `noc-corpus` | Vector store name resolved to OGX's id at runtime (`OGX_VECTOR_STORE_ID` overrides) |
 | `OGX_VECTOR_STORE_TTL_SECONDS` | `300` | Cache TTL for name-resolved vector store id |
@@ -161,14 +164,15 @@ User-facing settings live in `.env` (copy from [`.env.example`](../.env.example)
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `S4_ENDPOINT` / `S4_SECURE` | `http://localhost:7480` / `false` | Object-store endpoint and TLS flag |
+| `S4_ENDPOINT` / `S4_SECURE` | `http://localhost:7480` / `false` (`.env.example`; Python defaults when unset: `""` / `true`) | Object-store endpoint and TLS flag |
 | `S4_ACCESS_KEY` / `S4_SECRET_KEY` | *(empty locally)* | Object-store credentials |
-| `S4_BUCKET` | `noka-artifacts` | Bucket for corpus, datasets, and checkpoints |
+| `S4_BUCKET` | `noka-artifacts` (`.env.example`; Python default when unset: `network-operations-knowledge-assistant`) | Bucket for corpus, datasets, and checkpoints |
 | `OGX_WAIT_SECONDS` | `900` | Seed job wait budget for OGX `/v1/health` (`corpus.ogxWaitSeconds`) |
-| `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` | `sentence-transformers/farbodtavakkoli/OTel-Embedding-109M` (local `seed-corpus`) or `farbodtavakkoli/OTel-Embedding-109M` (`make up`) / `768` | Embedding model and vector dimension — consumed by both local `seed-corpus` runs and `make up` (`embedding.modelId` / `embedding.dimension`) |
+| `EMBEDDING_MODE` | `inline-cpu` | Embedding provider mode for `make up`: `inline-cpu` (default) or `vllm-pooling-gpu` |
+| `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` | `farbodtavakkoli/OTel-Embedding-109M` (`make up`) or `sentence-transformers/farbodtavakkoli/OTel-Embedding-109M` (local `seed-corpus`) / `768` | Embedding model and vector dimension. Do **not** include the `sentence-transformers/` prefix in `EMBEDDING_MODEL` when running `make up` (it is written straight to `embedding.modelId` and prefixed by the seed Job) |
 | `GSMA_ENABLED` / `GSMA_SOURCES` / `GSMA_PER_SOURCE` / `GSMA_3GPP_RELEASE` | `false` / `3gpp,etsi,oran,itu,tcc` / `5` / `Rel-19` | Optional GSMA standards subset fetch settings |
 | `MLFLOW_TRACKING_URI` | `https://mlflow.redhat-ods-applications.svc:8443` | Platform MLflow tracking URL |
-| `MLFLOW_CREATE_RBAC` | `false` (chart `mlflow.rbac.create=true`) | Controls whether `make up` creates MLflow/pipeline RBAC bindings |
+| `MLFLOW_CREATE_RBAC` | `false` (`make up`; ignored by `make deploy`, where Helm defaults `mlflow.rbac.create=true` and `pipelines.rbac.create=true`) | Controls whether `make up` creates both MLflow and pipeline RBAC bindings; set `MLFLOW_CREATE_RBAC=true` on fresh namespaces when authorized |
 
 ### Fine-Tuning, SDG Teacher & Evaluation
 
@@ -187,5 +191,5 @@ See [docs/fine-tuning-pipeline.md](fine-tuning-pipeline.md) and [`.env.example`]
 - **On-cluster inference:** No external AI API is called in the answer path; model serving, pgvector, S4, OGX, and Guardrails are cluster-local Services with no external Routes.
 - **Secret handling:** `make deploy` applies `HF_TOKEN` into the `hf-token` Secret over stdin (never via Helm `--set`). For bare Helm installs, pre-create `hf-token` (`HF_TOKEN` key) and `eval-judge-key` (`EVAL_JUDGE_API_KEY` key) where needed.
 - **Demo credentials:** Default cluster-internal credentials for pgvector (`postgres` / `rag_password`) and S4 (`s4admin` / `s4secret`) are for demo use only — rotate them via `--set` overrides for any non-demo deployment.
-- **Least-privilege RBAC:** Application pods run under a namespace-scoped ServiceAccount. The only ClusterRole-referencing RoleBindings are the optional MLflow and Data Science Pipelines bindings scoped to the release namespace; on restricted clusters, an admin can pre-provision them and set `mlflow.rbac.create=false` / `MLFLOW_CREATE_RBAC=false`.
+- **Least-privilege RBAC:** Application pods run under a namespace-scoped ServiceAccount. The only ClusterRole-referencing RoleBindings are the optional MLflow and Data Science Pipelines bindings scoped to the release namespace. `make up` defaults to `MLFLOW_CREATE_RBAC=false` (disabling both bindings; set `MLFLOW_CREATE_RBAC=true` when authorized to create them), while `make deploy` defaults `mlflow.rbac.create=true` and `pipelines.rbac.create=true` (on restricted clusters, have an admin pre-provision them and pass `HELM_SET="--set mlflow.rbac.create=false --set pipelines.rbac.create=false"`).
 - **TLS:** OpenShift Routes use edge TLS termination with HTTP-to-HTTPS redirect; in-cluster MLflow traffic uses TLS verified with the OpenShift service CA.

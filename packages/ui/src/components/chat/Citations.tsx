@@ -5,8 +5,7 @@ import { uniqueCitations } from "./citationNumbering"
 /**
  * Retrieved-runbook citations attached to an assistant message, as numbered
  * reference notes. Each card is collapsed to its source filename until
- * clicked, then reveals the retrieved passage (demo-script: "click one to
- * show the retrieved passage it came from"). Cards are numbered per
+ * clicked, then reveals the retrieved passage. Cards are numbered per
  * (file_id, quote) pair — the same numbering the inline `[n]` anchors are
  * re-indexed to — and show the passage relevance score when the backend
  * supplies one.

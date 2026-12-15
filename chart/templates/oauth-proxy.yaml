@@ -15,7 +15,8 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   # The oauth-proxy validates tokens through this ServiceAccount; see
-  # docs/demo-script.md for the cluster prerequisites.
+  # docs/deployment-and-configuration.md#authentication-per-user-chat-history
+  # for the cluster prerequisites.
   name: noka-oauth-proxy
   labels:
     app: bff

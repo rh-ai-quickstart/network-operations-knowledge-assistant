@@ -40,17 +40,19 @@ Caching is disabled on every step so teardown always executes and evaluation nev
 ## Make targets
 
 ```bash
-# Compile manifests from your .env profile (same resolver as `make up`)
+# Compile manifests from your .env profile into artifacts/ (same resolver as `make up`;
+# requires EVAL_HUB_URL if EVAL_HUB_CREATE=true has not yet provisioned the cluster instance)
 make pipelines-compile
 
-# Refresh the checked-in default chart manifests (legacy, train, and gate)
+# Refresh the checked-in default chart manifests in chart/files/ (legacy, train, and gate)
 make pipelines-compile PIPELINE_COMPILE_DEFAULTS=1
 
 # Submit a standalone training run against the deployed DSPA
 make pipeline-run PIPELINE_LEG=train PIPELINE_PARAMS="--param epochs=1 --param dataset-s3-key=sdg/sdg_output.jsonl"
 
-# Submit a standalone candidate-gate run for an existing checkpoint
-make pipeline-run PIPELINE_LEG=gate PIPELINE_PARAMS="--param checkpoint-uri=s3://<bucket>/checkpoints/..."
+# Submit a standalone candidate-gate run for an existing checkpoint (enforce mode requires corpus manifest URI + SHA-256;
+# omit the corpus-manifest params only when the gate was compiled with PIPELINE_GATE_MODE=report)
+make pipeline-run PIPELINE_LEG=gate PIPELINE_PARAMS="--param checkpoint-uri=s3://<bucket>/checkpoints/... --param corpus-manifest-uri=s3://<bucket>/... --param corpus-manifest-sha256=<64-hex-sha256>"
 ```
 
 Deploying the pipelines is handled by the Helm chart (`pipelines.enabled=true`): it deploys the DSPA, renders the compiled `Pipeline` + `PipelineVersion` CRs, and provisions the `pipeline-runner-<pipelines.name>-noka-steps` Role/RoleBinding.

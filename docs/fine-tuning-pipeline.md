@@ -52,6 +52,8 @@ When `RUN_FINETUNE_PIPELINE=true`, you must supply synthetic training data in on
    ```bash
    SERVING_DEVICE=gpu
    RUN_FINETUNE_PIPELINE=true
+   # Create MLflow and Data Science Pipelines RBAC bindings (omit or keep false if an admin pre-provisioned them)
+   MLFLOW_CREATE_RBAC=true
 
    # Option A: External OpenAI-compatible teacher
    TEACHER_MODE=external
@@ -118,25 +120,27 @@ Expect the promoted S3 URI and selector `isvc.gpt-oss-20b-tuned-predictor`. Keep
 
 ## Incremental Refresh & Lineage
 
-Re-training on new corpus documents is incremental rather than from-scratch:
-- `packages/bootstrap` resolves the previous promoted checkpoint (`checkpoint_sync.resolve_training_base`) and passes it to the trainer via `--resume-from-checkpoint` (chart knob: `osft.resumeFromCheckpoint`).
-- The trainer downloads the parent checkpoint directly from S4 (marker-gated) and starts a fresh optimizer.
+- `make up` and default compiled KFP runs train from `osft.baseModel` (`osft.resumeFromCheckpoint` defaults to `""` in `chart/values.yaml`).
+- Incremental resume from a prior promoted checkpoint is resolved automatically by the interactive notebook [`notebooks/osft/osft_finetune.ipynb`](../notebooks/osft/osft_finetune.ipynb) (via `checkpoint_sync.resolve_training_base`), or enabled in KFP/`TrainJob` runs when `osft.resumeFromCheckpoint` is explicitly set in Helm values before compiling/running (`--resume-from-checkpoint`).
+- When resuming, the trainer downloads the parent checkpoint directly from S4 (marker-gated) and starts a fresh optimizer.
 - Promotion records the parent chain in MLflow via `CheckpointLineage.parent_checkpoint` (`promote-checkpoint --parent-checkpoint`).
 
 ## Standalone Pipeline & Evaluation Commands
 
 ```bash
-# Compile pipeline manifests from your .env profile
+# Compile pipeline manifests from your .env profile into artifacts/
+# (requires EVAL_HUB_URL if EVAL_HUB_CREATE=true has not yet provisioned the cluster instance)
 make pipelines-compile
 
-# Refresh checked-in default chart manifests
+# Refresh checked-in default chart manifests in chart/files/
 make pipelines-compile PIPELINE_COMPILE_DEFAULTS=1
 
 # Submit a standalone training run with per-run parameter overrides
 make pipeline-run PIPELINE_LEG=train PIPELINE_PARAMS="--param epochs=1 --param dataset-s3-key=sdg/sdg_output.jsonl"
 
-# Evaluate an existing checkpoint through the candidate gate
-make pipeline-run PIPELINE_LEG=gate PIPELINE_PARAMS="--param checkpoint-uri=s3://<bucket>/checkpoints/..."
+# Evaluate an existing checkpoint through the candidate gate (enforce mode requires corpus manifest URI + SHA-256;
+# omit the corpus-manifest params only when the gate was compiled with PIPELINE_GATE_MODE=report)
+make pipeline-run PIPELINE_LEG=gate PIPELINE_PARAMS="--param checkpoint-uri=s3://<bucket>/checkpoints/... --param corpus-manifest-uri=s3://<bucket>/... --param corpus-manifest-sha256=<64-hex-sha256>"
 
 # Run the nightly in-cluster evaluation Job (lm-eval MCQ + RAGAS + LLM-as-judge → MLflow)
 make evals-in-cluster

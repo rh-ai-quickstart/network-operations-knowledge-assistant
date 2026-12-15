@@ -6,7 +6,7 @@ You can run the full assistant locally with `podman-compose` (no OpenShift clust
 
 - Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
 - Node.js + [`pnpm`](https://pnpm.io/) (for `packages/ui`)
-- `podman` + `podman-compose` (or `docker` + `docker-compose`, via `CONTAINER_TOOL=docker`)
+- `podman` + `podman-compose` (or `docker` + `docker-compose`, via `CONTAINER_TOOL=docker`). Note: `make dev-compose` invokes `$(CONTAINER_TOOL)-compose` (`podman-compose` / `docker-compose`), whereas `make up` / `make preflight` with `SERVING_DEVICE=compose` invokes `<tool> compose` (`podman compose` / `docker compose`).
 - `make`
 
 Install workspace dependencies:
@@ -56,30 +56,30 @@ When an OGX instance is already reachable (default `http://localhost:8321`), run
 make dev-api
 
 # Terminal 2: Vite UI dev server on http://localhost:5173
-make dev-ui
+VITE_API_BASE_URL=http://localhost:8000 make dev-ui
 
 # Or run both together:
-make dev
+VITE_API_BASE_URL=http://localhost:8000 make dev
 ```
 
-`make dev-api` exports the BFF variables (`OGX_*`, `MODEL_TIMEOUT_SECONDS`, `CORS_ORIGINS`) from `.env` into the process environment. Keep `VITE_API_BASE_URL=http://localhost:8000` in `.env` for local Vite development.
+`make dev-api` exports the BFF variables (`OGX_*`, `MODEL_TIMEOUT_SECONDS`, `CORS_ORIGINS`) from `.env` into the process environment. `make dev-ui` runs Vite inside `packages/ui/` without loading root `.env`, so pass `VITE_API_BASE_URL=http://localhost:8000` on the command line (or export `.env` via `set -a && source .env && set +a`, or place it in `packages/ui/.env.local`).
 
 ## Working with the Corpus Locally
 
-With `S4_*` variables set in `.env`:
+With `S4_*` variables (and `OGX_BASE_URL` for `seed-corpus`) configured in `.env` and reachable from your host (for example via `oc port-forward`; note that `compose.yml` does not publish S4 port `7480` or OGX port `8321` to `localhost`, so for local compose use `podman-compose run --rm bootstrap` / `seed` instead), pass `--env-file .env` to `uv run`:
 
 ```bash
 # Upload the 10 bundled synthetic runbooks to S4 (corpus/ prefix)
-uv run --package noka-bootstrap python -m bootstrap upload-corpus
+uv run --env-file .env --package noka-bootstrap python -m bootstrap upload-corpus
 
 # Upload your own proprietary runbooks/manuals (.md, .pdf, .docx, .html, .pptx)
-uv run --package noka-bootstrap python -m bootstrap upload-documents path/to/my-docs
+uv run --env-file .env --package noka-bootstrap python -m bootstrap upload-documents path/to/my-docs
 
 # Optional: fetch GSMA telecom standards subsets from HuggingFace
-uv run --package noka-bootstrap python -m bootstrap fetch-gsma
+uv run --env-file .env --package noka-bootstrap python -m bootstrap fetch-gsma
 
 # Parse with Docling, embed into OGX/pgvector, and write sdg/ft_dataset.jsonl to S4
-uv run --package noka-bootstrap python -m bootstrap seed-corpus
+uv run --env-file .env --package noka-bootstrap python -m bootstrap seed-corpus
 ```
 
 See [corpus/README.md](../corpus/README.md) for directory conventions and domain mapping.

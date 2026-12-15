@@ -75,7 +75,7 @@ Deployment supports **GPU** (`SERVING_DEVICE=gpu`, verified primary path) and **
 
 A regular OpenShift user with permission to create a project (namespace), deploy via Helm, and schedule GPU workloads (on the GPU path) can deploy the base stack without `cluster-admin`.
 
-> **Caveat:** Optional MLflow and Data Science Pipelines RoleBindings reference cluster-scoped `ClusterRole`s; on restricted clusters, an administrator must pre-provision that RBAC out-of-band and set `MLFLOW_CREATE_RBAC=false` (`mlflow.rbac.create=false`). Enabling OpenShift OAuth (`auth.enabled=true`) also requires a cluster-scoped `OAuthClient`.
+> **Caveat:** Optional MLflow and Data Science Pipelines RoleBindings reference cluster-scoped `ClusterRole`s. `make up` defaults to `MLFLOW_CREATE_RBAC=false` (omitting both MLflow and pipeline RBAC bindings; set `MLFLOW_CREATE_RBAC=true` when authorized to create them). `make deploy` defaults both `mlflow.rbac.create=true` and `pipelines.rbac.create=true` — on restricted clusters, have an administrator pre-provision that RBAC out-of-band and pass `HELM_SET="--set mlflow.rbac.create=false --set pipelines.rbac.create=false"`. Enabling OpenShift OAuth (`auth.enabled=true`) also requires a cluster-scoped `OAuthClient`.
 
 ## Deploy
 
@@ -98,7 +98,7 @@ All cluster operations go through `Makefile` targets wrapping the Helm chart in 
    cp .env.example .env
    ```
 
-   Edit `.env` to pick your profile (`NAMESPACE`, `SERVING_DEVICE=cpu|gpu|cpu-dev|compose`, and optional `IMAGE_REGISTRY` / `SERVING_CHECKPOINT_URI` / `RUN_FINETUNE_PIPELINE`).
+   Edit `.env` to pick your profile (`NAMESPACE`, `SERVING_DEVICE=cpu|gpu|cpu-dev|compose`, and optional `IMAGE_REGISTRY`). On `SERVING_DEVICE=gpu`, `make up` requires either `SERVING_CHECKPOINT_URI` (existing promoted checkpoint) or `RUN_FINETUNE_PIPELINE=true`.
 
 2. **(Optional) Build and push custom images:**
 
@@ -107,7 +107,7 @@ All cluster operations go through `Makefile` targets wrapping the Helm chart in 
    ```bash
    export IMAGE_TAG=0.1.0
    make containers-build IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_TAG="$IMAGE_TAG"
-   make push-all-images REGISTRY="$IMAGE_REGISTRY" VERSION="$IMAGE_TAG"
+   make push-images IMAGE_REGISTRY="$IMAGE_REGISTRY" IMAGE_TAG="$IMAGE_TAG"
    ```
 
 3. **Preflight and deploy:**
@@ -125,7 +125,7 @@ All cluster operations go through `Makefile` targets wrapping the Helm chart in 
 
 - **Serving paths:** Set `SERVING_DEVICE` to `gpu` (vLLM GPU + KServe, 32k context), `cpu` (vLLM CPU + KServe, 8k context, chart default), `cpu-dev` (llama.cpp dev flag), or `compose` (local `podman-compose`).
 - **Embeddings:** Defaults to inline CPU `farbodtavakkoli/OTel-Embedding-109M` (768-dim). Set `embedding.provider=vllm` for larger GPU-served models (e.g., `OTel-Embedding-600M`, 1024-dim).
-- **NeMo Guardrails:** Fail-closed input/output moderation. Enabled by default on the `make up` GPU profile (`ENABLE_GUARDRAILS` in `.env`, or `guardrails.enabled=true` in Helm).
+- **NeMo Guardrails:** Fail-closed **input** safety and topic moderation via `noka-guardrails`, paired with in-process buffered **output** and citation sensitive-data redaction (`[REDACTED]`) in `noka-bff`. Enabled by default on the `make up` GPU profile (`ENABLE_GUARDRAILS` in `.env`, or `guardrails.enabled=true` in Helm).
 - **OpenShift OAuth:** Run `make deploy AUTH_ENABLED=true` (layers `chart/values-auth.yaml`; `make deploy` only, not `make up`) to isolate chat history per cluster user behind `oauth-proxy`.
 - **Fine-tuning, SDG teacher & Eval Hub:** Set `SERVING_DEVICE=gpu`, `RUN_FINETUNE_PIPELINE=true`, and `EVAL_HUB_CREATE=true` (or an existing Eval Hub tenant). For synthetic data generation, use an external OpenAI-compatible teacher (`TEACHER_MODE=external` + `TEACHER_API_URL`, recommended), reuse an existing dataset (`DATASET_S3_KEY`), or self-host a teacher in-cluster (`TEACHER_MODE=in-cluster`, requires substantial multi-GPU capacity for `gpt-oss-120b`).
 
@@ -151,7 +151,7 @@ The assistant streams a grounded answer with inline source citations below the r
 make undeploy NAMESPACE=<your-namespace>
 ```
 
-Helm retains the `s4-data` and `model-cache` PVCs (`helm.sh/resource-policy: keep`) so corpus artifacts, model caches, and promoted checkpoints survive reinstalls. Deleting the OpenShift project removes all remaining PVCs and resources.
+Helm retains the `s4-data` and `model-cache` PVCs (plus `sdg-teacher-cache` and `embedding-vllm-cache` when enabled, via `helm.sh/resource-policy: keep`) and Kubernetes retains the `pgvector` StatefulSet claim (`pg-data-pgvector-0`), so corpus artifacts, model caches, and promoted checkpoints survive reinstalls. Deleting the OpenShift project removes all remaining PVCs and resources.
 
 ## Documentation
 
