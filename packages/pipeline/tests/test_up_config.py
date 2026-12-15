@@ -45,8 +45,9 @@ PGVECTOR_PASSWORD=a-specific-password
     assert config_from_values(values).rag_profile["bff_max_output_tokens"] == 8192
     assert values["osft"]["baseModel"] == "org/new-student"
     assert values["serving"]["kserveDeploymentMode"] == "Standard"
-    assert values["llm-service"]["models"]["new-student"]["enabled"] is False
+    assert values["llm-service"]["models"]["new-student"]["enabled"] is True
     assert values["llm-service"]["models"]["gpt-oss-20b"]["enabled"] is False
+    assert values["serving"]["requirePromotedCheckpoint"] is False
     assert values["corpus"]["gsma"]["perSource"] == 7
     assert values["corpus"]["gsma"]["enabled"] is True
     assert any(taint["key"] == "compute.example/gpu" for taint in values["osft"]["tolerations"])
@@ -290,19 +291,146 @@ def test_eval_and_rbac_defaults(tmp_path):
     assert pipeline["evalRag"]["retrievalProbeQuery"]
     assert compiled.vllm_resources["requests"]["ephemeral-storage"] == "40Gi"
     assert compiled.candidate_resources["limits"]["ephemeral-storage"] == "40Gi"
-    assert not pipeline["rbac"]["create"]
-    assert not values["mlflow"]["rbac"]["create"]
+    assert pipeline["rbac"]["create"]
+    assert values["mlflow"]["rbac"]["create"]
 
     values = resolve_env(
-        tmp_path, "SERVING_DEVICE=gpu\nMLFLOW_CREATE_RBAC=true\nSDG_MAX_COMPLETIONS_PER_PROMPT=2\n"
+        tmp_path, "SERVING_DEVICE=gpu\nMLFLOW_CREATE_RBAC=false\nSDG_MAX_COMPLETIONS_PER_PROMPT=2\n"
     ).values
-    assert values["pipelines"]["rbac"]["create"]
-    assert values["mlflow"]["rbac"]["create"]
+    assert not values["pipelines"]["rbac"]["create"]
+    assert not values["mlflow"]["rbac"]["create"]
     assert values["pipelines"]["sdgMaxCompletionsPerPrompt"] == 2
 
 
-def test_example_defaults_to_cpu_dev_and_honors_namespace_override():
+def test_example_defaults_and_overrides():
     config = resolve(ROOT, ROOT / ".env.example", namespace_override="override")
     assert config.namespace == "override"
-    assert config.mode == "cpu-dev"
+    assert config.mode == "gpu"
+    assert config.gpu_profile == "custom"
     assert not config.run_finetune
+    assert config.values["serving"]["requirePromotedCheckpoint"] is False
+    assert config.values["llm-service"]["models"]["gpt-oss-20b"]["enabled"] is True
+    assert config.values["auth"]["enabled"] is True
+    assert config.values["guardrails"]["enabled"] is True
+    assert config.values["mlflow"]["rbac"]["create"] is True
+    assert config.values["pipelines"]["rbac"]["create"] is True
+    assert config.values["osft"]["nodeSelector"] == {}
+    assert config.helm_extra_args == ()
+    assert not config.values["pipelines"].get("gate", {}).get("create")
+
+
+def test_quickstart_defaults_without_env_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = resolve(ROOT, Path(".env"))
+    assert config.mode == "gpu"
+    assert config.gpu_profile == "custom"
+    assert config.values["auth"]["enabled"] is True
+    assert config.values["guardrails"]["enabled"] is True
+    assert config.values["mlflow"]["rbac"]["create"] is True
+    assert config.values["serving"]["requirePromotedCheckpoint"] is False
+    assert config.values["llm-service"]["models"]["gpt-oss-20b"]["enabled"] is True
+    assert not config.values["pipelines"].get("gate", {}).get("create")
+
+
+def test_gpu_checkpoint_and_finetune_require_promoted_checkpoint(tmp_path):
+    ckpt = resolve_env(
+        tmp_path,
+        "SERVING_DEVICE=gpu\nSERVING_CHECKPOINT_URI=s3://noka-artifacts/models/openai/gpt-oss-20b/osft/c1\n",
+    )
+    assert ckpt.values["serving"]["requirePromotedCheckpoint"] is True
+    assert ckpt.values["llm-service"]["models"]["gpt-oss-20b"]["enabled"] is False
+
+    ft = resolve_env(
+        tmp_path,
+        "SERVING_DEVICE=gpu\nRUN_FINETUNE_PIPELINE=true\nDATASET_S3_KEY=sdg/data.jsonl\n",
+    )
+    assert ft.values["serving"]["requirePromotedCheckpoint"] is True
+    assert ft.values["llm-service"]["models"]["gpt-oss-20b"]["enabled"] is False
+    assert ft.values["pipelines"]["gate"]["create"] is True
+
+
+def test_eval_hub_create_does_not_provision_without_finetune(tmp_path):
+    config = resolve_env(tmp_path, "SERVING_DEVICE=gpu\nEVAL_HUB_CREATE=true\n")
+    assert not config.values["pipelines"].get("gate", {}).get("create")
+
+
+def test_guardrails_enabled_by_default_across_cluster_modes(tmp_path):
+    for mode in ("gpu", "cpu", "cpu-dev"):
+        config = resolve_env(tmp_path, f"SERVING_DEVICE={mode}\n")
+        assert config.values["guardrails"]["enabled"] is True
+    disabled = resolve_env(tmp_path, "SERVING_DEVICE=cpu\nENABLE_GUARDRAILS=false\n")
+    assert disabled.values["guardrails"]["enabled"] is False
+
+
+def test_helm_extra_args_from_env_and_cli_override(tmp_path):
+    config = resolve_env(
+        tmp_path,
+        'HELM_EXTRA_ARGS="--set ui.replicas=2 --set bff.ogxReasoningEffort=low"\n',
+    )
+    assert config.helm_extra_args == (
+        "--set",
+        "ui.replicas=2",
+        "--set",
+        "bff.ogxReasoningEffort=low",
+    )
+
+    env_file = tmp_path / ".env"
+    overridden = resolve(ROOT, env_file, helm_extra_args_override="--set ui.replicas=3")
+    assert overridden.helm_extra_args == ("--set", "ui.replicas=3")
+
+    with pytest.raises(ValueError, match="HELM_EXTRA_ARGS"):
+        resolve_env(tmp_path, 'HELM_EXTRA_ARGS="--set ui.replicas=\'2"\n')
+
+
+def test_additional_env_overrides(tmp_path):
+    config = resolve_env(
+        tmp_path,
+        """\
+AUTH_SECRET_NAME=custom-oauth-secret
+UI_ROUTE_HOST=noka.apps.example.com
+UI_ROUTE_ENABLED=false
+UI_ROUTE_TIMEOUT=30m
+BFF_MODEL_TIMEOUT_SECONDS=1200
+BFF_REASONING_EFFORT=low
+SERVING_MAX_MODEL_LEN=16384
+SERVING_GPU_MEMORY_UTILIZATION=0.85
+SERVING_TEMPERATURE=0.2
+S4_STORAGE_SIZE=100Gi
+MODEL_CACHE_SIZE=80Gi
+TEACHER_GPU_COUNT=4
+TEACHER_CACHE_SIZE=120Gi
+""",
+    )
+    values = config.values
+    assert values["auth"]["secretName"] == "custom-oauth-secret"
+    assert values["ui"]["route"]["host"] == "noka.apps.example.com"
+    assert values["ui"]["route"]["enabled"] is False
+    assert values["ui"]["route"]["timeout"] == "30m"
+    assert values["bff"]["modelTimeoutSeconds"] == "1200"
+    assert values["bff"]["ogxReasoningEffort"] == "low"
+    assert values["bff"]["ogxTemperature"] == "0.2"
+    assert values["serving"]["promotedMaxModelLen"] == 16384
+    assert values["ogx-ai"]["models"]["noka-llm"]["maxTokens"] == 16384
+    model_args = values["llm-service"]["models"]["gpt-oss-20b"]["args"]
+    assert model_args[model_args.index("--max-model-len") + 1] == "16384"
+    assert model_args[model_args.index("--gpu-memory-utilization") + 1] == "0.85"
+    override = model_args[model_args.index("--override-generation-config") + 1]
+    assert json.loads(override) == {"temperature": 0.2}
+    assert values["aws-compatible-storage"]["storage"]["data"]["size"] == "100Gi"
+    assert values["llm-service"]["modelCache"]["size"] == "80Gi"
+    teacher = values["sdg"]["teacher"]
+    assert teacher["resources"]["requests"]["nvidia.com/gpu"] == "4"
+    assert teacher["resources"]["limits"]["nvidia.com/gpu"] == "4"
+    assert teacher["args"][teacher["args"].index("--tensor-parallel-size") + 1] == "4"
+    assert teacher["cacheSize"] == "120Gi"
+
+    with pytest.raises(ValueError, match="SERVING_TEMPERATURE"):
+        resolve_env(tmp_path, "SERVING_TEMPERATURE=3\n")
+    with pytest.raises(ValueError, match="SERVING_GPU_MEMORY_UTILIZATION"):
+        resolve_env(tmp_path, "SERVING_GPU_MEMORY_UTILIZATION=1.5\n")
+    with pytest.raises(ValueError, match="BFF_REASONING_EFFORT"):
+        resolve_env(tmp_path, "BFF_REASONING_EFFORT=extreme\n")
+    with pytest.raises(ValueError, match="UI_ROUTE_TIMEOUT"):
+        resolve_env(tmp_path, "UI_ROUTE_TIMEOUT=forever\n")
+    with pytest.raises(ValueError, match="S4_STORAGE_SIZE"):
+        resolve_env(tmp_path, "S4_STORAGE_SIZE=big\n")

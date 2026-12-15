@@ -4,8 +4,9 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from noka_cli import release as release_module
 from noka_cli.cluster import UpError
-from noka_cli.release import adopt_orphans, reconcile_storage, storage_bytes
+from noka_cli.release import Release, adopt_orphans, reconcile_storage, storage_bytes
 
 
 def test_storage_bytes_parses_binary_suffixes_and_plain_bytes():
@@ -116,3 +117,34 @@ def test_adopt_orphans_refuses_to_steal_from_another_release():
 
     with pytest.raises(UpError, match="belongs to Helm release other"):
         adopt_orphans(cluster, "noka", [_manifest("shared")])
+
+
+def test_release_forwards_helm_extra_args(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    (root / "chart").mkdir(parents=True)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    cluster = Mock(namespace="noka")
+    cluster.get.return_value = {"items": []}
+    cluster.helm.side_effect = [
+        json.dumps({"info": {"status": "deployed"}, "version": 1}),
+        "",
+        json.dumps({"info": {"status": "deployed"}, "version": 2}),
+    ]
+    commands: list[tuple[str, ...]] = []
+
+    def fake_command(*args: str, **_kwargs):
+        commands.append(args)
+        return "abc123\n" if args[0] == "sh" else ""
+
+    monkeypatch.setattr(release_module, "command", fake_command)
+    extra = ("--set", "ui.replicas=2", "--set", "bff.ogxReasoningEffort=low")
+    rel = Release(cluster, "noka", root, workdir, extra_args=extra)
+    assert rel.apply({"ogx-ai": {}}) == 2
+
+    # render() and ogx-run-config-checksum.sh both receive extra_args
+    assert commands[0][-4:] == extra
+    assert commands[1][-4:] == extra
+    # helm upgrade --install receives extra_args
+    upgrade_call = cluster.helm.call_args_list[1]
+    assert upgrade_call.args[-4:] == extra

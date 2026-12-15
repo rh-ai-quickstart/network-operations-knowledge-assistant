@@ -21,6 +21,7 @@ def make_settings(**overrides) -> SimpleNamespace:
         ogx_api_key="",
         ogx_max_output_tokens=32768,
         ogx_reasoning_effort="",
+        ogx_temperature=None,
         guardrails_enabled=False,
         model_timeout_seconds=60.0,
         ogx_vector_store_ttl_seconds=300.0,
@@ -188,3 +189,26 @@ async def test_request_body_reasoning_effort(make_ogx, effort, expected_field):
     ]
     body = json.loads(route.calls.last.request.content)
     assert body.get("reasoning") == expected_field
+
+
+@pytest.mark.parametrize(
+    ("temperature", "expected_present", "expected_value"),
+    [(None, False, None), (0.0, True, 0.0), (0.3, True, 0.3)],
+)
+@respx.mock
+async def test_request_body_temperature(make_ogx, temperature, expected_present, expected_value):
+    """Temperature is forwarded to OGX when configured (including 0.0) and omitted when None."""
+    ogx = make_ogx(ogx_temperature=temperature)
+    respx.get(VECTOR_STORES_URL).mock(return_value=Response(200, json=store_page("vs-1")))
+    route = respx.post("http://ogx-test:8321/v1/responses").mock(
+        return_value=Response(
+            200, text='data: {"type":"response.output_text.delta","delta":"ok"}\n'
+        )
+    )
+    messages = [{"role": "user", "content": "BGP flap?"}]
+    assert [event async for event in ogx.stream_chat(messages)] == [
+        {"type": "delta", "text": "ok"},
+    ]
+    body = json.loads(route.calls.last.request.content)
+    assert ("temperature" in body) is expected_present
+    assert body.get("temperature") == expected_value

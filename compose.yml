@@ -126,6 +126,7 @@ services:
       S4_HEALTH_URL: http://s4:7480
       GUARDRAILS_ENABLED: "true"
       GUARDRAILS_BASE_URL: http://guardrails:8000
+      OGX_TEMPERATURE: ${SERVING_TEMPERATURE:-}
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8000/health >/dev/null"]
       interval: 10s

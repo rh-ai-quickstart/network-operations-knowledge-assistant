@@ -86,6 +86,10 @@ spec:
                    thinking in the file_search agent loop (APPENG-7279). */}}
             - name: OGX_REASONING_EFFORT
               value: {{ .Values.bff.ogxReasoningEffort | quote }}
+            {{- if ne (toString .Values.bff.ogxTemperature) "" }}
+            - name: OGX_TEMPERATURE
+              value: {{ .Values.bff.ogxTemperature | quote }}
+            {{- end }}
             - name: S4_HEALTH_URL
               value: http://s4:7480
             {{- if .Values.mlflow.enabled }}

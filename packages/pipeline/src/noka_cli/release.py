@@ -160,12 +160,21 @@ def service_name(values: dict, release: str, name: str) -> str:
 
 
 class Release:
-    def __init__(self, cluster: Cluster, name: str, root: Path, workdir: Path):
+    def __init__(
+        self,
+        cluster: Cluster,
+        name: str,
+        root: Path,
+        workdir: Path,
+        *,
+        extra_args: tuple[str, ...] = (),
+    ):
         self.cluster = cluster
         self.name = name
         self.root = root
         self.chart = workdir / "chart"
         self.values_path = workdir / "resolved-values.yaml"
+        self.extra_args = extra_args
         shutil.copytree(root / "chart", self.chart)
 
     def _write_values(self, values: dict) -> tuple[str, ...]:
@@ -182,6 +191,7 @@ class Release:
             "-n",
             self.cluster.namespace,
             *self._write_values(values),
+            *self.extra_args,
             *selected,
         )
         return [manifest for manifest in yaml.safe_load_all(output) if manifest]
@@ -205,6 +215,7 @@ class Release:
             str(self.chart),
             self.cluster.namespace,
             *self._write_values(deployment),
+            *self.extra_args,
         ).strip()
         if checksum:
             annotations = deployment["ogx-ai"].setdefault("podAnnotations", {})
@@ -218,6 +229,7 @@ class Release:
             "--timeout",
             f"{HELM_TIMEOUT}s",
             *self._write_values(deployment),
+            *self.extra_args,
             write=True,
         )
         return int(self.status()["version"])

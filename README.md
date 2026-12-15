@@ -75,7 +75,7 @@ Deployment supports **GPU** (`SERVING_DEVICE=gpu`, verified primary path) and **
 
 A regular OpenShift user with permission to create a project (namespace), deploy via Helm, and schedule GPU workloads (on the GPU path) can deploy the base stack without `cluster-admin`.
 
-> **Caveat:** Optional MLflow and Data Science Pipelines RoleBindings reference cluster-scoped `ClusterRole`s. `make up` defaults to `MLFLOW_CREATE_RBAC=false` (omitting both MLflow and pipeline RBAC bindings; set `MLFLOW_CREATE_RBAC=true` when authorized to create them). `make deploy` defaults both `mlflow.rbac.create=true` and `pipelines.rbac.create=true` — on restricted clusters, have an administrator pre-provision that RBAC out-of-band and pass `HELM_SET="--set mlflow.rbac.create=false --set pipelines.rbac.create=false"`. Enabling OpenShift OAuth (`auth.enabled=true`) also requires a cluster-scoped `OAuthClient`.
+> **Caveat:** Optional MLflow and Data Science Pipelines RoleBindings reference cluster-scoped `ClusterRole`s. `make up` defaults to `MLFLOW_CREATE_RBAC=true` (creating both bindings out of the box) — on restricted clusters, have an administrator pre-provision that RBAC out-of-band and set `MLFLOW_CREATE_RBAC=false` in `.env`. Enabling OpenShift OAuth (`AUTH_ENABLED=true`, the default) also requires a pre-provisioned cluster-scoped `OAuthClient` and Secret (or set `AUTH_ENABLED=false` for anonymous single-user demos).
 
 ## Deploy
 
@@ -98,7 +98,7 @@ All cluster operations go through `Makefile` targets wrapping the Helm chart in 
    cp .env.example .env
    ```
 
-   Edit `.env` to pick your profile (`NAMESPACE`, `SERVING_DEVICE=cpu|gpu|cpu-dev|compose`, and optional `IMAGE_REGISTRY`). On `SERVING_DEVICE=gpu`, `make up` requires either `SERVING_CHECKPOINT_URI` (existing promoted checkpoint) or `RUN_FINETUNE_PIPELINE=true`.
+   Edit `.env` to adjust settings as needed (`NAMESPACE`, `SERVING_DEVICE=gpu|cpu|cpu-dev|compose`, `AUTH_ENABLED`, `HELM_EXTRA_ARGS`, and optional `IMAGE_REGISTRY`). By default, `SERVING_DEVICE=gpu` serves the base `openai/gpt-oss-20b` model out of the box on any available NVIDIA GPU (`GPU_PROFILE=custom`); set `SERVING_CHECKPOINT_URI` to serve a promoted checkpoint or `RUN_FINETUNE_PIPELINE=true` to run the fine-tuning pipeline.
 
 2. **(Optional) Build and push custom images:**
 
@@ -119,15 +119,15 @@ All cluster operations go through `Makefile` targets wrapping the Helm chart in 
 
    `make preflight` validates your `.env` profile and cluster capabilities. `make up` reconciles the Helm release, waits for verified serving, seeds and verifies the corpus, and prints the chatbot URL. Allow up to 30 minutes on a fresh install while model weights download and the corpus seeds.
 
-> **Using `make deploy` directly:** `make deploy` runs `helm upgrade --install` without relaxing `serving.requirePromotedCheckpoint` (which defaults to `true`), keeping the UI and BFF scaled to zero until you pin `SERVING_CHECKPOINT_URI` or pass `HELM_SET="--set serving.requirePromotedCheckpoint=false"`. Prefer `make up` for interactive deployments; see [docs/deployment-and-configuration.md](docs/deployment-and-configuration.md) for details.
+> **Custom Helm overrides:** All standard settings live in `.env`. To pass additional Helm flags (`--set`, `-f`, etc.) to `make up`, set `HELM_EXTRA_ARGS` in `.env` or pass `make up HELM_EXTRA_ARGS="--set ..."`. `make deploy` is an alias for `make up`. See [docs/deployment-and-configuration.md](docs/deployment-and-configuration.md) for details.
 
 ### Essential configuration
 
-- **Serving paths:** Set `SERVING_DEVICE` to `gpu` (vLLM GPU + KServe, 32k context), `cpu` (vLLM CPU + KServe, 8k context, chart default), `cpu-dev` (llama.cpp dev flag), or `compose` (local `podman-compose`).
-- **Embeddings:** Defaults to inline CPU `farbodtavakkoli/OTel-Embedding-109M` (768-dim). Set `embedding.provider=vllm` for larger GPU-served models (e.g., `OTel-Embedding-600M`, 1024-dim).
-- **NeMo Guardrails:** Fail-closed **input** safety and topic moderation via `noka-guardrails`, paired with in-process buffered **output** and citation sensitive-data redaction (`[REDACTED]`) in `noka-bff`. Enabled by default on the `make up` GPU profile (`ENABLE_GUARDRAILS` in `.env`, or `guardrails.enabled=true` in Helm).
-- **OpenShift OAuth:** Run `make deploy AUTH_ENABLED=true` (layers `chart/values-auth.yaml`; `make deploy` only, not `make up`) to isolate chat history per cluster user behind `oauth-proxy`.
-- **Fine-tuning, SDG teacher & Eval Hub:** Set `SERVING_DEVICE=gpu`, `RUN_FINETUNE_PIPELINE=true`, and `EVAL_HUB_CREATE=true` (or an existing Eval Hub tenant). For synthetic data generation, use an external OpenAI-compatible teacher (`TEACHER_MODE=external` + `TEACHER_API_URL`, recommended), reuse an existing dataset (`DATASET_S3_KEY`), or self-host a teacher in-cluster (`TEACHER_MODE=in-cluster`, requires substantial multi-GPU capacity for `gpt-oss-120b`).
+- **Serving paths:** Set `SERVING_DEVICE` in `.env` to `gpu` (default — vLLM GPU + KServe, 32k context, serves base model out of the box), `cpu` (vLLM CPU + KServe, 8k context), `cpu-dev` (llama.cpp dev flag), or `compose` (local `podman compose`).
+- **Embeddings:** Defaults to inline CPU `farbodtavakkoli/OTel-Embedding-109M` (768-dim). Set `EMBEDDING_MODE=vllm-pooling-gpu` for larger GPU-served models (e.g., `OTel-Embedding-600M`, 1024-dim).
+- **NeMo Guardrails:** Fail-closed **input** safety and topic moderation via `noka-guardrails`, paired with in-process buffered **output** and citation sensitive-data redaction (`[REDACTED]`) in `noka-bff`. Enabled by default across all cluster modes (`ENABLE_GUARDRAILS=true` in `.env`).
+- **OpenShift OAuth:** Enabled by default (`AUTH_ENABLED=true`) to isolate chat history per cluster user behind `oauth-proxy`. Requires a pre-provisioned `OAuthClient` (`AUTH_CLIENT_ID=noka`) and Secret (`AUTH_SECRET_NAME=noka-oauth-proxy`); set `AUTH_ENABLED=false` in `.env` for anonymous single-user demos.
+- **Fine-tuning, SDG teacher & Eval Hub:** Set `RUN_FINETUNE_PIPELINE=true` (with `SERVING_DEVICE=gpu`). `EVAL_HUB_CREATE=true` is the default when `EVAL_HUB_URL` is unset, automatically provisioning the project's EvalHub instance and registering `noka-evals`. For synthetic data generation, use an external OpenAI-compatible teacher (`TEACHER_MODE=external` + `TEACHER_API_URL`, recommended), reuse an existing dataset (`DATASET_S3_KEY`), or self-host a teacher in-cluster (`TEACHER_MODE=in-cluster`).
 
 See [docs/deployment-and-configuration.md](docs/deployment-and-configuration.md) and [docs/fine-tuning-pipeline.md](docs/fine-tuning-pipeline.md) for all flags, environment variables, and security notes.
 

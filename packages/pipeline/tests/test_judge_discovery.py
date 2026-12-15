@@ -48,7 +48,8 @@ def test_endpoint_metadata_is_required():
 def test_preflight_config_preserves_explicit_judge_fields(tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text(
-        f"DEPLOYMENT_MODE=gpu\nRUN_FINETUNE_PIPELINE=true\nDATASET_S3_KEY=dataset.jsonl\n"
+        f"DEPLOYMENT_MODE=gpu\nRUN_FINETUNE_PIPELINE=true\nEVAL_HUB_CREATE=false\n"
+        f"DATASET_S3_KEY=dataset.jsonl\n"
         f"EVAL_JUDGE_MODEL={MODEL}\nEVAL_JUDGE_REVISION=explicit-revision\n"
     )
     lookup = Mock(

@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import shutil
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,11 +24,21 @@ from .release import Release
 COMPOSE_URL = "http://127.0.0.1:8080"
 
 
+def _compose_cmd(tool: str) -> tuple[str, ...]:
+    if tool == "podman" and shutil.which("podman-compose"):
+        try:
+            command("podman", "compose", "version")
+            return ("podman", "compose")
+        except UpError:
+            return ("podman-compose",)
+    return (tool, "compose")
+
+
 def _compose(root: Path, env_file: Path, deployment: bool) -> None:
     tool = os.environ.get("NOKA_CONTAINER_TOOL", "podman")
     if tool not in {"podman", "docker"}:
         raise UpError("Set CONTAINER_TOOL to podman or docker.")
-    args = (tool, "compose", "-f", str(root / "compose.yml"))
+    args = (*_compose_cmd(tool), "-f", str(root / "compose.yml"))
     if env_file.is_file():
         args += ("--env-file", str(env_file))
     if not deployment:
@@ -85,7 +96,7 @@ def main() -> int:
 
 
 def _smoke(env_file: Path) -> int:
-    env = read_env(env_file)
+    env = {} if (not env_file.exists() and env_file == Path(".env")) else read_env(env_file)
     if namespace := os.environ.get("NOKA_NAMESPACE_OVERRIDE"):
         env["NAMESPACE"] = namespace
     cluster = Cluster(name_for_cluster(env, "NAMESPACE", 63), env.get("KUBE_CONTEXT", ""))
@@ -125,7 +136,9 @@ def _preflight(config, cluster: Cluster, root: Path) -> int:
     """
     checks_passed = False
     with TemporaryDirectory(prefix="noka-up-") as workdir:
-        release = Release(cluster, config.release, root, Path(workdir))
+        release = Release(
+            cluster, config.release, root, Path(workdir), extra_args=config.helm_extra_args
+        )
         orchestrator = Orchestrator(config, cluster, release, retry_failed=False)
         checks_passed = _attempt("Cluster check", orchestrator.check)
     pins_passed = not config.run_finetune or _attempt(
@@ -144,6 +157,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         root,
         args.env_file,
         namespace_override=os.environ.get("NOKA_NAMESPACE_OVERRIDE"),
+        helm_extra_args_override=os.environ.get("NOKA_HELM_EXTRA_ARGS_OVERRIDE"),
         judge_lookup=lambda namespace, context, experiment, judge: discover_judge(
             Cluster(namespace, context), experiment, judge
         ),
@@ -173,7 +187,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         _compose(root, args.env_file, args.action == "up")
         return 0
     cluster = Cluster(config.namespace, config.context)
-    if args.action == "up" and gate.get("create"):
+    if args.action == "up" and config.run_finetune and gate.get("create"):
         # Resolve the URL before the pins so the split-gate branch runs;
         # the provider registration follows once the image is pinned.
         ensure_evalhub_url(cluster, gate, config.namespace)
@@ -190,7 +204,9 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if args.action == "preflight":
         return _preflight(config, cluster, root)
     with TemporaryDirectory(prefix="noka-up-") as workdir:
-        release = Release(cluster, config.release, root, Path(workdir))
+        release = Release(
+            cluster, config.release, root, Path(workdir), extra_args=config.helm_extra_args
+        )
         orchestrator = Orchestrator(
             config, cluster, release, retry_failed=getattr(args, "retry_failed", False)
         )

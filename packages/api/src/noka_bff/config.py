@@ -2,6 +2,7 @@
 
 from common.chat_prompt import DEFAULT_SYSTEM_PROMPT
 from common.s4 import DEFAULT_S4_ENDPOINT
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_OGX_BASE_URL = "http://ogx:8321"
@@ -46,6 +47,17 @@ class Settings(BaseSettings):
     # loop feeds tool results back (vLLM 0.34.0 harmony mis-parse,
     # APPENG-7279); "low" eliminates the token-burn loop.
     ogx_reasoning_effort: str = ""
+    # Optional sampling temperature forwarded to OGX /v1/responses (None omits the field
+    # so the serving engine's own default applies).
+    ogx_temperature: float | None = None
+
+    @field_validator("ogx_temperature", mode="before")
+    @classmethod
+    def _empty_temperature_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     # How long a name-resolved vector-store id stays cached. A re-seed
     # recreates the store under a new vs_<uuid>; without expiry (or a 404
     # invalidation on /search) the BFF would serve the stale id until a

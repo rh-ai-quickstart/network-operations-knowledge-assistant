@@ -15,7 +15,7 @@ shift 3
 
 if ! render=$(helm template "$release" "$chart" -n "$namespace" "$@"); then
 	echo "ERROR: chart render failed while computing the ogx-run-config checksum" >&2
-	echo "       (if HELM_SET is set, its flags must be valid for helm template too; otherwise this is a chart error)" >&2
+	echo "       (if HELM_EXTRA_ARGS is set, its flags must be valid for helm template too; otherwise this is a chart error)" >&2
 	exit 1
 fi
 

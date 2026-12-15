@@ -259,8 +259,14 @@ class Orchestrator:
     def check(self) -> None:
         self.prepare()
         state = ReleaseState(self.cluster, self.config.release)
-        if self.config.mode == "gpu" and not (
-            self.compiled or self.config.checkpoint_uri or state.values.get("verified_checkpoint")
+        if (
+            self.config.mode == "gpu"
+            and self.config.values["serving"]["requirePromotedCheckpoint"]
+            and not (
+                self.compiled
+                or self.config.checkpoint_uri
+                or state.values.get("verified_checkpoint")
+            )
         ):
             raise UpError("GPU chat needs PROMOTED_CHECKPOINT_URI or RUN_FINETUNE_PIPELINE=true.")
 
@@ -278,7 +284,12 @@ class Orchestrator:
         chosen = ""
         if self.config.mode == "gpu":
             chosen = self.config.checkpoint_uri or self._recorded_checkpoint(state)
-        if not chosen and self.config.mode == "gpu" and not self.compiled:
+        if (
+            not chosen
+            and self.config.mode == "gpu"
+            and self.config.values["serving"]["requirePromotedCheckpoint"]
+            and not self.compiled
+        ):
             raise UpError("GPU chat needs PROMOTED_CHECKPOINT_URI or RUN_FINETUNE_PIPELINE=true.")
         active_attempt = attempt_in_progress(state)
         if active_attempt and not self.compiled:
@@ -420,9 +431,15 @@ class Orchestrator:
             inputs.append(self.config.corpus_manifest_uri)
         return digest(inputs)
 
+    def _phase_digest(self, values: dict) -> str:
+        phase_input: list[object] = [self.chart_digest, values]
+        if self.config.helm_extra_args:
+            phase_input.append(list(self.config.helm_extra_args))
+        return digest(phase_input)
+
     def _apply_phase(self, values: dict) -> int:
         desired = deepcopy(values)
-        phase = digest([self.chart_digest, desired])
+        phase = self._phase_digest(desired)
         desired["orchestration"]["phaseDigest"] = phase
         status = self.release.status()
         if status.get("info", {}).get("status") == "deployed":
@@ -462,8 +479,13 @@ class Orchestrator:
         return open_storage(self.cluster, self.config.values["bootstrap"]["bucket"])
 
     def _job(self, values: dict, identity: str, job: str) -> None:
+        job_identity = (
+            digest([identity, list(self.config.helm_extra_args)])
+            if self.config.helm_extra_args
+            else identity
+        )
         self.release.run_job(
-            values, job_name(self.config.release, job, identity), job, retry=self.retry_failed
+            values, job_name(self.config.release, job, job_identity), job, retry=self.retry_failed
         )
 
     def _train(
@@ -940,7 +962,7 @@ class Orchestrator:
             and not self._retain_serving(current, training=False)
         )
         try:
-            configuration = digest([self.chart_digest, desired])
+            configuration = self._phase_digest(desired)
             if state.values.get("verified_phase") != configuration:
                 if must_drain:
                     self._apply_phase(phase_values(self.config.values, "", hold=True))

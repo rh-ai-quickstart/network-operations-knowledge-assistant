@@ -166,6 +166,8 @@ class OgxClient:
         }
         if self._settings.ogx_reasoning_effort:
             body["reasoning"] = {"effort": self._settings.ogx_reasoning_effort}
+        if (temperature := getattr(self._settings, "ogx_temperature", None)) is not None:
+            body["temperature"] = temperature
         if vector_store_id:
             body["tools"] = [
                 {

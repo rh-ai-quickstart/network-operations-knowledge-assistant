@@ -124,6 +124,8 @@ bff:
   # file_search agent loop feeds tool results back (APPENG-7279). It does
   # not hide the analysis-channel leak itself — that is a vLLM 0.34.0 bug.
   ogxReasoningEffort: ""
+  # -- Optional sampling temperature forwarded to OGX /v1/responses ("" omits the field).
+  ogxTemperature: ""
   # -- Completion cap for promoted checkpoints, leaving room for RAG input.
   promotedMaxOutputTokens: 16384
   resources:

@@ -2,27 +2,32 @@
 
 All cluster operations go through `Makefile` targets that wrap the Helm chart in [`chart/`](../chart/Chart.yaml).
 
-## `make up` vs. `make deploy`
+## Deploying with `make up`
 
-### Recommended: `make preflight` + `make up`
-
-`make up` (backed by `packages/pipeline/src/noka_cli`) reads your gitignored `.env`, validates cluster prerequisites and GPU capacity, reconciles the Helm release, waits for verified serving, seeds and verifies the corpus, and prints the chatbot URL.
+All cluster deployments go through `make up` (and `make deploy`, which is an alias for `make up`), backed by `packages/pipeline/src/noka_cli`. It reads your gitignored `.env`, validates cluster prerequisites and GPU capacity, reconciles the Helm release, waits for verified serving, seeds and verifies the corpus, and prints the chatbot URL.
 
 Select your profile in `.env`:
 
 | Profile | `.env` settings | Behavior |
 |---------|-----------------|----------|
-| **Local Compose** | `SERVING_DEVICE=compose` | Starts the local `podman-compose` stack (no OpenShift cluster required) |
-| **Cluster CPU dev** | `SERVING_DEVICE=cpu-dev` | Layers `chart/values-dev.yaml` (llama.cpp); sets `serving.requirePromotedCheckpoint=false` and defaults to `Qwen/Qwen2.5-0.5B-Instruct` unless `MODEL_URL`/`MODEL_ID`/`STUDENT_MODEL` is set |
-| **Cluster vLLM CPU** | `SERVING_DEVICE=cpu` | Chart default (vLLM CPU ServingRuntime + KServe); sets `serving.requirePromotedCheckpoint=false` |
+| **Cluster GPU (default, base model)** | `SERVING_DEVICE=gpu` | Layers `chart/values-gpu.yaml`, schedules on any available NVIDIA GPU (`GPU_PROFILE=custom`), and serves the base `openai/gpt-oss-20b` model out of the box |
 | **Cluster GPU (existing checkpoint)** | `SERVING_DEVICE=gpu`, `SERVING_CHECKPOINT_URI=s3://...` | Layers `chart/values-gpu.yaml`, validates and activates the promoted checkpoint |
-| **Cluster GPU (train + gate + activate)** | `SERVING_DEVICE=gpu`, `RUN_FINETUNE_PIPELINE=true` | Compiles and runs `noka-fine-tuning` and `noka-candidate-gate`, verifies receipts, and activates on pass |
+| **Cluster GPU (train + gate + activate)** | `SERVING_DEVICE=gpu`, `RUN_FINETUNE_PIPELINE=true` | Auto-provisions EvalHub (`EVAL_HUB_CREATE=true`), compiles and runs `noka-fine-tuning` and `noka-candidate-gate`, verifies receipts, and activates on pass |
+| **Cluster vLLM CPU** | `SERVING_DEVICE=cpu` | vLLM CPU ServingRuntime + KServe (no GPU required) |
+| **Cluster CPU dev** | `SERVING_DEVICE=cpu-dev` | Layers `chart/values-dev.yaml` (llama.cpp); defaults to `Qwen/Qwen2.5-0.5B-Instruct` unless `MODEL_URL`/`MODEL_ID`/`STUDENT_MODEL` is set |
+| **Local Compose** | `SERVING_DEVICE=compose` | Starts the local `podman compose` stack (no OpenShift cluster required) |
 
 ```bash
-cp .env.example .env
+test -e .env || cp .env.example .env
 # Edit .env for your target profile
 make preflight
 make up
+```
+
+To pass extra Helm flags (`--set`, `-f`, etc.) without editing the chart, set `HELM_EXTRA_ARGS` in `.env` or pass it on the command line:
+
+```bash
+make up HELM_EXTRA_ARGS="--set ui.replicas=2 --set bff.ogxReasoningEffort=low"
 ```
 
 If a training or gate attempt fails, fix the underlying issue and resume with:
@@ -30,12 +35,6 @@ If a training or gate attempt fails, fix the underlying issue and resume with:
 ```bash
 make up RETRY_FAILED=1
 ```
-
-### Lower-Level: `make deploy`
-
-`make deploy` runs a direct `helm upgrade --install` (creating the namespace if needed, updating subchart dependencies, and waiting for post-install hooks).
-
-> **Important (`requirePromotedCheckpoint`):** `serving.requirePromotedCheckpoint` defaults to `true` in `chart/values.yaml` and `make deploy` does not override it. A bare `make deploy` keeps the UI and BFF scaled to zero until you either pin a promoted checkpoint (`SERVING_CHECKPOINT_URI`) or relax the check (`HELM_SET="--set serving.requirePromotedCheckpoint=false"`). Until then, `make verify-deploy` fails by design.
 
 ## Building and Pushing Custom Images
 
@@ -61,22 +60,22 @@ By default, OGX loads **GSMA OTel-Embedding-109M** (`farbodtavakkoli/OTel-Embedd
 
 Because pgvector stores fixed-width vectors, changing embedding models or dimensions cannot re-embed an existing vector store in place. Point `bff.ogxVectorStoreName` at a fresh name and let the seed job rebuild it.
 
-For larger embedding models that require a GPU (for example, `farbodtavakkoli/OTel-Embedding-600M` at dimension `1024`), switch to the dedicated vLLM pooling Deployment (`embedding.provider=vllm`):
-
-- **With `make up`:** Set `EMBEDDING_MODE=vllm-pooling-gpu` (default `inline-cpu`), `EMBEDDING_MODEL=farbodtavakkoli/OTel-Embedding-600M` (unprefixed model ID — `make up` writes `EMBEDDING_MODEL` directly to `embedding.modelId`, which the seed Job prefixes automatically with `sentence-transformers/` or `embedding-vllm/`), and `EMBEDDING_DIMENSION=1024` in `.env`.
-- **With `make deploy`:**
+For larger embedding models that require a GPU (for example, `farbodtavakkoli/OTel-Embedding-600M` at dimension `1024`), switch to the dedicated vLLM pooling Deployment (`embedding.provider=vllm`) in `.env`:
 
 ```bash
-make deploy HELM_SET="--set embedding.provider=vllm --set-string embedding.modelId=farbodtavakkoli/OTel-Embedding-600M --set embedding.dimension=1024 --set bff.ogxVectorStoreName=noc-corpus-600m"
+EMBEDDING_MODE=vllm-pooling-gpu
+EMBEDDING_MODEL=farbodtavakkoli/OTel-Embedding-600M
+EMBEDDING_DIMENSION=1024
+OGX_VECTOR_STORE_NAME=noc-corpus-600m
 ```
+
+Do **not** include the `sentence-transformers/` prefix in `EMBEDDING_MODEL` — `make up` writes it directly to `embedding.modelId`, and the seed Job adds the provider prefix automatically.
 
 ### NeMo Guardrails (Chat Moderation)
 
-The chart can deploy **NeMo Guardrails** (`noka-guardrails`) as a private CPU workload for fail-closed **input** safety and topic moderation, paired with in-process **output** redaction in `noka-bff`:
+The chart deploys **NeMo Guardrails** (`noka-guardrails`) as a private CPU workload for fail-closed **input** safety and topic moderation, paired with in-process **output** redaction in `noka-bff`:
 
-- **Chart default:** `guardrails.enabled=false`.
-- **`make up` GPU profile:** enables Guardrails by default; override with `ENABLE_GUARDRAILS` in `.env`.
-- **`make deploy`:** pass `HELM_SET="--set guardrails.enabled=true"`.
+- **`make up` default:** `ENABLE_GUARDRAILS=true` across all cluster modes (set `ENABLE_GUARDRAILS=false` in `.env` to disable).
 
 When enabled:
 - `noka-bff` sends user prompts to `noka-guardrails` (`/v1/checks`) before forwarding to OGX; a rejection blocks the request, and an unavailable moderator or invalid verdict fails closed without calling the model.
@@ -86,20 +85,14 @@ When enabled:
 
 ### Authentication (Per-User Chat History)
 
-By default, the UI is anonymous and viewers share one chat history. For shared deployments, enable OpenShift `oauth-proxy` (`auth.enabled=true`) so viewers authenticate with their cluster account and see only their own sessions (accessing another user's session returns `404`). The BFF trusts identity headers only over the proxy's loopback hop (`proxy_headers=False`).
+By default (`AUTH_ENABLED=true`), `make up` enables OpenShift `oauth-proxy` so viewers authenticate with their cluster account and see only their own chat sessions (accessing another user's session returns `404`). The BFF trusts identity headers only over the proxy's loopback hop (`proxy_headers=False`).
 
-Prerequisites (enforced at Helm render/install time):
-1. Set an explicit `ui.route.host` — the OAuth redirect URL is `https://<host>/oauth2/callback`.
-2. Provide an `OAuthClient` named `auth.clientId` with that redirect URI.
-3. Provide a Secret (default `noka-oauth-proxy`) with `client-secret` and `cookie-secret` keys.
+Prerequisites (validated by `make preflight` and `make up`):
+1. Route host — auto-discovered from the cluster ingress domain, or set explicitly via `UI_ROUTE_HOST` in `.env`. The OAuth redirect URL is `https://<host>/oauth2/callback`.
+2. An `OAuthClient` named `AUTH_CLIENT_ID` (default `noka`) with `grantMethod: auto` and that redirect URI.
+3. A Secret named `AUTH_SECRET_NAME` (default `noka-oauth-proxy`) with `client-secret` and `cookie-secret` keys.
 
-You can use the [`chart/values-auth.yaml`](../chart/values-auth.yaml) overlay with `make deploy AUTH_ENABLED=true` (update `ui.route.host` to match your cluster route; note that `AUTH_ENABLED` is wired into `make deploy` only and is ignored by `make up`), or let a cluster-admin render the Secret and `OAuthClient` directly:
-
-```bash
-make deploy HELM_SET="--set auth.enabled=true --set ui.route.host=noka.apps.example.com --set auth.clientId=noka --set auth.createResources=true --set auth.clientSecret=<secret> --set auth.cookieSecret=<32-byte-secret>"
-```
-
-> **Note:** Keep `auth.enabled=false` for deployments running the in-cluster eval Job or fine-tuning pipeline legs, which call the BFF without a browser OAuth session.
+Set `AUTH_ENABLED=false` in `.env` for single-user anonymous demos or deployments running the in-cluster eval Job without a browser OAuth session.
 
 ### Swapping the Served GGUF (`cpu-dev` Path)
 
@@ -139,13 +132,19 @@ User-facing settings live in `.env` (copy from [`.env.example`](../.env.example)
 | `IMAGE_REGISTRY` | `quay.io/rh-ai-quickstart` | Container registry for application images |
 | `IMAGE_TAG` | `0.1.0` | Tag for application images |
 | `NAMESPACE` | `noka` | Target OpenShift namespace |
-| `SERVING_DEVICE` | `cpu` (`cpu-dev` in `.env.example`) | `cpu` (vLLM CPU + KServe), `gpu` (`values-gpu.yaml`), `cpu-dev` (`values-dev.yaml`), or `compose` |
+| `SERVING_DEVICE` | `gpu` | `gpu` (vLLM GPU + KServe, base model out of the box), `cpu` (vLLM CPU + KServe), `cpu-dev` (`values-dev.yaml`), or `compose` |
+| `GPU_PROFILE` | `custom` | `custom` (any available NVIDIA GPU), `l40s-48gb`, `a100-80gb`, or `a100-40gb` |
+| `SERVING_MAX_MODEL_LEN` | `32768` (`8192` on CPU) | Context window kept in sync across vLLM `--max-model-len`, `promotedMaxModelLen`, and OGX `maxTokens` |
+| `SERVING_GPU_MEMORY_UTILIZATION` | `0.9` | vLLM `--gpu-memory-utilization` fraction in `(0, 1]` |
+| `SERVING_TEMPERATURE` | `0` | vLLM default sampling temperature in `[0, 2]` |
 | `SERVING_CHECKPOINT_URI` | *(empty)* | Exact S3 URI of a promoted GPU checkpoint (`s3://<bucket>/models/openai/gpt-oss-20b/osft/<checkpoint>`) |
-| `ENABLE_GUARDRAILS` | *(profile default)* | Override NeMo Guardrails enablement in `make up` |
-| `AUTH_ENABLED` | `false` | Layer `chart/values-auth.yaml` for OpenShift `oauth-proxy` (`make deploy` only; ignored by `make up`) |
+| `ENABLE_GUARDRAILS` | `true` | Enable NeMo Guardrails input moderation and BFF output redaction |
+| `AUTH_ENABLED` | `true` | Enable OpenShift `oauth-proxy` per-user authentication (`AUTH_CLIENT_ID`, `AUTH_SECRET_NAME`, `UI_ROUTE_HOST`, `UI_ROUTE_TIMEOUT`) |
+| `BFF_REASONING_EFFORT` | *(empty)* | Optional OpenAI Responses `reasoning.effort` (`low`, `medium`, `high`) forwarded by BFF |
+| `MODEL_CACHE_SIZE` / `S4_STORAGE_SIZE` | `60Gi` / `60Gi` | PVC sizes for `model-cache` and `s4-data` |
 | `HF_TOKEN` | *(empty)* | Optional HuggingFace token applied as the `hf-token` Secret via stdin (only needed for gated models or `GSMA/ot-lite` eval pulls) |
 | `MODEL_URL` / `MODEL_NAME` | *(empty)* | `cpu-dev` GGUF download URL and optional MLflow registry name override |
-| `HELM_SET` | *(empty)* | Additional `--set` / `-f` flags forwarded to Helm (`make deploy` and `make helm-guard-render` only; ignored by `make up`) |
+| `HELM_EXTRA_ARGS` | *(empty)* | Additional `--set` / `-f` flags forwarded to Helm by `make up` (can be set in `.env` or on the command line) |
 
 ### BFF & UI
 
@@ -172,7 +171,7 @@ User-facing settings live in `.env` (copy from [`.env.example`](../.env.example)
 | `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` | `farbodtavakkoli/OTel-Embedding-109M` (`make up`) or `sentence-transformers/farbodtavakkoli/OTel-Embedding-109M` (local `seed-corpus`) / `768` | Embedding model and vector dimension. Do **not** include the `sentence-transformers/` prefix in `EMBEDDING_MODEL` when running `make up` (it is written straight to `embedding.modelId` and prefixed by the seed Job) |
 | `GSMA_ENABLED` / `GSMA_SOURCES` / `GSMA_PER_SOURCE` / `GSMA_3GPP_RELEASE` | `false` / `3gpp,etsi,oran,itu,tcc` / `5` / `Rel-19` | Optional GSMA standards subset fetch settings |
 | `MLFLOW_TRACKING_URI` | `https://mlflow.redhat-ods-applications.svc:8443` | Platform MLflow tracking URL |
-| `MLFLOW_CREATE_RBAC` | `false` (`make up`; ignored by `make deploy`, where Helm defaults `mlflow.rbac.create=true` and `pipelines.rbac.create=true`) | Controls whether `make up` creates both MLflow and pipeline RBAC bindings; set `MLFLOW_CREATE_RBAC=true` on fresh namespaces when authorized |
+| `MLFLOW_CREATE_RBAC` | `true` | Controls whether `make up` creates MLflow and pipeline RBAC bindings; set `MLFLOW_CREATE_RBAC=false` on restricted namespaces where admins pre-provision RBAC |
 
 ### Fine-Tuning, SDG Teacher & Evaluation
 
@@ -182,6 +181,7 @@ User-facing settings live in `.env` (copy from [`.env.example`](../.env.example)
 | `TEACHER_MODE` | `external` | `external` (call `TEACHER_API_URL`, recommended) or `in-cluster` (self-host the vLLM teacher; scale `sdg.teacher` GPUs/TP for `gpt-oss-120b` or use a smaller `TEACHER_MODEL`) |
 | `TEACHER_API_URL` / `TEACHER_API_KEY` | *(empty)* | External OpenAI-compatible teacher endpoint and optional bearer token (stored in `sdg-teacher-key` Secret) |
 | `TEACHER_MODEL` | `openai/gpt-oss-120b` | Teacher model ID used by SDG Hub flows (and served by `sdg-teacher` when `TEACHER_MODE=in-cluster`) |
+| `TEACHER_GPU_COUNT` / `TEACHER_CACHE_SIZE` | `2` / `70Gi` | GPU count (`--tensor-parallel-size` + `nvidia.com/gpu`) and weight-cache PVC size for `TEACHER_MODE=in-cluster` |
 | `DATASET_S3_KEY` | *(empty)* | Reuse a pre-generated S4 JSONL dataset (e.g. `sdg/sdg_output.jsonl`) instead of running SDG |
 
 See [docs/fine-tuning-pipeline.md](fine-tuning-pipeline.md) and [`.env.example`](../.env.example) for `OSFT_*`, `SDG_*`, `EVAL_HUB_*`, `PIPELINE_GATE_MODE`, `PIPELINE_DEMO_MIN_CORRECT`, and `EVAL_*` variables.
@@ -191,5 +191,5 @@ See [docs/fine-tuning-pipeline.md](fine-tuning-pipeline.md) and [`.env.example`]
 - **On-cluster inference:** No external AI API is called in the answer path; model serving, pgvector, S4, OGX, and Guardrails are cluster-local Services with no external Routes.
 - **Secret handling:** `make deploy` applies `HF_TOKEN` into the `hf-token` Secret over stdin (never via Helm `--set`). For bare Helm installs, pre-create `hf-token` (`HF_TOKEN` key) and `eval-judge-key` (`EVAL_JUDGE_API_KEY` key) where needed.
 - **Demo credentials:** Default cluster-internal credentials for pgvector (`postgres` / `rag_password`) and S4 (`s4admin` / `s4secret`) are for demo use only — rotate them via `--set` overrides for any non-demo deployment.
-- **Least-privilege RBAC:** Application pods run under a namespace-scoped ServiceAccount. The only ClusterRole-referencing RoleBindings are the optional MLflow and Data Science Pipelines bindings scoped to the release namespace. `make up` defaults to `MLFLOW_CREATE_RBAC=false` (disabling both bindings; set `MLFLOW_CREATE_RBAC=true` when authorized to create them), while `make deploy` defaults `mlflow.rbac.create=true` and `pipelines.rbac.create=true` (on restricted clusters, have an admin pre-provision them and pass `HELM_SET="--set mlflow.rbac.create=false --set pipelines.rbac.create=false"`).
+- **Least-privilege RBAC:** Application pods run under a namespace-scoped ServiceAccount. The only ClusterRole-referencing RoleBindings are the optional MLflow and Data Science Pipelines bindings scoped to the release namespace. `make up` defaults to `MLFLOW_CREATE_RBAC=true` (creating both bindings out of the box); on restricted clusters, have an admin pre-provision them and set `MLFLOW_CREATE_RBAC=false` in `.env`.
 - **TLS:** OpenShift Routes use edge TLS termination with HTTP-to-HTTPS redirect; in-cluster MLflow traffic uses TLS verified with the OpenShift service CA.

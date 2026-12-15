@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -47,6 +48,7 @@ RUN_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PINNED_IMAGE = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
 TAGGED_IMAGE = re.compile(r"[A-Za-z0-9._:-]+(?:/[A-Za-z0-9._-]+)+:[A-Za-z0-9._-]+")
 STORAGE_QUANTITY = re.compile(r"[1-9][0-9]*(?:Ki|Mi|Gi|Ti)")
+ROUTE_TIMEOUT = re.compile(r"[1-9][0-9]*(?:s|m|h)")
 EVAL_IMAGES = {
     "bootstrap": "EVAL_BOOTSTRAP_IMAGE",
     "trainer": "EVAL_TRAINER_IMAGE",
@@ -78,6 +80,17 @@ class Config:
     kfp_ca_file: Path | None
     context: str
     pgvector_fields: dict[str, str] = field(repr=False)
+    helm_extra_args: tuple[str, ...] = ()
+
+
+def parse_helm_extra_args(raw: str) -> tuple[str, ...]:
+    text = raw.strip()
+    if not text:
+        return ()
+    try:
+        return tuple(shlex.split(text))
+    except ValueError as error:
+        raise ValueError(f"HELM_EXTRA_ARGS is invalid: {error}") from error
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -481,7 +494,9 @@ def raw_checkpoint_prefix(values: dict) -> str:
     return f"{values['osft']['checkpointS3Prefix']}/{model}/"
 
 
-def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: str) -> None:
+def configure_model(
+    values: dict, env: dict[str, str], mode: str, checkpoint: str, *, run_finetune: bool = False
+) -> None:
     serving = values["serving"]
     original = serving["modelId"]
     student = alias(env, "STUDENT_MODEL", "MODEL_ID", original)
@@ -496,12 +511,23 @@ def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: st
         raise ValueError("STUDENT_MODEL's short name must be a DNS label up to 48 characters")
     models = values["llm-service"]["models"]
     original_name = original.rsplit("/", 1)[-1].lower()
+    require_promoted = mode == "gpu" and (run_finetune or bool(checkpoint))
     models[original_name]["enabled"] = False
-    models[model_name] = {**models[original_name], "id": student, "enabled": mode != "gpu"}
+    models[model_name] = {**models[original_name], "id": student, "enabled": not require_promoted}
     if mode in {"cpu", "gpu"}:
         configure_vllm_args(models[model_name], env)
+    if (temp := _serving_temperature(env)) is not None:
+        values["bff"]["ogxTemperature"] = str(temp)
+    if env.get("SERVING_MAX_MODEL_LEN"):
+        max_len = integer(env, "SERVING_MAX_MODEL_LEN", int(serving["promotedMaxModelLen"]))
+        serving["promotedMaxModelLen"] = max_len
+        values["ogx-ai"]["models"]["noka-llm"]["maxTokens"] = max_len
+        if mode in {"cpu", "gpu"}:
+            _set_cli_flag(models[model_name]["args"], "--max-model-len", str(max_len))
     serving.update(
-        modelId=student, promotedCheckpointUri=checkpoint, requirePromotedCheckpoint=mode == "gpu"
+        modelId=student,
+        promotedCheckpointUri=checkpoint,
+        requirePromotedCheckpoint=require_promoted,
     )
     if checkpoint:
         prefix = f"/models/{student}/osft/"
@@ -523,17 +549,62 @@ def configure_model(values: dict, env: dict[str, str], mode: str, checkpoint: st
         values["ogx-ai"]["models"]["noka-llm"]["url"] = f"http://{model_name}-vllm:80/v1"
 
 
+def _set_cli_flag(args: list[str], flag: str, value: str) -> None:
+    if flag in args:
+        args[args.index(flag) + 1] = value
+    else:
+        args.extend((flag, value))
+
+
+def _merge_generation_config(args: list[str], updates: dict[str, object]) -> None:
+    if "--override-generation-config" in args:
+        index = args.index("--override-generation-config")
+        try:
+            existing = json.loads(args[index + 1])
+        except json.JSONDecodeError:
+            raise ValueError(
+                "chart values carry an unparseable --override-generation-config"
+            ) from None
+        if not isinstance(existing, dict):
+            raise ValueError("--override-generation-config must be a JSON object")
+        existing.update(updates)
+        args[index + 1] = json.dumps(existing)
+    else:
+        args.extend(("--override-generation-config", json.dumps(updates)))
+
+
+def _serving_temperature(env: dict[str, str]) -> float | None:
+    temperature = env.get("SERVING_TEMPERATURE")
+    if not temperature:
+        return None
+    try:
+        temp_val = Decimal(temperature)
+    except InvalidOperation:
+        raise ValueError("SERVING_TEMPERATURE must be numeric") from None
+    if not temp_val.is_finite() or not 0 <= temp_val <= 2:
+        raise ValueError("SERVING_TEMPERATURE must be between 0 and 2")
+    return float(temp_val)
+
+
 def configure_vllm_args(model: dict, env: dict[str, str]) -> None:
     parser = env.get("SERVING_TOOL_CALL_PARSER")
     penalty = env.get("SERVING_REPETITION_PENALTY")
+    temperature = _serving_temperature(env)
+    gpu_mem = env.get("SERVING_GPU_MEMORY_UTILIZATION")
     disable_thinking = boolean(env, "SERVING_DISABLE_THINKING", False)
-    if not (parser or penalty or disable_thinking):
+    if not (parser or penalty or temperature is not None or gpu_mem or disable_thinking):
         return
     args = list(model["args"])
     if parser:
-        args[args.index("--tool-call-parser") + 1] = parser
+        _set_cli_flag(args, "--tool-call-parser", parser)
+    if gpu_mem:
+        parsed_mem = fraction(env, "SERVING_GPU_MEMORY_UTILIZATION", 0.9)
+        _set_cli_flag(args, "--gpu-memory-utilization", str(parsed_mem))
     if disable_thinking:
         args.extend(("--default-chat-template-kwargs", json.dumps({"enable_thinking": False})))
+    gen_updates: dict[str, object] = {}
+    if temperature is not None:
+        gen_updates["temperature"] = temperature
     if penalty:
         try:
             value = Decimal(penalty)
@@ -541,25 +612,9 @@ def configure_vllm_args(model: dict, env: dict[str, str]) -> None:
             raise ValueError("SERVING_REPETITION_PENALTY must be numeric") from None
         if not value.is_finite() or not 0 < value <= 2:
             raise ValueError("SERVING_REPETITION_PENALTY must be greater than 0 and at most 2")
-        if "--override-generation-config" in args:
-            index = args.index("--override-generation-config")
-            try:
-                existing = json.loads(args[index + 1])
-            except json.JSONDecodeError:
-                raise ValueError(
-                    "chart values carry an unparseable --override-generation-config"
-                ) from None
-            if not isinstance(existing, dict):
-                raise ValueError("--override-generation-config must be a JSON object")
-            existing["repetition_penalty"] = float(value)
-            args[index + 1] = json.dumps(existing)
-        else:
-            args.extend(
-                (
-                    "--override-generation-config",
-                    json.dumps({"repetition_penalty": float(value)}),
-                )
-            )
+        gen_updates["repetition_penalty"] = float(value)
+    if gen_updates:
+        _merge_generation_config(args, gen_updates)
     model["args"] = args
 
 
@@ -658,6 +713,14 @@ def configure_training(
         "SDG_COMPACT_INSTRUCTIONS", sdg["compactTeacherInstructions"]
     )
     sdg["teacherSecret"] = TEACHER_SECRET if env.get("TEACHER_API_KEY") else ""
+    if env.get("TEACHER_GPU_COUNT"):
+        teacher_gpus = integer(env, "TEACHER_GPU_COUNT", 2)
+        for scope in ("requests", "limits"):
+            sdg["teacher"]["resources"][scope]["nvidia.com/gpu"] = str(teacher_gpus)
+        sdg["teacher"]["args"] = list(sdg["teacher"]["args"])
+        _set_cli_flag(sdg["teacher"]["args"], "--tensor-parallel-size", str(teacher_gpus))
+    if teacher_cache := _typed(env, "TEACHER_CACHE_SIZE", STORAGE_QUANTITY):
+        sdg["teacher"]["cacheSize"] = teacher_cache
     osft = values["osft"]
     osft["enabled"] = False
     osft["trainJob"]["enabled"] = False
@@ -682,7 +745,7 @@ def configure_training(
     if entries := executor_tolerations(env):
         pipelines["executorTolerations"] = entries
     values["mlflow"]["enabled"] = boolean(env, "ENABLE_MLFLOW", run)
-    create_rbac = boolean(env, "MLFLOW_CREATE_RBAC", False)
+    create_rbac = boolean(env, "MLFLOW_CREATE_RBAC", True)
     values["mlflow"]["rbac"]["create"] = create_rbac
     pipelines["rbac"]["create"] = create_rbac
     values["mlflow"]["trackingUrl"] = public_url(
@@ -690,7 +753,7 @@ def configure_training(
     )
     if run and not values["mlflow"]["enabled"]:
         raise ValueError("automatic promotion requires an authorized MLflow registry")
-    values["guardrails"]["enabled"] = boolean(env, "ENABLE_GUARDRAILS", mode == "gpu")
+    values["guardrails"]["enabled"] = boolean(env, "ENABLE_GUARDRAILS", True)
     return teacher_mode
 
 
@@ -740,14 +803,15 @@ def _eval_image(env: dict[str, str], option: str) -> str:
     return image
 
 
-def configure_gate(values: dict, env: dict[str, str], namespace: str) -> bool:
+def configure_gate(values: dict, env: dict[str, str], namespace: str, *, run: bool = False) -> bool:
     gate = values["pipelines"].setdefault("gate", {})
     url = public_url(env, "EVAL_HUB_URL", gate.get("url", ""))
     provider = env.get("EVAL_HUB_PROVIDER_ID") or gate.get("providerId", "")
-    # EVAL_HUB_CREATE=true lets make up create the project's own EvalHub
-    # instance and register the provider, so a fresh cluster needs no
-    # manual Eval Hub setup.
-    create = boolean(env, "EVAL_HUB_CREATE", False)
+    # EvalHub is part of fine-tuning. EVAL_HUB_CREATE defaults to true for
+    # that run when no URL is set, and is ignored otherwise, so a normal
+    # deploy never provisions an instance.
+    requested = boolean(env, "EVAL_HUB_CREATE", True)
+    create = requested and run and not url and not provider
     if not url and not provider and not create:
         return False
     if bool(url) != bool(provider):
@@ -908,7 +972,13 @@ def validate_evaluation_policy(values: dict, env: dict[str, str], run: bool) -> 
 
 
 def prepare_values(
-    chart: Path, env: dict[str, str], mode: str, release: str, checkpoint: str
+    chart: Path,
+    env: dict[str, str],
+    mode: str,
+    release: str,
+    checkpoint: str,
+    *,
+    run_finetune: bool = False,
 ) -> dict:
     paths = [chart / "values.yaml"]
     if mode in OVERLAYS:
@@ -934,9 +1004,32 @@ def prepare_values(
     # which runs against the cluster before any render.
     values["auth"]["enabled"] = boolean(env, "AUTH_ENABLED", True)
     values["auth"]["clientId"] = env.get("AUTH_CLIENT_ID") or "noka"
+    if secret_name := env.get("AUTH_SECRET_NAME"):
+        values["auth"]["secretName"] = secret_name
+    values["ui"]["route"]["enabled"] = boolean(
+        env, "UI_ROUTE_ENABLED", values["ui"]["route"]["enabled"]
+    )
+    if route_host := env.get("UI_ROUTE_HOST"):
+        values["ui"]["route"]["host"] = route_host
+    if route_timeout := _typed(env, "UI_ROUTE_TIMEOUT", ROUTE_TIMEOUT):
+        values["ui"]["route"]["timeout"] = route_timeout
+    if env.get("BFF_MODEL_TIMEOUT_SECONDS"):
+        values["bff"]["modelTimeoutSeconds"] = str(
+            integer(env, "BFF_MODEL_TIMEOUT_SECONDS", int(values["bff"]["modelTimeoutSeconds"]))
+        )
+    if "BFF_REASONING_EFFORT" in env:
+        values["bff"]["ogxReasoningEffort"] = choice(
+            "BFF_REASONING_EFFORT",
+            env["BFF_REASONING_EFFORT"],
+            ("", "low", "medium", "high"),
+        )
+    if s4_size := _typed(env, "S4_STORAGE_SIZE", STORAGE_QUANTITY):
+        values["aws-compatible-storage"]["storage"]["data"]["size"] = s4_size
+    if cache_size := _typed(env, "MODEL_CACHE_SIZE", STORAGE_QUANTITY):
+        values["llm-service"]["modelCache"]["size"] = cache_size
     values["ogx-ai"]["models"]["noka-llm"]["enabled"] = False
     values["bootstrap"]["bucket"] = env.get("S4_BUCKET") or values["bootstrap"]["bucket"]
-    configure_model(values, env, mode, checkpoint)
+    configure_model(values, env, mode, checkpoint, run_finetune=run_finetune)
     if mode == "cpu-dev":
         configure_cpu_dev(values, env, chart, release)
     sync_s4_values(values)
@@ -965,21 +1058,25 @@ def resolve(
     env_file: Path,
     *,
     namespace_override: str | None = None,
+    helm_extra_args_override: str | None = None,
     judge_lookup: Callable | None = None,
 ) -> Config:
-    env = read_env(env_file)
+    if not env_file.exists() and env_file == Path(".env"):
+        env: dict[str, str] = {}
+    else:
+        env = read_env(env_file)
     if namespace_override is not None:
         env["NAMESPACE"] = namespace_override
     chart = root / "chart"
-    mode = choice("DEPLOYMENT_MODE", alias(env, "DEPLOYMENT_MODE", "SERVING_DEVICE", "cpu"), MODES)
+    mode = choice("DEPLOYMENT_MODE", alias(env, "DEPLOYMENT_MODE", "SERVING_DEVICE", "gpu"), MODES)
     namespace = name_for_cluster(env, "NAMESPACE", 63)
     release = name_for_cluster(env, "HELM_RELEASE", 53)
     run = boolean(env, "RUN_FINETUNE_PIPELINE", False)
     checkpoint = alias(env, "PROMOTED_CHECKPOINT_URI", "SERVING_CHECKPOINT_URI")
     manifest_uri, manifest_sha256 = validate_inputs(env, mode, run, checkpoint)
     dataset = alias(env, "DATASET_S3_KEY", "OSFT_TRAIN_DATA_S3_KEY")
-    values = prepare_values(chart, env, mode, release, checkpoint)
-    profile = choice("GPU_PROFILE", env.get("GPU_PROFILE") or "l40s-48gb", tuple(GPU_PROFILES))
+    values = prepare_values(chart, env, mode, release, checkpoint, run_finetune=run)
+    profile = choice("GPU_PROFILE", env.get("GPU_PROFILE") or "custom", tuple(GPU_PROFILES))
     if mode == "gpu":
         configure_gpu(values, env, profile)
     teacher_mode = configure_training(values, env, run, mode, dataset)
@@ -992,11 +1089,17 @@ def resolve(
         if judge_lookup
         else None
     )
-    split_gate = configure_gate(values, env, namespace)
+    split_gate = configure_gate(values, env, namespace, run=run)
     configure_evaluation(values, env, run and not split_gate, lookup)
     configure_comparison_profile(values, env)
     validate_evaluation_policy(values, env, run and not split_gate)
     pgvector_fields = configure_pgvector(values, env)
+    raw_extra_args = (
+        env.get("HELM_EXTRA_ARGS", "")
+        if helm_extra_args_override is None
+        else helm_extra_args_override
+    )
+    helm_extra_args = parse_helm_extra_args(raw_extra_args)
     return Config(
         namespace=namespace,
         release=release,
@@ -1018,4 +1121,5 @@ def resolve(
         kfp_ca_file=local_path(env_file.parent, env, "KFP_CA_FILE", directory=False),
         context=env.get("KUBE_CONTEXT", ""),
         pgvector_fields=pgvector_fields,
+        helm_extra_args=helm_extra_args,
     )

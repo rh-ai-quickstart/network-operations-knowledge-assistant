@@ -92,7 +92,9 @@ def configure_auth(cluster: Cluster, config: Config) -> None:
     if not cluster.allowed("create", "pods/exec"):
         raise UpError("AUTH_ENABLED needs create permission on pods/exec (chat verification).")
     ui = service_name(config.values, config.release, "ui")
-    route["host"] = _existing_route_host(cluster, ui) or _assigned_route_host(cluster, ui)
+    route["host"] = (
+        route.get("host") or _existing_route_host(cluster, ui) or _assigned_route_host(cluster, ui)
+    )
     _require_oauth_prerequisites(cluster, config, route["host"])
 
 
@@ -175,10 +177,21 @@ def gpu_placement(cluster: Cluster, config: Config) -> None:
             f"Profile needs {requested} GPU nodes. Reduce OSFT_NUM_NODES or add capacity."
         )
     if config.run_finetune and config.teacher_mode == "in-cluster" and not config.dataset_s3_key:
-        if not any(_gpu_count(node) >= 2 for node in nodes):
+        teacher_gpus = _teacher_gpus(config.values)
+        if not any(_gpu_count(node) >= teacher_gpus for node in nodes):
             raise UpError(
-                "The teacher needs two qualified GPUs on one node. Use an external teacher or prebuilt dataset."
+                f"The teacher needs {teacher_gpus} qualified GPUs on one node. "
+                "Use an external teacher or prebuilt dataset."
             )
+
+
+def _teacher_gpus(values: dict) -> int:
+    resources = values.get("sdg", {}).get("teacher", {}).get("resources", {})
+    return int(
+        resources.get("requests", {}).get(
+            GPU_RESOURCE, resources.get("limits", {}).get(GPU_RESOURCE, 2)
+        )
+    )
 
 
 def capacity_with_serving(
@@ -199,7 +212,7 @@ def capacity_with_serving(
     ]
     workers = int(values["osft"]["numNodes"]) if training else 1
     return sum(devices >= 1 for devices in free) >= workers and (
-        not teacher or max(free, default=0) >= 2
+        not teacher or max(free, default=0) >= _teacher_gpus(values)
     )
 
 
