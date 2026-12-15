@@ -1,110 +1,66 @@
-# Fine-tuning pipeline (Data Science Pipelines)
+# Fine-tuning pipelines (Data Science Pipelines)
 
-The fine-tuning chain — SDG → OSFT TrainJob → three-way candidate
-evaluation → promotion gate → MLflow registry — as a single versioned KFP
-pipeline (APPENG-7105). The chain's steps are the same bootstrap/evals/
-trainer entry points the manual Jobs use; what this package adds is the
-orchestration: step ordering, artifact handoff, wall-clock deadlines, the
-always-runs teardown, and the promotion gate INSIDE the pipeline
-(closes GAP-14 — a green run means a promoted checkpoint, a red one
-means nothing was staged or registered).
+This package contains:
 
-## The chain
+- **`noka_pipeline`** — KFP v2 pipeline definitions, compilation (`compile.py`), and submission (`trigger.py`) for OpenShift AI Data Science Pipelines (DSPA).
+- **`noka_cli`** — the `make preflight` / `make up` orchestrator that reconciles Helm deployments, optionally provisions an `EvalHub` instance, compiles and submits pipelines, validates receipts, and activates promoted checkpoints.
 
-| Step | Image | What it does |
-|------|-------|--------------|
-| `eval-preflight` | `noka-evals` | Resolves the pinned evaluation inputs (base revision, dataset key, MCQ revisions, corpus manifest) and decides whether this run evaluates at all — development runs against a reused dataset produce the raw checkpoint and skip the evaluation tail |
-| `sdg` | `noka-bootstrap` | Regenerates the SDG training data against the shared in-cluster teacher |
-| `osft-train` | `noka-bootstrap` | Applies a per-run TrainJob (`osft-train-<runId>`) running the OSFT trainer and waits for it; resumes from the previous promoted checkpoint when one is configured |
-| `verify-candidate` | `noka-bootstrap` | Verifies the staged checkpoint artifact (manifest and SHA-256) before any GPU serving leg starts |
-| `serve-base` → `collect base` | `noka-bootstrap` / `noka-evals` | Stands up the run's private base-model predictor (vLLM) and collects the base leg's responses |
-| `serve OSFT` → `collect osft` | `noka-bootstrap` / `noka-evals` | Same for the OSFT candidate, after the base leg's stack is torn down |
-| `serve and seed OSFT+RAG` → `collect osft-rag` | `noka-bootstrap` / `noka-evals` | Reuses the still-running OSFT candidate predictor and adds a private RAG stack (OGX + pgvector + BFF, seeded from the frozen corpus), then collects the RAG leg |
-| `eval-score` | `noka-evals` | Scores all three legs: LLM-judge correctness/refusal/contrast, telecom MCQ benchmarks (base vs OSFT), RAGAS on the OSFT+RAG leg |
-| `eval-gate` | `noka-evals` | Applies the comparison gate (`evals.gate_publish`) and publishes the run-scoped `gate.json` receipt; the verdict routes the run |
-| `promote` | `noka-bootstrap` | Only on a passed gate: stages the checkpoint from the raw S4 prefix to the gated `models/` prefix and registers it in the platform MLflow registry (with parent-checkpoint lineage) |
-| `reject-candidate` | `noka-evals` | Only on a failed gate: fails the run so nothing is staged or registered |
-| `eval-endpoints-down` | `noka-bootstrap` | Exit handler: deletes the per-run endpoints (trainer, predictors, RAG stack) whether the run succeeds, fails, or is killed — a leaked eval InferenceService would hold GPU capacity |
+For the end-to-end operator guide, hardware sizing, and Eval Hub setup, see [`docs/fine-tuning-pipeline.md`](../../docs/fine-tuning-pipeline.md).
 
-The three evaluation legs run sequentially against private per-run
-serving stacks, not the deployed chatbot: the base predictor is torn
-down before the candidate starts, and the RAG leg reuses the candidate's
-predictor (adding only the private RAG stack) — two predictors per run,
-one GPU's worth of serving capacity at a time. The scorer asserts the
-base and candidate legs really hit different predictors. Caching is
-disabled on every step: a cache-hit teardown
-would skip the delete, and a cache-hit eval would score a stale
-checkpoint.
+## Split train and candidate-gate pipelines
+
+![Split KFP Fine-Tuning and Eval Hub Candidate Gate](../../docs/images/noka-finetune-pipeline.jpg)
+
+When Eval Hub gating is configured (`pipelines.gate.url` set or `EVAL_HUB_CREATE=true` via `make up`), the fine-tuning workflow compiles and deploys as **two independent KFP pipelines** so training and evaluation can run separately and the gate can reuse GPUs vacated by the trainer:
+
+1. **`noka-fine-tuning`** (`chart/files/pipeline-train-manifest.yaml`):
+   - Resolves pinned inputs and either generates synthetic training data via **SDG Hub** or reuses a validated dataset (`dataset_s3_key`).
+   - Launches a per-run OSFT `TrainJob` (`osft-train-<runId>`) via Kubeflow Trainer v2 + Red Hat Training Hub (resuming from the previous promoted checkpoint when configured).
+   - Verifies the raw checkpoint manifest and SHA-256 digest and publishes `candidate.json`.
+2. **`noka-candidate-gate`** (`chart/files/pipeline-gate-manifest.yaml`):
+   - Accepts any compatible checkpoint URI (`checkpoint_uri`) and validates its manifest.
+   - Stands up ephemeral per-run serving endpoints (one GPU's worth of serving capacity at a time) and submits the tenant-scoped `telecom-qa` benchmark through **Eval Hub**:
+     - **`report` mode:** scores the candidate on 5 randomly sampled TeleQnA questions against `pipelines.gate.demoMinCorrect` (default `2`) without automatic promotion.
+     - **`enforce` mode:** compares pinned base model (no RAG), OSFT candidate (no RAG), and OSFT candidate + isolated RAG on the same seeded 5-question TeleQnA sample (with base-score caching when revision and benchmark config match).
+   - On a passing `enforce` gate, stages the checkpoint to `models/<base>/osft/<checkpoint>` in S4, registers it in the platform **MLflow Model Registry** with parent-checkpoint lineage, and writes `gate.json` and `promotion.json`. On failure, stops before promotion.
+   - Tears down all per-run endpoints in an always-run exit handler (`eval-endpoints-down`).
+
+> **Legacy combined manifest (`chart/files/pipeline-manifest.yaml`):** When `pipelines.gate.url` is unset, `chart/templates/pipeline.yaml` falls back to rendering the legacy single-pipeline manifest (with in-pipeline lm-eval/RAGAS/judge scoring and optional `pipelines.evalReuseCollectionsRunId` collection reuse).
+
+Caching is disabled on every step so teardown always executes and evaluation never scores a stale checkpoint.
 
 ## Configuration split
 
-What model and stack the pipeline targets is baked from chart values at
-**compile time** (the chart is the single source of truth): step images,
-the base model and its serving shape (vLLM args, resources,
-tolerations), the SDG teacher, the judge/embedding endpoints, the
-MLflow endpoints, and the evaluation quality profile. The **target
-namespace is not baked**: the compiled manifest carries a `NAMESPACE`
-placeholder that `chart/templates/pipeline.yaml` substitutes with the
-Helm release namespace at render time, so one manifest deploys into any
-namespace. How hard one run trains is a **per-run pipeline parameter**:
-`epochs`, `effective_batch_size`, `learning_rate`,
-`unfreeze_rank_ratio` (defaults from the chart's `osft` block), plus
-`dataset_s3_key` (reuse an existing SDG JSONL instead of regenerating),
-`evaluate_reused_dataset`, `wait_for_teacher_release`, and the frozen
-corpus manifest pair (`corpus_manifest_uri` / `corpus_manifest_sha256`).
-
-`make up` (the `noka_cli` entry point) resolves the same knobs from
-`.env` — see `.env.example` for the full list (`EVAL_*`, `SDG_*`,
-`OSFT_*`, `TEACHER_*`). Pipeline runs **require** an independent judge
-endpoint: `EVAL_JUDGE_URL`, `EVAL_JUDGE_MODEL`, and `EVAL_JUDGE_REVISION`
-must all be set, and the judge model must differ from the student. (The
-self-judging fallback — the model under evaluation grading its own
-answers — exists only in the standalone evals CLI/Job path, not in the
-pipeline.)
-
-**Evaluation quality profile.** `EVAL_QUALITY_PROFILE` selects the
-gate's rubric version: `strict` (default, `noka-three-way-v1`) applies
-hard improvement checks and full thresholds; `demo`
-(`noka-three-way-demo-v2`) makes the improvement checks advisory and
-lowers the absolute floors, for small-model smoke tests only. See the
-main README's fine-tuning section for the exact thresholds.
+- **Baked at compile time** (from `chart/values.yaml` + overlays / `.env`): step images, base model and serving shape (vLLM args, resources, tolerations), SDG teacher, judge/embedding endpoints, MLflow settings, Eval Hub gate mode, and step wall-clock timeouts.
+- **Substituted at Helm render time:** target `NAMESPACE`, KServe deployment mode (`NOKA_KSERVE_DEPLOYMENT_MODE`), and Eval Hub placeholders (`NOKA_EVAL_HUB_URL`, `NOKA_EVAL_HUB_TENANT`, `NOKA_EVAL_HUB_PROVIDER_ID`) in `chart/templates/pipeline.yaml`, so compiled manifests remain namespace-agnostic.
+- **Per-run pipeline parameters:**
+  - `noka-fine-tuning`: `epochs`, `effective_batch_size`, `learning_rate`, `unfreeze_rank_ratio`, `dataset_s3_key`, `wait_for_teacher_release`, etc.
+  - `noka-candidate-gate`: `checkpoint_uri` (plus `corpus_manifest_uri` and `corpus_manifest_sha256` in `enforce` mode).
 
 ## Make targets
 
-```sh
-# Regenerate chart/files/pipeline-manifest.yaml (Pipeline +
-# PipelineVersion CRs) from the chart values. Re-run when images, the
-# base model, the serving shape, or MLflow endpoints change — the
-# manifest is a compiled artifact, never hand-edited.
-make pipelines-compile [SERVING_DEVICE=gpu]
+```bash
+# Compile manifests from your .env profile (same resolver as `make up`)
+make pipelines-compile
 
-# Submit a run against the deployed DSPA (kfp.Client via the
-# operator-created ds-pipeline Route, token from `oc whoami -t`).
-make pipeline-run [PIPELINE_PARAMS="--param epochs=5 --param learning_rate=5e-5"]
+# Refresh the checked-in default chart manifests (legacy, train, and gate)
+make pipelines-compile PIPELINE_COMPILE_DEFAULTS=1
+
+# Submit a standalone training run against the deployed DSPA
+make pipeline-run PIPELINE_LEG=train PIPELINE_PARAMS="--param epochs=1 --param dataset-s3-key=sdg/sdg_output.jsonl"
+
+# Submit a standalone candidate-gate run for an existing checkpoint
+make pipeline-run PIPELINE_LEG=gate PIPELINE_PARAMS="--param checkpoint-uri=s3://<bucket>/checkpoints/..."
 ```
 
-Deploying the pipeline itself is the chart's job: `pipelines.enabled`
-deploys the DSPA, renders the compiled CRs, and the run-pod RBAC. The
-run pods use the DSPO-created `pipeline-runner-<pipelines.name>`
-ServiceAccount; the chart's `pipeline-runner-<pipelines.name>-noka-steps`
-Role/RoleBinding grants that ServiceAccount the extra permissions the
-steps need. The
-CRs land in whatever namespace the release targets (`make deploy
-NAMESPACE=<ns>`, default `noka`) — the manifest is namespace-agnostic
-and needs no per-namespace recompile (see
-`chart/templates/pipeline.yaml`).
+Deploying the pipelines is handled by the Helm chart (`pipelines.enabled=true`): it deploys the DSPA, renders the compiled `Pipeline` + `PipelineVersion` CRs, and provisions the `pipeline-runner-<pipelines.name>-noka-steps` Role/RoleBinding.
 
 ## Development
 
-```sh
+```bash
+cd packages/pipeline
 uv sync
 uv run pytest
 ```
 
-Tests compile the pipeline in-process and assert on the compiled IR:
-the step chain inside the exit handler, placeholders in args only
-(kfp-launcher constraint), the artifact handoff, per-leg endpoint
-targeting and teardown ordering, secret/configmap wiring, deadlines,
-and the serving args following the configured base model.
-`test_compile.py` runs against both a synthetic minimal values file and
-the real `chart/values.yaml`.
+The test suite covers in-process compilation of the train, gate, and legacy manifests, CLI preflight and `make up` reconciliation, Eval Hub discovery/registration, resilience/retries, and trigger parameter parsing without requiring a live cluster.
