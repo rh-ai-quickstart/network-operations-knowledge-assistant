@@ -1,6 +1,10 @@
 """OAuth posture resolution and the authenticated chat verification."""
 
 import json
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import Mock
 from urllib.error import HTTPError
 
@@ -55,8 +59,11 @@ def _ready_cluster():
     return _cluster(
         {
             "route": {"spec": {"host": HOST}},
-            "oauthclient": {"redirectURIs": [CALLBACK]},
-            "secret": {"metadata": {"name": "noka-oauth-proxy"}},
+            "oauthclient": {"grantMethod": "auto", "redirectURIs": [CALLBACK]},
+            "secret": {
+                "metadata": {"name": "noka-oauth-proxy"},
+                "data": {"client-secret": "Y2xpZW50", "cookie-secret": "Y29va2ll"},
+            },
         }
     )
 
@@ -89,7 +96,9 @@ def test_missing_route_host_is_computed_from_the_cluster_domain():
     config = _config()
     cluster = _ready_cluster()
     cluster.get = Mock(
-        side_effect=lambda kind, name="": {"oauthclient": {"redirectURIs": []}}.get(kind, {})
+        side_effect=lambda kind, name="": {
+            "oauthclient": {"grantMethod": "auto", "redirectURIs": []}
+        }.get(kind, {})
     )
     with pytest.raises(UpError, match="redirect URI"):
         configure_auth(cluster, config)
@@ -104,27 +113,59 @@ def test_missing_oauth_client_fails_with_setup_hint():
         configure_auth(cluster, config)
 
 
+def test_oauth_client_requires_auto_grant_method():
+    config = _config()
+    cluster = _ready_cluster()
+    cluster.get = Mock(
+        side_effect=lambda kind, name="": {
+            "route": {"spec": {"host": HOST}},
+            "oauthclient": {"grantMethod": "prompt", "redirectURIs": [CALLBACK]},
+            "secret": {
+                "metadata": {"name": "noka-oauth-proxy"},
+                "data": {"client-secret": "Y2xpZW50", "cookie-secret": "Y29va2ll"},
+            },
+        }.get(kind, {})
+    )
+    with pytest.raises(UpError, match="grantMethod: auto"):
+        configure_auth(cluster, config)
+
+
 def test_redirect_uri_must_match_the_route_host():
     config = _config()
     cluster = _ready_cluster()
     cluster.get = Mock(
         side_effect=lambda kind, name="": {
             "route": {"spec": {"host": HOST}},
-            "oauthclient": {"redirectURIs": ["https://elsewhere.test/oauth2/callback"]},
-            "secret": {"metadata": {"name": "noka-oauth-proxy"}},
+            "oauthclient": {
+                "grantMethod": "auto",
+                "redirectURIs": ["https://elsewhere.test/oauth2/callback"],
+            },
+            "secret": {
+                "metadata": {"name": "noka-oauth-proxy"},
+                "data": {"client-secret": "Y2xpZW50", "cookie-secret": "Y29va2ll"},
+            },
         }.get(kind, {})
     )
     with pytest.raises(UpError, match=f"redirect URI {CALLBACK}"):
         configure_auth(cluster, config)
 
 
-def test_missing_proxy_secret_fails():
+@pytest.mark.parametrize(
+    "secret",
+    [
+        {},
+        {"metadata": {"name": "noka-oauth-proxy"}, "data": {"client-secret": "Y2xpZW50"}},
+        {"metadata": {"name": "noka-oauth-proxy"}, "data": {"cookie-secret": "Y29va2ll"}},
+    ],
+)
+def test_missing_or_incomplete_proxy_secret_fails(secret):
     config = _config()
     cluster = _ready_cluster()
     cluster.get = Mock(
         side_effect=lambda kind, name="": {
             "route": {"spec": {"host": HOST}},
-            "oauthclient": {"redirectURIs": [CALLBACK]},
+            "oauthclient": {"grantMethod": "auto", "redirectURIs": [CALLBACK]},
+            "secret": secret,
         }.get(kind, {})
     )
     with pytest.raises(UpError, match="noka-oauth-proxy"):
@@ -147,15 +188,58 @@ def test_chat_verification_checks_the_barrier_and_execs_the_bff(monkeypatch, rej
     values = {
         "auth": {"enabled": True},
         "ui": {"route": {"enabled": True}},
-        "global": {"prefixedServiceNames": False},
+        "global": {"prefixedServiceNames": True},
     }
     monkeypatch.setattr(checks, "request", _authenticated_probes(rejected))
     if rejected:
-        checks._test_chat(cluster, f"https://{HOST}", values, "noka")
+        checks._test_chat(cluster, f"https://{HOST}", values)
     else:
         with pytest.raises(UpError, match="Unauthenticated chat was served"):
-            checks._test_chat(cluster, f"https://{HOST}", values, "noka")
+            checks._test_chat(cluster, f"https://{HOST}", values)
     exec_calls = [call for call in cluster.oc.call_args_list if call.args[0] == "exec"]
     assert len(exec_calls) == (1 if rejected else 0)
     if rejected:
+        assert exec_calls[0].args[1] == "deployment/bff"
         assert exec_calls[0].args[-2:] == (SITE_DOWN, "operator")
+
+
+def test_smoke_chat_python_streams_sse_bytes_and_forwards_identity():
+    received = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            received["path"] = self.path
+            received["user"] = self.headers["X-Forwarded-User"]
+            received["body"] = json.loads(self.rfile.read(length))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(SSE_ANSWER.encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        script = checks.SMOKE_CHAT_PYTHON.replace(
+            "http://127.0.0.1:8000/api/chat", f"http://127.0.0.1:{port}/api/chat"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script, SITE_DOWN, "operator"],
+            capture_output=True,
+            check=True,
+        )
+    finally:
+        thread.join(timeout=5)
+        server.server_close()
+
+    assert received == {
+        "path": "/api/chat",
+        "user": "operator",
+        "body": {"message": SITE_DOWN},
+    }
+    assert checks._chat_completed(completed.stdout)

@@ -445,9 +445,9 @@ def test_hotel_wifi_requires_a_served_troubleshooting_answer(monkeypatch, reply,
     values = {"auth": {"enabled": False}}
     if error:
         with pytest.raises(UpError, match=error):
-            checks._check_hotel_wifi(Mock(), values, "noka", "https://chat.test")
+            checks._check_hotel_wifi(Mock(), values, "https://chat.test")
     else:
-        checks._check_hotel_wifi(Mock(), values, "noka", "https://chat.test")
+        checks._check_hotel_wifi(Mock(), values, "https://chat.test")
     assert request.call_args.args[1] == {"message": checks.HOTEL_WIFI_QUESTION}
 
 
