@@ -2,7 +2,7 @@
 
 import json
 from collections import Counter
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from .cluster import Cluster, UpError, healthy, request, wait_for
 from .config import Config, apply_gpu_taint, model_dns_name
@@ -11,6 +11,21 @@ from .release import service_name
 PREDICTOR_TIMEOUT = 30 * 60
 INFRA_TIMEOUT = 15 * 60
 CHAT_TIMEOUT = 300
+OAUTH_CALLBACK_PATH = "/oauth2/callback"
+# Streams one chat answer from the BFF's own pod: the loopback hop is the
+# interface the oauth-proxy vouches from, so the request carries a trusted
+# identity without a browser login.
+SMOKE_CHAT_PYTHON = f"""
+import json, shutil, sys, urllib.request
+
+request = urllib.request.Request(
+    "http://127.0.0.1:8000/api/chat",
+    data=json.dumps({{"message": sys.argv[1]}}).encode(),
+    headers={{"Content-Type": "application/json", "X-Forwarded-User": sys.argv[2]}},
+)
+with urllib.request.urlopen(request, timeout={CHAT_TIMEOUT}) as response:
+    shutil.copyfileobj(response, sys.stdout)
+"""
 HOTEL_WIFI_QUESTION = (
     "I’m connected to the hotel Wi-Fi, but the sign-in page won’t open. How can I troubleshoot it?"
 )
@@ -61,6 +76,58 @@ def preflight(cluster: Cluster, config: Config) -> None:
         )
     if config.mode == "gpu":
         gpu_placement(cluster, config)
+    configure_auth(cluster, config)
+
+
+def configure_auth(cluster: Cluster, config: Config) -> None:
+    """Resolve the OAuth posture before any render: the route host is baked
+    into the proxy redirect URL and the OAuthClient redirect URI, and a
+    reconcile must not silently drop the per-user barriers."""
+    auth = config.values["auth"]
+    if not auth["enabled"]:
+        return
+    route = config.values["ui"]["route"]
+    if not route["enabled"]:
+        raise UpError("AUTH_ENABLED requires the UI route: the OAuth redirect needs a public host.")
+    if not cluster.allowed("create", "pods/exec"):
+        raise UpError("AUTH_ENABLED needs create permission on pods/exec (chat verification).")
+    ui = service_name(config.values, config.release, "ui")
+    route["host"] = _existing_route_host(cluster, ui) or _assigned_route_host(cluster, ui)
+    _require_oauth_prerequisites(cluster, config, route["host"])
+
+
+def _existing_route_host(cluster: Cluster, ui: str) -> str:
+    return cluster.get("route", ui).get("spec", {}).get("host", "")
+
+
+def _assigned_route_host(cluster: Cluster, ui: str) -> str:
+    """Host the OpenShift router assigns to a route that does not exist yet."""
+    domain = json.loads(cluster.oc("get", "ingresses.config/cluster", "-o", "json"))["spec"][
+        "domain"
+    ]
+    return f"{ui}-{cluster.namespace}.{domain}"
+
+
+def _require_oauth_prerequisites(cluster: Cluster, config: Config, host: str) -> None:
+    auth = config.values["auth"]
+    callback = f"https://{host}{OAUTH_CALLBACK_PATH}"
+    if not cluster.allowed("get", "oauthclients"):
+        raise UpError("AUTH_ENABLED validation needs get permission on oauthclients.")
+    client = cluster.get("oauthclient", auth["clientId"])
+    if not client:
+        raise UpError(
+            f"AUTH_ENABLED: OAuthClient '{auth['clientId']}' is missing. Create it with "
+            f"grantMethod Auto and redirect URI {callback} (see chart/values-auth.yaml)."
+        )
+    if callback not in client.get("redirectURIs", []):
+        raise UpError(
+            f"AUTH_ENABLED: OAuthClient '{auth['clientId']}' must list redirect URI {callback}."
+        )
+    if not cluster.get("secret", auth["secretName"]):
+        raise UpError(
+            f"AUTH_ENABLED: Secret '{auth['secretName']}' with client-secret and "
+            "cookie-secret keys is missing (see chart/values-auth.yaml)."
+        )
 
 
 def _require_apis(cluster: Cluster, version: str, kinds: set[str]) -> None:
@@ -359,10 +426,10 @@ def verify_chat(cluster: Cluster, values: dict, release: str) -> str:
     if values["ui"]["route"]["enabled"]:
         route = cluster.get("route", ui)
         url = f"https://{route['spec']['host']}"
-        _test_chat(url)
+        _test_chat(cluster, url, values, release)
         return url
     with cluster.forward(f"service/{ui}", 8080) as endpoint:
-        _test_chat(endpoint)
+        _test_chat(cluster, endpoint, values, release)
     return f"oc -n {cluster.namespace} port-forward service/{ui} 8080:8080"
 
 
@@ -376,32 +443,72 @@ def _route_host(cluster: Cluster, name: str) -> str:
     return ""
 
 
-def _test_chat(url: str) -> None:
+def _test_chat(cluster: Cluster, url: str, values: dict, release: str) -> None:
     request(url + "/")
     request(url + "/health")
     request(url + "/ready")
-    answer = request(
-        url + "/api/chat",
-        {"message": "A cell site reports SITE_DOWN. What is the first triage step?"},
-        timeout=CHAT_TIMEOUT,
-    )
+    message = "A cell site reports SITE_DOWN. What is the first triage step?"
+    if values["auth"]["enabled"]:
+        _require_rejected_chat(url)
+    answer = _ask_chat(cluster, values, release, url, message)
     if not _chat_completed(answer):
         raise UpError("Chat verification returned no completed answer with healthy dependencies.")
+
+
+def _ask_chat(cluster: Cluster, values: dict, release: str, url: str, message: str) -> bytes:
+    """One chat answer, through the public path or — when the OAuth barrier
+    is up — straight to the BFF from its own pod."""
+    if values["auth"]["enabled"]:
+        return _chat_from_bff(cluster, values, release, message)
+    return request(url + "/api/chat", {"message": message}, timeout=CHAT_TIMEOUT)
+
+
+def _require_rejected_chat(url: str) -> None:
+    try:
+        request(url + "/api/chat", {"message": "authentication probe"})
+    except HTTPError as error:
+        if error.code in (401, 403):
+            return
+        raise
+    raise UpError("Unauthenticated chat was served although AUTH_ENABLED is on.")
+
+
+def _chat_from_bff(cluster: Cluster, values: dict, release: str, message: str) -> bytes:
+    """The exec'd request originates on the pod's loopback interface — the
+    hop the oauth-proxy vouches from — so it carries the operator's own
+    identity without a browser login."""
+    bff = service_name(values, release, "bff")
+    user = cluster.oc("whoami").strip()
+    output = cluster.oc(
+        "exec",
+        f"deployment/{bff}",
+        "-c",
+        "bff",
+        "--",
+        "python3",
+        "-c",
+        SMOKE_CHAT_PYTHON,
+        message,
+        user,
+        timeout=CHAT_TIMEOUT,
+    )
+    return output.encode()
 
 
 def check_served_hotel_wifi(cluster: Cluster, release: str) -> None:
     values = json.loads(cluster.helm("get", "values", release, "--all", "-o", "json"))
     ui = service_name(values, release, "ui")
     if values["ui"]["route"]["enabled"]:
-        _check_hotel_wifi(f"https://{cluster.get('route', ui)['spec']['host']}")
+        url = f"https://{cluster.get('route', ui)['spec']['host']}"
+        _check_hotel_wifi(cluster, values, release, url)
     else:
         with cluster.forward(f"service/{ui}", 8080) as endpoint:
-            _check_hotel_wifi(endpoint)
+            _check_hotel_wifi(cluster, values, release, endpoint)
     print("Hotel Wi-Fi smoke check passed.")
 
 
-def _check_hotel_wifi(url: str) -> None:
-    answer = request(url + "/api/chat", {"message": HOTEL_WIFI_QUESTION}, timeout=CHAT_TIMEOUT)
+def _check_hotel_wifi(cluster: Cluster, values: dict, release: str, url: str) -> None:
+    answer = _ask_chat(cluster, values, release, url, HOTEL_WIFI_QUESTION)
     events = (
         json.loads(line[6:]) for line in answer.decode().splitlines() if line.startswith("data: ")
     )

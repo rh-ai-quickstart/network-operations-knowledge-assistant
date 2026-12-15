@@ -63,6 +63,9 @@ def test_pins_compile_into_rendered_pipeline(tmp_path, monkeypatch, capsys):
     release = Release(cluster, config.release, ROOT, tmp_path)
     controller = Orchestrator(config, cluster, release, retry_failed=False)
     monkeypatch.setattr("noka_cli.deploy.preflight", Mock())
+    # preflight normally resolves this (checks.configure_auth); the stub above
+    # bypasses it, so the host the render derives the redirect URL from is set here.
+    config.values["ui"]["route"]["host"] = "chat.apps.test"
     controller.prepare()
     manifests = release.render(config.values)
     version = next(manifest for manifest in manifests if manifest["kind"] == "PipelineVersion")

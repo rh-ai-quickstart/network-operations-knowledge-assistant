@@ -928,6 +928,12 @@ def prepare_values(
         ("Standard", "RawDeployment"),
     )
     values.setdefault("orchestration", {})["enabled"] = True
+    # OAuth is the default posture: a reconcile used to build its own values
+    # and silently deploy the chatbot without per-user barriers. The route
+    # host and cluster prerequisites are resolved in checks.configure_auth,
+    # which runs against the cluster before any render.
+    values["auth"]["enabled"] = boolean(env, "AUTH_ENABLED", True)
+    values["auth"]["clientId"] = env.get("AUTH_CLIENT_ID") or "noka"
     values["ogx-ai"]["models"]["noka-llm"]["enabled"] = False
     values["bootstrap"]["bucket"] = env.get("S4_BUCKET") or values["bootstrap"]["bucket"]
     configure_model(values, env, mode, checkpoint)

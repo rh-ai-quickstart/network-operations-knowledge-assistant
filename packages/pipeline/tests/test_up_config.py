@@ -128,6 +128,18 @@ def test_cpu_dev_defaults_to_existing_small_gguf(tmp_path):
     assert config.values["embedding"]["provider"] == "inline"
 
 
+def test_auth_is_the_default_posture_and_opt_out_with_one_flag(tmp_path):
+    config = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\n")
+    assert config.values["auth"]["enabled"] is True
+    assert config.values["auth"]["clientId"] == "noka"
+
+    custom = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nAUTH_CLIENT_ID=noka-custom\n")
+    assert custom.values["auth"]["clientId"] == "noka-custom"
+
+    opted_out = resolve_env(tmp_path, "DEPLOYMENT_MODE=gpu\nAUTH_ENABLED=false\n")
+    assert opted_out.values["auth"]["enabled"] is False
+
+
 def test_backing_credentials_can_be_generated_only_for_bundled_services(tmp_path):
     config = resolve_env(tmp_path, "DEPLOYMENT_MODE=cpu-dev\n")
     assert not config.secrets

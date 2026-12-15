@@ -6,6 +6,9 @@
 #   or AUTH_ENABLED=true in .env — applies to every `make deploy` and
 #   `make up` from this checkout.
 #
+# `make up` (noka_cli) enables this posture by default and resolves the
+# route host itself; AUTH_ENABLED=false is the single opt-out.
+#
 # Cluster-scoped prerequisites (NOT created by this chart; see `auth:` in
 # values.yaml): an OAuthClient named `auth.clientId` with grantMethod auto
 # and redirect URI https://<ui.route.host>/oauth2/callback, and the
