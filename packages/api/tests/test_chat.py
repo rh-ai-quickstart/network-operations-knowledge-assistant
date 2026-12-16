@@ -471,3 +471,127 @@ async def test_chat_emits_keepalive_pings_during_generation_gaps(monkeypatch):
     deltas = [event for event in events if event["type"] == "delta"]
     assert "".join(d["text"] for d in deltas) == "Check the BGP flap runbook."
     assert event_types[-1] == "done"
+
+
+# ─── Retrieval gate (MIN_RELEVANCE) ────────────────────────────────────────
+# Calibrated 2026-12-16 against the live corpus: off-corpus questions top
+# out around 0.66 normalized, answerable ones score 0.85+. The gate only
+# solves the off-corpus class; topical-but-uncovered questions (fiber-cut
+# SLA at 0.856) pass any sane threshold and need claim grounding instead.
+
+GATE_SEARCH_URL = "http://ogx-test:8321/v1/vector_stores/vs-test/search"
+
+
+def _gate_search_body(raw_score: float) -> dict:
+    return {
+        "data": [
+            {
+                "file_id": "file-gate",
+                "filename": "runbook-gate.md",
+                "score": raw_score,
+                "content": [{"type": "text", "text": "semi-related runbook text"}],
+            }
+        ]
+    }
+
+
+@pytest.fixture()
+def gate_client():
+    """App with the pre-generation retrieval gate armed at MIN_RELEVANCE=0.7."""
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+    from noka_bff import create_app
+
+    from tests.conftest import TEST_ENVIRONMENT
+
+    with patch.dict("os.environ", {**TEST_ENVIRONMENT, "MIN_RELEVANCE": "0.7"}):
+        app = create_app()
+        with TestClient(app) as test_client:
+            yield test_client
+
+
+def _assert_not_documented_reply(events: list[dict]) -> None:
+    from noka_bff.services.chat_service import NOT_DOCUMENTED_REPLY
+
+    deltas = [event for event in events if event["type"] == "delta"]
+    assert len(deltas) == 1
+    assert deltas[0]["text"] == NOT_DOCUMENTED_REPLY
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["deps"] == {"status": "ok"}
+
+
+@respx.mock
+def test_chat_gate_blocks_question_with_no_corpus_coverage(gate_client):
+    # Off-corpus retrieval: raw BM25 1.1 squashes to 0.667, below the 0.7
+    # floor, so the gate answers "not documented" and never calls the model.
+    responses_route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    respx.post(GATE_SEARCH_URL).mock(return_value=Response(200, json=_gate_search_body(1.1)))
+
+    response = gate_client.post("/api/chat", json={"message": "What is the capital of France?"})
+
+    events = parse_sse(response.text)
+    assert not responses_route.called
+    _assert_not_documented_reply(events)
+
+
+@respx.mock
+def test_chat_gate_blocks_when_retrieval_returns_nothing(gate_client):
+    # An empty search result is zero coverage: same not-documented reply.
+    responses_route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+    respx.post(GATE_SEARCH_URL).mock(
+        return_value=Response(200, json={"data": [], "has_more": False})
+    )
+
+    response = gate_client.post("/api/chat", json={"message": "irrelevant query"})
+    events = parse_sse(response.text)
+    assert not responses_route.called
+    _assert_not_documented_reply(events)
+
+
+@respx.mock
+def test_chat_gate_passes_strong_retrieval_to_the_model(gate_client):
+    # Top chunk at raw 4.0 (0.98 normalized) clears the floor and the model
+    # generates normally.
+    respx.post(GATE_SEARCH_URL).mock(return_value=Response(200, json=_gate_search_body(4.0)))
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+
+    events = parse_sse(gate_client.post("/api/chat", json={"message": "BGP flap recovery?"}).text)
+
+    deltas = [event for event in events if event["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == (
+        "Check the BGP flap runbook.[1] Use metric < 10. Keep <|example|>."
+    )
+
+
+@respx.mock
+def test_chat_gate_fails_open_when_search_is_unavailable(gate_client):
+    # A search outage must not block chat: the gate skips and the model
+    # answers as usual.
+    respx.post(GATE_SEARCH_URL).mock(return_value=Response(500))
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+
+    events = parse_sse(gate_client.post("/api/chat", json={"message": "BGP flap recovery?"}).text)
+
+    deltas = [event for event in events if event["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == (
+        "Check the BGP flap runbook.[1] Use metric < 10. Keep <|example|>."
+    )
+
+
+@respx.mock
+def test_chat_gate_is_off_without_min_relevance(client):
+    # Default config makes no pre-generation search call at all.
+    search_route = respx.post(GATE_SEARCH_URL).mock(
+        return_value=Response(200, json=_gate_search_body(1.1))
+    )
+    respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
+
+    events = parse_sse(client.post("/api/chat", json={"message": "BGP flap recovery?"}).text)
+
+    assert not search_route.called
+    deltas = [event for event in events if event["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == (
+        "Check the BGP flap runbook.[1] Use metric < 10. Keep <|example|>."
+    )

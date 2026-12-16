@@ -394,6 +394,7 @@ BFF_MODEL_TIMEOUT_SECONDS=1200
 BFF_REASONING_EFFORT=low
 BFF_VERBOSITY=high
 BFF_MAX_FILE_SEARCH_RESULTS=20
+BFF_MIN_RELEVANCE=0.7
 SERVING_MAX_MODEL_LEN=16384
 SERVING_GPU_MEMORY_UTILIZATION=0.85
 SERVING_TEMPERATURE=0.2
@@ -412,6 +413,7 @@ TEACHER_CACHE_SIZE=120Gi
     assert values["bff"]["ogxReasoningEffort"] == "low"
     assert values["bff"]["ogxVerbosity"] == "high"
     assert values["bff"]["maxFileSearchResults"] == "20"
+    assert values["bff"]["minRelevance"] == "0.7"
     assert values["bff"]["ogxTemperature"] == "0.2"
     assert values["serving"]["promotedMaxModelLen"] == 16384
     assert values["ogx-ai"]["models"]["noka-llm"]["maxTokens"] == 16384
@@ -440,6 +442,10 @@ TEACHER_CACHE_SIZE=120Gi
         resolve_env(tmp_path, "BFF_MAX_FILE_SEARCH_RESULTS=many\n")
     with pytest.raises(ValueError, match="BFF_MAX_FILE_SEARCH_RESULTS"):
         resolve_env(tmp_path, "BFF_MAX_FILE_SEARCH_RESULTS=0\n")
+    with pytest.raises(ValueError, match="BFF_MIN_RELEVANCE"):
+        resolve_env(tmp_path, "BFF_MIN_RELEVANCE=not-a-number\n")
+    with pytest.raises(ValueError, match="BFF_MIN_RELEVANCE"):
+        resolve_env(tmp_path, "BFF_MIN_RELEVANCE=1.5\n")
     with pytest.raises(ValueError, match="BFF_MAX_FILE_SEARCH_RESULTS"):
         resolve_env(tmp_path, "BFF_MAX_FILE_SEARCH_RESULTS=51\n")
     with pytest.raises(ValueError, match="UI_ROUTE_TIMEOUT"):

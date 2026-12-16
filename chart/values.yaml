@@ -122,6 +122,11 @@ bff:
   # OGX's default result window. Raising it admits secondary-domain
   # runbooks that BM25 ranks below the default window.
   maxFileSearchResults: ""
+  # -- Pre-generation retrieval gate: below this normalized relevance the
+  # chat answers "not documented" without calling the model; "" disables
+  # the gate. Calibrated live: off-corpus questions top out ~0.66,
+  # answerable ones start ~0.85, so ~0.7 separates them.
+  minRelevance: ""
   # -- OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
   # "high"; "" omits the field and keeps the model default). The tuned model
   # defaults to HIGH effort and can burn the output budget on thinking;

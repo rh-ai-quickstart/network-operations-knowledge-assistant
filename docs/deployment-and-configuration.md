@@ -143,6 +143,7 @@ User-facing settings live in `.env` (copy from [`.env.example`](../.env.example)
 | `BFF_REASONING_EFFORT` | *(empty)* | Optional OpenAI Responses `reasoning.effort` (`low`, `medium`, `high`) forwarded by BFF |
 | `BFF_MAX_FILE_SEARCH_CALLS` | `1` | Per-request cap on built-in `file_search` calls (OGX `max_tool_calls`) |
 | `BFF_MAX_FILE_SEARCH_RESULTS` | *(empty)* | Per-call cap on `file_search` results (OGX `max_num_results`, 1–50); unset keeps OGX's default result window |
+| `BFF_MIN_RELEVANCE` | *(empty)* | Pre-generation retrieval gate: below this normalized relevance (0–1) the chat answers "not documented" without calling the model; unset disables the gate |
 | `MODEL_CACHE_SIZE` / `S4_STORAGE_SIZE` | `60Gi` / `60Gi` | PVC sizes for `model-cache` and `s4-data` |
 | `HF_TOKEN` | *(empty)* | Optional HuggingFace token applied as the `hf-token` Secret via stdin (only needed for gated models or `GSMA/ot-lite` eval pulls) |
 | `MODEL_URL` / `MODEL_NAME` | *(empty)* | `cpu-dev` GGUF download URL and optional MLflow registry name override |

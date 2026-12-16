@@ -76,6 +76,28 @@ class Settings(BaseSettings):
             return None
         return value
 
+    # Pre-generation retrieval gate: when set, the chat flow searches the
+    # vector store with the user's message first and answers "not
+    # documented" when the top chunk's normalized relevance falls below
+    # this floor (None disables the gate). Calibrated 2026-12-16 against
+    # the live corpus: off-corpus questions top out ~0.66 while answerable
+    # ones start ~0.85, so a floor near 0.7 separates them.
+    min_relevance: float | None = None
+
+    @field_validator("min_relevance", mode="before")
+    @classmethod
+    def _empty_min_relevance_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("min_relevance")
+    @classmethod
+    def _min_relevance_in_unit_interval(cls, value: object) -> object:
+        if value is not None and not 0.0 < value < 1.0:
+            raise ValueError("must be a fraction in (0, 1)")
+        return value
+
     # How long a name-resolved vector-store id stays cached. A re-seed
     # recreates the store under a new vs_<uuid>; without expiry (or a 404
     # invalidation on /search) the BFF would serve the stale id until a

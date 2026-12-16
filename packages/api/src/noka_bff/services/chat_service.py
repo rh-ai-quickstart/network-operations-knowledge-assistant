@@ -73,6 +73,15 @@ REFUSAL_REPLY = (
     "knowledge base. Please try rephrasing the question, or consult the "
     "NOC runbooks directly."
 )
+# Pre-generation retrieval gate reply: the corpus has no coverage for the
+# question (top retrieved chunk below the MIN_RELEVANCE floor), so the
+# model is never asked. Distinct from REFUSAL_REPLY, which the model earns
+# after being given the chance to answer.
+NOT_DOCUMENTED_REPLY = (
+    "The NOC runbooks available to me do not cover that question, so I "
+    "cannot answer it from the knowledge base. Try rephrasing the "
+    "question, or consult the runbook index directly."
+)
 CITATION_TEXT_FIELDS = ("filename", "quote")
 REDACTED = "[REDACTED]"
 
@@ -159,6 +168,12 @@ class ChatService:
                 yield event
             return
 
+        gate_reply = await self._retrieval_gate_reply(message)
+        if gate_reply is not None:
+            for event in self._terminal_reply(checks, gate_reply, eval_request_id, EVAL_OK):
+                yield event
+            return
+
         assistant_text, citations = [], []
         status = EVAL_OK
         stream = self._keepalive_wrapped(
@@ -182,6 +197,34 @@ class ChatService:
             }
             self._sessions.append(self._owner, session_id, answer)
         yield _done_event(checks, self._settings.ogx_model, eval_request_id, status)
+
+    async def _retrieval_gate_reply(self, message: str) -> str | None:
+        """Pre-generation off-corpus gate: None proceeds to the model.
+
+        Calibrated against the live corpus (2026-12-16): off-corpus
+        questions retrieve weak chunks (~0.66 normalized) while topical
+        ones clear ~0.85, so a floor near 0.7 answers them as not
+        documented without a model call. Topical-but-uncovered questions
+        pass the gate — those need claim grounding, not a retrieval floor.
+        """
+        threshold = getattr(self._settings, "min_relevance", None)
+        if threshold is None:
+            return None
+        try:
+            chunks = await self._ogx.search(query=message, top_k=1)
+        except OgxUnavailableError:
+            # Fail open: a search outage must not block chat.
+            logger.warning("retrieval gate skipped: search unavailable")
+            return None
+        top_score = chunks[0]["score"] if chunks else None
+        if top_score is None or top_score < threshold:
+            logger.info(
+                "retrieval gate fired: top relevance %s below floor %s",
+                top_score,
+                threshold,
+            )
+            return NOT_DOCUMENTED_REPLY
+        return None
 
     async def _response_events(
         self, messages: list[dict], eval_request_id: str | None

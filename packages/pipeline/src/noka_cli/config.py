@@ -1044,6 +1044,14 @@ def prepare_values(
                 maximum=FILE_SEARCH_MAX_RESULTS_LIMIT,
             )
         )
+    if env.get("BFF_MIN_RELEVANCE"):
+        try:
+            min_relevance = float(env["BFF_MIN_RELEVANCE"])
+        except ValueError:
+            raise ValueError("BFF_MIN_RELEVANCE must be a fraction in (0, 1)") from None
+        if not 0 < min_relevance < 1:
+            raise ValueError("BFF_MIN_RELEVANCE must be a fraction in (0, 1)")
+        values["bff"]["minRelevance"] = str(min_relevance)
     if s4_size := _typed(env, "S4_STORAGE_SIZE", STORAGE_QUANTITY):
         values["aws-compatible-storage"]["storage"]["data"]["size"] = s4_size
     if cache_size := _typed(env, "MODEL_CACHE_SIZE", STORAGE_QUANTITY):
