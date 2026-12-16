@@ -90,8 +90,20 @@ def _class_count(env_name: str, default: int, *, minimum: int = 0) -> int:
     return count
 
 
+def _runbook_title(row: dict) -> str:
+    """Runbook identity: the heading path's leading segment.
+
+    ``document_outline`` is a per-chunk heading path, so one runbook
+    spans many section outlines (``"Runbook: AMF Storm > Triggers"``);
+    the leading segment is the runbook every chunk belongs to. Chunks
+    without headings carry the source filename as their whole outline,
+    which is already the runbook identity.
+    """
+    return (row.get("document_outline") or "").split(" > ")[0]
+
+
 def _runbook_representatives(seed_rows: list[dict]) -> list[dict]:
-    """The first seed row per runbook (``document_outline`` is the identity).
+    """The first seed row per runbook (``_runbook_title`` is the identity).
 
     One representative chunk per runbook keeps teacher calls (and their
     checkpoints) proportional to the corpus's runbook count, not its
@@ -100,10 +112,10 @@ def _runbook_representatives(seed_rows: list[dict]) -> list[dict]:
     representatives: list[dict] = []
     seen: set[str] = set()
     for row in seed_rows:
-        outline = row.get("document_outline", "")
-        if outline in seen:
+        title = _runbook_title(row)
+        if title in seen:
             continue
-        seen.add(outline)
+        seen.add(title)
         representatives.append(row)
     return representatives
 
@@ -111,24 +123,25 @@ def _runbook_representatives(seed_rows: list[dict]) -> list[dict]:
 def _pair_runbooks(reps: list[dict], pair_count: int) -> list[tuple[dict, dict]]:
     """Deterministic cross-runbook pairs, deduplicated regardless of order.
 
-    The rotation offset maximizes outline distance so early pairs span
-    distant runbooks; the teacher nulls implausible pairs (empty
-    ``examples``), so pairing stays a cheap heuristic, not a relevance
-    decision.
+    Every unordered pair is a candidate, ordered farthest-apart-first
+    (a fixed rotation offset revisits pairs once n/2 steps pass, so it
+    cannot honor a pair count near the corpus's pair total); the
+    teacher nulls implausible pairs (empty ``examples``), so pairing
+    stays a cheap heuristic, not a relevance decision.
     """
     n = len(reps)
-    offset = max(1, n // 2)
+    candidates = [(min(j - i, n - (j - i)), i, j) for i in range(n) for j in range(i + 1, n)]
+    candidates.sort(key=lambda candidate: (-candidate[0], candidate[1], candidate[2]))
     pairs: list[tuple[dict, dict]] = []
     seen: set[tuple[str, str]] = set()
-    for i in range(pair_count):
-        a, b = reps[i % n], reps[(i + offset) % n]
-        if a is b:
-            continue
-        key = tuple(sorted((a.get("document_outline", ""), b.get("document_outline", ""))))
+    for _, i, j in candidates:
+        if len(pairs) >= pair_count:
+            break
+        key = tuple(sorted((_runbook_title(reps[i]), _runbook_title(reps[j]))))
         if key in seen:
             continue
         seen.add(key)
-        pairs.append((a, b))
+        pairs.append((reps[i], reps[j]))
     return pairs
 
 
@@ -367,7 +380,7 @@ def generate_not_covered(client, bucket: str, seed_rows: list[dict], teacher) ->
     if not per_runbook:
         return None
     representatives = _runbook_representatives(seed_rows)
-    runbook_titles = [rep.get("document_outline", "") for rep in representatives]
+    runbook_titles = [_runbook_title(rep) for rep in representatives]
     budget = _teacher_budget() or TeacherBudget(0, 0)
     options = {
         **_base_request_options(teacher),

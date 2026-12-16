@@ -132,6 +132,78 @@ def test_multi_incident_requires_two_runbooks(monkeypatch):
         generate_multi_incident(None, BUCKET, [RUNBOOK_A], FakeTeacher())
 
 
+def test_multi_incident_treats_sections_of_one_runbook_as_one_runbook(monkeypatch):
+    """Real parser shape: ``document_outline`` is a per-chunk heading path,
+    so one runbook spans many section outlines. A single-runbook corpus
+    must still fail the two-runbook guard — sections are not runbooks."""
+    monkeypatch.setenv(MULTI_INCIDENT_PAIRS_ENV, "1")
+    sections_of_one_runbook = [
+        {
+            "document": f"doc {section}",
+            "document_outline": f"Runbook: AMF Storm > {section}",
+            "domain": "amf",
+        }
+        for section in ("Triggers", "Diagnosis", "Resolution")
+    ]
+    with pytest.raises(SdgError, match="at least two runbooks"):
+        generate_multi_incident(None, BUCKET, sections_of_one_runbook, FakeTeacher())
+
+
+def test_multi_incident_honors_the_configured_pair_count_on_a_small_corpus(monkeypatch):
+    """4 runbooks hold 6 distinct pairs; a fixed rotation offset (n // 2)
+    revisits each pair after n/2 steps, so it used to deliver only 2 of
+    the 4 configured pairs."""
+    monkeypatch.setenv(MULTI_INCIDENT_PAIRS_ENV, "4")
+    seeds = [
+        {"document": "doc a", "document_outline": "runbook a", "domain": "triage"},
+        {"document": "doc b", "document_outline": "runbook b", "domain": "escalation"},
+        {"document": "doc c", "document_outline": "runbook c", "domain": "ran"},
+        {"document": "doc d", "document_outline": "runbook d", "domain": "core"},
+    ]
+
+    sent: list[dict] = []
+
+    def respond_to_pair(**kwargs):
+        sent.append(kwargs)
+        content = json.loads(kwargs["messages"][1]["content"])
+        excerpt_a = content["runbook_a"]["excerpt"]
+        excerpt_b = content["runbook_b"]["excerpt"]
+        body = json.dumps(
+            {
+                "examples": [
+                    {
+                        "question": f"Handle {excerpt_a} with {excerpt_b}?",
+                        "response": "## Incident A\n...\n\n## Incident B\n...",
+                        "evidence_a": excerpt_a,
+                        "evidence_b": excerpt_b,
+                    }
+                ]
+            }
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=body))],
+            usage=SimpleNamespace(total_tokens=100),
+        )
+
+    monkeypatch.setattr(sdg_extended, "completion", respond_to_pair)
+
+    rows = generate_multi_incident(make_client(), BUCKET, seeds, FakeTeacher())
+
+    assert len(rows) == 4
+    assert len(sent) == 4
+    excerpt_pairs = {
+        frozenset(
+            (
+                json.loads(call["messages"][1]["content"])["runbook_a"]["excerpt"],
+                json.loads(call["messages"][1]["content"])["runbook_b"]["excerpt"],
+            )
+        )
+        for call in sent
+    }
+    assert len(excerpt_pairs) == 4
+    assert all(len(pair) == 2 for pair in excerpt_pairs)
+
+
 @pytest.mark.parametrize("env_value", ["not-a-number", "-1"])
 def test_multi_incident_validates_its_config(monkeypatch, env_value):
     monkeypatch.setenv(MULTI_INCIDENT_PAIRS_ENV, env_value)
@@ -183,6 +255,38 @@ def test_multi_incident_dedupes_questions_across_pairs(monkeypatch):
 
 
 # ─── not-covered ─────────────────────────────────────────────────────────
+
+
+def test_not_covered_treats_sections_of_one_runbook_as_one_runbook(monkeypatch):
+    """Real parser shape: ``document_outline`` is a per-chunk heading path,
+    so one runbook spans many section outlines. One teacher call per
+    runbook (not per section), with runbook titles in corpus_runbooks."""
+    monkeypatch.setenv(NOT_COVERED_PER_RUNBOOK_ENV, "1")
+    completion = teacher_double(
+        [
+            not_covered_response(
+                "How do I rebalance the AMF pool?",
+                "The runbooks do not cover AMF pool rebalancing.",
+            )
+        ]
+    )
+    monkeypatch.setattr(sdg_extended, "completion", completion)
+    seeds = [
+        {
+            "document": f"amf storm section: {section}",
+            "document_outline": f"Runbook: AMF Registration Storm > {section}",
+            "domain": "amf",
+        }
+        for section in ("Triggers", "Diagnosis", "Resolution")
+    ]
+
+    rows = generate_not_covered(make_client(), BUCKET, seeds, FakeTeacher())
+
+    assert len(rows) == 1
+    assert len(completion.sent) == 1
+    user_content = json.loads(completion.sent[0]["messages"][1]["content"])
+    assert user_content["corpus_runbooks"] == ["Runbook: AMF Registration Storm"]
+    assert user_content["excerpt"] == "amf storm section: Triggers"
 
 
 def test_not_covered_generates_plain_refusals_with_the_source_as_context(monkeypatch):
