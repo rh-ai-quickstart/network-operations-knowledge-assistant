@@ -522,11 +522,11 @@ class Orchestrator:
                 )
             )
             if previous and not retained:
-                self._restore(previous, chosen)
+                self._restore(previous, chosen or state.values.get("report_checkpoint", ""))
             raise
         if activation.report_score is not None:
             if previous and not state.values.get("training_serving_checkpoint"):
-                self._restore(previous, chosen)
+                self._restore(previous, chosen or state.values.get("report_checkpoint", ""))
             state.save(
                 verified_training_digest=activation.training_digest,
                 report_checkpoint=activation.checkpoint,
