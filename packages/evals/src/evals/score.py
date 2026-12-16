@@ -44,7 +44,7 @@ STRICTNESS_ENV = "EVAL_RAGAS_STRICTNESS"
 def _grade_answers(
     fixtures: dict, answers: dict, scorers: tuple, *, flexible: bool = False
 ) -> dict:
-    from evals.judge import grade_answer
+    from evals.judge import context_evidence, grade_answer
 
     correctness, refusal, knowledge_gap = scorers
     details = {}
@@ -53,13 +53,19 @@ def _grade_answers(
         details[metric] = []
         for fixture in rows:
             fixture_id = fixture["id"]
-            answer = answers[(fixture_set, fixture_id)]["answer"]
+            answer_row = answers[(fixture_set, fixture_id)]
+            answer = answer_row["answer"]
+            evidence = (
+                context_evidence(fixture, answer_row.get("retrieved_contexts"))
+                if metric in {"correctness", "contrast"}
+                else None
+            )
             if fixture["unanswerable"] and metric == "correctness":
                 passed, _ = grade_answer(knowledge_gap, fixture, answer, "knowledge_gap")
             else:
                 scorer = refusal if metric == "refusal" else correctness
                 passed, _ = grade_answer(
-                    scorer, fixture, answer, metric, flexible_correctness=flexible
+                    scorer, fixture, answer, metric, flexible_correctness=flexible, evidence=evidence
                 )
             details[metric].append({"id": fixture_id, "passed": passed})
     return {

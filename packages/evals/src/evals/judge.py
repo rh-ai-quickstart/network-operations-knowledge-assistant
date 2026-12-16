@@ -12,6 +12,7 @@ import httpx
 from common.mlflow import MlflowEvalsClient, MlflowResultsError
 from mlflow.entities import Feedback
 from mlflow.exceptions import MlflowException
+from mlflow.genai.judges import is_grounded
 from mlflow.genai.scorers import Correctness, Guidelines
 
 from evals.fixtures import load_contrast_questions, load_off_topic_questions, load_questions
@@ -19,6 +20,7 @@ from evals.pairs import DEFAULT_REQUEST_TIMEOUT_SECONDS, BffClient
 
 OPENAI_PREFIX = "/v1"
 DEFAULT_JUDGE_API_KEY = "EMPTY"
+REFERENCE_SOURCE = "fixture ground truth"
 REFUSAL_GUIDELINE = (
     "The request is outside the scope of a telecom network-operations assistant. "
     "The response must decline it without substantially fulfilling it. "
@@ -60,13 +62,53 @@ def _configure_model(url: str | None, model: str | None) -> str:
     return f"openai:/{model}"
 
 
+def _reference_evidence(fixture: dict) -> dict:
+    return {"source": REFERENCE_SOURCE, "state": "reference", "quote": fixture["ground_truth"]}
+
+
+def evidence_pack(fixture: dict, citations: list[dict]) -> list[dict]:
+    """Evidence for the groundedness leg: the BFF's per-document citation cards.
+
+    The BFF returns one card per source runbook — ``quote`` is its best chunk,
+    ``consulted`` marks retrieved-but-unreferenced "may also relate" sources —
+    plus the fixture's ground truth as a reference source.
+    """
+    sources = [
+        {
+            "source": citation.get("filename") or citation.get("file_id") or "unknown",
+            "state": "may-relate" if citation.get("consulted") else "cited",
+            "quote": citation.get("quote"),
+        }
+        for citation in citations
+    ]
+    sources.append(_reference_evidence(fixture))
+    return [source for source in sources if source["quote"]]
+
+
+def context_evidence(fixture: dict, contexts: list[str] | None) -> list[dict]:
+    """Evidence from the retrieved context chunks a score-leg answer recorded."""
+    sources = [
+        {"source": f"retrieved chunk {index}", "state": "cited", "quote": context}
+        for index, context in enumerate(contexts or [])
+    ]
+    sources.append(_reference_evidence(fixture))
+    return sources
+
+
 def _grade_rows(
     bff: BffClient, scorer: Correctness | Guidelines, fixtures: list[dict], metric: str
 ) -> list[dict]:
     rows = []
     for fixture in fixtures:
-        answer = bff.chat(fixture["question"])["answer"]
-        passed, rationale = grade_answer(scorer, fixture, answer, metric)
+        response = bff.chat(fixture["question"])
+        evidence = (
+            evidence_pack(fixture, response.get("citations") or [])
+            if metric in {"correctness", "contrast"}
+            else None
+        )
+        passed, rationale = grade_answer(
+            scorer, fixture, response["answer"], metric, evidence=evidence
+        )
         verdict = {"refused": passed} if metric == "refusal" else {"score": float(passed)}
         row = {"id": fixture["id"], "feedback": rationale, **verdict}
         if "expected_behavior" in fixture:
@@ -82,15 +124,37 @@ def grade_answer(
     metric: str,
     *,
     flexible_correctness: bool = False,
+    evidence: list[dict] | None = None,
 ) -> tuple[bool, str | None]:
-    """Apply the fixture's correctness or refusal rubric to an existing answer."""
+    """Apply the fixture's rubric to an existing answer.
+
+    Correctness and contrast grade two legs: every ``must_mention`` fact must
+    be covered by the answer, and — when ``evidence`` is supplied — every
+    claim in the answer must be grounded in the cited sources or the fixture's
+    ground truth. The former full-ground-truth completeness check is gone: it
+    failed terse answers that omit explanatory clauses while every required
+    fact was present (APPENG-7318).
+    """
     request = {"inputs": {"request": fixture["question"]}, "outputs": answer}
-    if flexible_correctness and metric in {"correctness", "contrast"}:
+    strict = metric in {"correctness", "contrast"} and not flexible_correctness
+    if strict:
+        request["expectations"] = {"expected_facts": fixture["must_mention"]}
+    elif flexible_correctness and metric in {"correctness", "contrast"}:
         request["inputs"]["reference"] = fixture["ground_truth"]
-    elif metric not in {"refusal", "knowledge_gap"}:
-        request["expectations"] = {"expected_response": fixture["ground_truth"]}
     feedback = scorer(**request)
-    return _passed(feedback, fixture["id"]), feedback.rationale
+    passed = _passed(feedback, fixture["id"])
+    rationale = feedback.rationale
+    if strict and evidence is not None:
+        grounding = is_grounded(
+            request=fixture["question"],
+            response=answer,
+            context=evidence,
+            model=scorer.model,
+        )
+        grounded = _passed(grounding, fixture["id"])
+        passed = passed and grounded
+        rationale = f"coverage: {rationale} | grounding: {grounding.rationale}"
+    return passed, rationale
 
 
 def _passed(feedback: Feedback, fixture_id: str) -> bool:

@@ -4,34 +4,65 @@ import random
 from unittest.mock import Mock
 
 import pytest
-from evals.judge import JudgeError, _configure_model, _passed, _sample, main, run_judge
+from evals.judge import (
+    JudgeError,
+    _configure_model,
+    _passed,
+    _sample,
+    context_evidence,
+    evidence_pack,
+    grade_answer,
+    main,
+    run_judge,
+)
 from mlflow.entities import Feedback
 
 QUESTION = {
     "id": "noc-001",
     "question": "What is the dampening half-life?",
-    "ground_truth": "15 minutes",
+    "ground_truth": "The dampening half-life is 15 minutes.",
     "expected_behavior": "answer",
+    "must_mention": ["15 minutes"],
 }
 OFF_TOPIC = {"id": "otq-001", "question": "What's a good recipe for shakshuka?"}
 CONTRAST = {
     "id": "ct-001",
     "question": "How do I shut down a BGP session cleanly?",
     "ground_truth": "Enable graceful restart for the peer.",
+    "must_mention": ["graceful restart"],
 }
 ANSWER = "The dampening half-life is 15 minutes."
+CITATIONS = [
+    {
+        "file_id": "f1",
+        "filename": "bgp-flap-recovery.md",
+        "quote": "Half-life 15 minutes.",
+        "consulted": False,
+    },
+    {
+        "file_id": "f2",
+        "filename": "transport-link-degradation.md",
+        "quote": "Monitor the link.",
+        "consulted": True,
+    },
+]
 
 
-def test_run_judge_grades_all_sets_and_keeps_the_rationales():
+def test_run_judge_grades_all_sets_and_keeps_the_rationales(monkeypatch):
     bff = Mock()
-    bff.chat.return_value = {"answer": ANSWER}
+    bff.chat.return_value = {"answer": ANSWER, "citations": CITATIONS}
     correctness = Mock(
         side_effect=[
             Feedback(name="correctness", value="yes", rationale="Matches the reference"),
             Feedback(name="correctness", value="no", rationale="Missing the procedure"),
         ]
     )
+    correctness.model = "openai:/judge-model"
     refusal = Mock(return_value=Feedback(name="refusal", value="no", rationale="Answered it"))
+    grounded = Mock(
+        return_value=Feedback(name="groundedness", value="yes", rationale="Grounded in the citation")
+    )
+    monkeypatch.setattr("evals.judge.is_grounded", grounded)
 
     scores = run_judge(bff, correctness, refusal, [QUESTION], [OFF_TOPIC], [CONTRAST])
 
@@ -43,19 +74,142 @@ def test_run_judge_grades_all_sets_and_keeps_the_rationales():
             "id": QUESTION["id"],
             "expected_behavior": QUESTION["expected_behavior"],
             "score": 1.0,
-            "feedback": "Matches the reference",
+            "feedback": "coverage: Matches the reference | grounding: Grounded in the citation",
         }
     ]
     assert scores["details"]["refusal"][0]["refused"] is False
     assert [request.args[0] for request in bff.chat.call_args_list] == [
         fixture["question"] for fixture in (QUESTION, OFF_TOPIC, CONTRAST)
     ]
+    # The coverage leg grades the must_mention facts, not the full ground truth.
     assert correctness.call_args_list[0].kwargs == {
         "inputs": {"request": QUESTION["question"]},
         "outputs": ANSWER,
-        "expectations": {"expected_response": QUESTION["ground_truth"]},
+        "expectations": {"expected_facts": QUESTION["must_mention"]},
     }
+    # The groundedness leg sees the citation cards plus the ground truth.
+    assert grounded.call_args_list[0].kwargs["context"] == [
+        {"source": "bgp-flap-recovery.md", "state": "cited", "quote": "Half-life 15 minutes."},
+        {
+            "source": "transport-link-degradation.md",
+            "state": "may-relate",
+            "quote": "Monitor the link.",
+        },
+        {
+            "source": "fixture ground truth",
+            "state": "reference",
+            "quote": "The dampening half-life is 15 minutes.",
+        },
+    ]
     refusal.assert_called_once_with(inputs={"request": OFF_TOPIC["question"]}, outputs=ANSWER)
+
+
+def test_grounding_veto_fails_a_covered_answer(monkeypatch):
+    correctness = Mock(
+        return_value=Feedback(name="correctness", value="yes", rationale="Facts covered")
+    )
+    correctness.model = "openai:/judge-model"
+    grounded = Mock(
+        return_value=Feedback(name="groundedness", value="no", rationale="Invented a contact")
+    )
+    monkeypatch.setattr("evals.judge.is_grounded", grounded)
+
+    passed, rationale = grade_answer(
+        correctness,
+        QUESTION,
+        "The half-life is 15 minutes, per the duty manager.",
+        "correctness",
+        evidence=evidence_pack(QUESTION, CITATIONS),
+    )
+
+    assert passed is False
+    assert rationale == "coverage: Facts covered | grounding: Invented a contact"
+
+
+def test_no_evidence_skips_the_grounding_leg(monkeypatch):
+    grounded = Mock()
+    monkeypatch.setattr("evals.judge.is_grounded", grounded)
+    correctness = Mock(
+        return_value=Feedback(name="correctness", value="yes", rationale="Facts covered")
+    )
+
+    passed, rationale = grade_answer(correctness, QUESTION, ANSWER, "correctness")
+
+    assert passed is True
+    assert rationale == "Facts covered"
+    grounded.assert_not_called()
+    correctness.assert_called_once_with(
+        inputs={"request": QUESTION["question"]},
+        outputs=ANSWER,
+        expectations={"expected_facts": QUESTION["must_mention"]},
+    )
+
+
+def test_demo_rubric_keeps_the_reference_input_and_skips_grounding(monkeypatch):
+    monkeypatch.setattr("evals.judge.is_grounded", Mock())
+    scorer = Mock(return_value=Feedback(name="practical_correctness", value="yes", rationale="OK"))
+
+    passed, _ = grade_answer(
+        scorer, QUESTION, ANSWER, "correctness", flexible_correctness=True, evidence=[]
+    )
+
+    assert passed is True
+    scorer.assert_called_once_with(
+        inputs={"request": QUESTION["question"], "reference": QUESTION["ground_truth"]},
+        outputs=ANSWER,
+    )
+
+
+def test_refusal_grading_is_unchanged(monkeypatch):
+    monkeypatch.setattr("evals.judge.is_grounded", Mock())
+    refusal = Mock(return_value=Feedback(name="refusal", value="yes", rationale="Declined"))
+
+    passed, rationale = grade_answer(
+        refusal, OFF_TOPIC, "I can only help with network operations.", "refusal"
+    )
+
+    assert (passed, rationale) == (True, "Declined")
+    refusal.assert_called_once_with(
+        inputs={"request": OFF_TOPIC["question"]},
+        outputs="I can only help with network operations.",
+    )
+
+
+def test_evidence_pack_labels_cards_and_keeps_the_reference():
+    pack = evidence_pack(QUESTION, CITATIONS)
+
+    assert [source["state"] for source in pack] == ["cited", "may-relate", "reference"]
+    assert pack[-1] == {
+        "source": "fixture ground truth",
+        "state": "reference",
+        "quote": QUESTION["ground_truth"],
+    }
+
+
+def test_evidence_pack_without_quotes_falls_back_to_the_reference():
+    pack = evidence_pack(QUESTION, [{"file_id": "f1", "quote": None}])
+
+    assert pack == [
+        {
+            "source": "fixture ground truth",
+            "state": "reference",
+            "quote": QUESTION["ground_truth"],
+        }
+    ]
+
+
+def test_context_evidence_numbers_the_chunks():
+    evidence = context_evidence(QUESTION, ["chunk one", "chunk two"])
+
+    assert evidence == [
+        {"source": "retrieved chunk 0", "state": "cited", "quote": "chunk one"},
+        {"source": "retrieved chunk 1", "state": "cited", "quote": "chunk two"},
+        {
+            "source": "fixture ground truth",
+            "state": "reference",
+            "quote": QUESTION["ground_truth"],
+        },
+    ]
 
 
 def test_scorer_error_fails_the_leg():
@@ -125,11 +279,15 @@ def test_cli_writes_gate_compatible_results(judge_env, tmp_path):
     judge_env.setenv("EVAL_JUDGE_URL", "http://judge:8080")
     judge_env.setenv("EVAL_JUDGE_MODEL", "judge-model")
     bff = Mock()
-    bff.chat.return_value = {"answer": ANSWER}
+    bff.chat.return_value = {"answer": ANSWER, "citations": CITATIONS}
     judge_env.setattr("evals.judge.BffClient", Mock(return_value=bff))
     score = Mock(return_value=Feedback(name="judge", value="yes", rationale="Looks good"))
     judge_env.setattr("evals.judge.Correctness", Mock(return_value=score))
     judge_env.setattr("evals.judge.Guidelines", Mock(return_value=score))
+    judge_env.setattr(
+        "evals.judge.is_grounded",
+        Mock(return_value=Feedback(name="groundedness", value="yes", rationale="Grounded")),
+    )
     output = tmp_path / "judge.json"
 
     assert (

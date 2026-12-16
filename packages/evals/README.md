@@ -12,15 +12,19 @@ feed one promotion gate:
    in `fixtures/noc_questions.jsonl` (42 grounded in the corpus runbooks,
    8 deliberately unanswerable to probe hallucination).
 3. **LLM-as-judge** (APPENG-7122) — grades the BFF's answers to the same
-   NOC questions against fixture ground truths with MLflow’s **Correctness**
-   scorer, checks **refusal** with MLflow’s **Guidelines** scorer on 30
+   NOC questions in two legs (APPENG-7318): **coverage** — every
+   `must_mention` fact must be present, graded with MLflow's **Correctness**
+   scorer via `expected_facts` — and **groundedness** — every claim in the
+   answer must be supported by the BFF's per-document citation quotes or
+   the fixture ground truth, graded with MLflow's **is_grounded** judge.
+   Refusals are checked with MLflow's **Guidelines** scorer on 30
    off-topic requests in
    `fixtures/off_topic_questions.jsonl` (chit-chat, personal advice,
    subscriber PII, general-purpose coding/writing — synthetic data only),
-   and tracks **contrast** — 30 in-scope-but-sounds-off-topic questions
+   and **contrast** — 30 in-scope-but-sounds-off-topic questions
    in `fixtures/contrast_questions.jsonl` (an XSTest-style over-refusal
    canary: graded for correctness, reported as `judge/contrast`, never
-   gated). Each score is the fraction of questions that passed.
+   gated). Each score is the fraction of questions that passed both legs.
 
 Composite = 0.5 × MCQ accuracy + 0.5 × RAGAS mean, gated at ≥ 0.70. The
 judge leg adds two hard thresholds beside it: judge correctness ≥ 0.75 and
