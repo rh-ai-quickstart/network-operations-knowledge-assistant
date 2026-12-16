@@ -125,7 +125,7 @@ bff:
   # -- Pre-generation retrieval gate: below this normalized relevance the
   # chat answers "not documented" without calling the model; "" disables
   # the gate. Calibrated live: off-corpus questions top out ~0.66,
-  # answerable ones start ~0.85, so ~0.7 separates them.
+  # answerable ones start ~0.85, so ~0.75 separates them.
   minRelevance: ""
   # -- OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
   # "high"; "" omits the field and keeps the model default). The tuned model

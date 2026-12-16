@@ -203,7 +203,7 @@ class ChatService:
 
         Calibrated against the live corpus (2026-12-16): off-corpus
         questions retrieve weak chunks (~0.66 normalized) while topical
-        ones clear ~0.85, so a floor near 0.7 answers them as not
+        ones clear ~0.85, so a floor of 0.75 answers them as not
         documented without a model call. Topical-but-uncovered questions
         pass the gate — those need claim grounding, not a retrieval floor.
         """

@@ -497,7 +497,7 @@ def _gate_search_body(raw_score: float) -> dict:
 
 @pytest.fixture()
 def gate_client():
-    """App with the pre-generation retrieval gate armed at MIN_RELEVANCE=0.7."""
+    """App with the pre-generation retrieval gate armed at MIN_RELEVANCE=0.75."""
     from unittest.mock import patch
 
     from fastapi.testclient import TestClient
@@ -505,7 +505,7 @@ def gate_client():
 
     from tests.conftest import TEST_ENVIRONMENT
 
-    with patch.dict("os.environ", {**TEST_ENVIRONMENT, "MIN_RELEVANCE": "0.7"}):
+    with patch.dict("os.environ", {**TEST_ENVIRONMENT, "MIN_RELEVANCE": "0.75"}):
         app = create_app()
         with TestClient(app) as test_client:
             yield test_client
@@ -524,7 +524,7 @@ def _assert_not_documented_reply(events: list[dict]) -> None:
 
 @respx.mock
 def test_chat_gate_blocks_question_with_no_corpus_coverage(gate_client):
-    # Off-corpus retrieval: raw BM25 1.1 squashes to 0.667, below the 0.7
+    # Off-corpus retrieval: raw BM25 1.1 squashes to 0.667, below the 0.75
     # floor, so the gate answers "not documented" and never calls the model.
     responses_route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
     respx.post(GATE_SEARCH_URL).mock(return_value=Response(200, json=_gate_search_body(1.1)))

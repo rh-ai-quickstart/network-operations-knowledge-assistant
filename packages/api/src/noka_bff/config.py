@@ -81,7 +81,7 @@ class Settings(BaseSettings):
     # documented" when the top chunk's normalized relevance falls below
     # this floor (None disables the gate). Calibrated 2026-12-16 against
     # the live corpus: off-corpus questions top out ~0.66 while answerable
-    # ones start ~0.85, so a floor near 0.7 separates them.
+    # ones start ~0.85, so a floor of 0.75 separates them.
     min_relevance: float | None = None
 
     @field_validator("min_relevance", mode="before")
