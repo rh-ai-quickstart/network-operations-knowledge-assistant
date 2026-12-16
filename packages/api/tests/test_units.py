@@ -179,7 +179,8 @@ def test_extract_citations_normalizes_bm25_scores_to_relevance():
 
 
 def test_extract_citations_prefers_annotation_quote_and_canonical_document_name():
-    # The annotation's quote is the model's own evidence and wins; the
+    # The annotation's quote is the model's own evidence and wins when the
+    # chunk contains it (reflowed across the chunk's line breaks); the
     # document name comes from the passage (the seeder's canonical source
     # path), which stays stable across the document's chunks.
     response = {
@@ -191,10 +192,86 @@ def test_extract_citations_prefers_annotation_quote_and_canonical_document_name(
                         "file_id": "file-1",
                         "filename": "ip-transport/bgp-flap-recovery.md",
                         "score": 3.0,
-                        "text": "passage text",
+                        "text": "Dampen the flapping peer\nfor 30 minutes.",
                     }
                 ],
             },
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {
+                                "type": "file_citation",
+                                "file_citation": {
+                                    "file_id": "file-1",
+                                    "filename": "ran/gnb.md",
+                                    "quote": "the flapping peer for 30 minutes",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+
+    citations = extract_citations(response)
+
+    assert citations[0]["quote"] == "the flapping peer for 30 minutes"
+    assert citations[0]["filename"] == "ip-transport/bgp-flap-recovery.md"
+    assert citations[0]["score"] == pytest.approx(1 - math.exp(-3.0))
+
+
+def test_extract_citations_replaces_unverifiable_annotation_quote_with_chunk_text():
+    # A quote the retrieved chunk cannot support is a fabrication signal:
+    # the card keeps its citation but shows the chunk's real text instead.
+    response = {
+        "output": [
+            {
+                "type": "file_search_call",
+                "results": [
+                    {
+                        "file_id": "file-1",
+                        "filename": "ip-transport/bgp-flap-recovery.md",
+                        "score": 3.0,
+                        "text": "Dampen the flapping peer for 30 minutes.",
+                    }
+                ],
+            },
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [
+                            {
+                                "type": "file_citation",
+                                "file_citation": {
+                                    "file_id": "file-1",
+                                    "filename": "ip-transport/bgp-flap-recovery.md",
+                                    "quote": "escalate after 4 hours",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+
+    citations = extract_citations(response)
+
+    assert citations[0]["quote"] == "Dampen the flapping peer for 30 minutes."
+    assert citations[0]["consulted"] is False
+
+
+def test_extract_citations_keeps_annotation_quote_when_no_passage_exists():
+    # OGX may omit file_search results for a cited file: nothing to verify
+    # the quote against, so the annotation quote stands.
+    response = {
+        "output": [
             {
                 "type": "message",
                 "content": [
@@ -212,15 +289,13 @@ def test_extract_citations_prefers_annotation_quote_and_canonical_document_name(
                         ],
                     }
                 ],
-            },
+            }
         ]
     }
 
     citations = extract_citations(response)
 
     assert citations[0]["quote"] == "annotation quote"
-    assert citations[0]["filename"] == "ip-transport/bgp-flap-recovery.md"
-    assert citations[0]["score"] == pytest.approx(1 - math.exp(-3.0))
 
 
 def test_extract_citations_falls_back_to_annotation_file_id():

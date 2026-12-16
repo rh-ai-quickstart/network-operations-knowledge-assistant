@@ -485,7 +485,7 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
             document = {
                 "file_id": file_id,
                 "filename": name or (annotation or {}).get("filename"),
-                "quote": (annotation or {}).get("quote") or (passage or {}).get("text"),
+                "quote": _verified_quote(annotation, passage),
                 "score": _relevance_score((passage or {}).get("score")),
                 "anchors": [],
                 "cited": False,
@@ -493,8 +493,6 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
             documents[key] = document
         if annotation is not None:
             document["cited"] = True
-            if not document["quote"] and annotation.get("quote"):
-                document["quote"] = annotation["quote"]
         return document
 
     # Marker-stamped chunks first: the earliest [n] anchor seeds each
@@ -526,6 +524,31 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
     # documents in retrieval order.
     citations.sort(key=lambda c: (c["consulted"], c["anchor"] is None, c["anchor"] or 0))
     return citations
+
+
+def _quote_in_text(quote: str, text: str) -> bool:
+    """Whitespace-insensitive containment: annotation quotes reflow across
+    the chunk's line breaks, so compare on collapsed whitespace."""
+    return " ".join(quote.split()) in " ".join(text.split())
+
+
+def _verified_quote(annotation: dict | None, passage: dict | None) -> str | None:
+    """The card's evidence text: the model's citation quote only when the
+    retrieved chunk actually contains it.
+
+    A quote the chunk cannot support is a fabrication signal — the model
+    may cite a document while asserting something it does not say
+    (observed live: a "4-hour restoration deadline" quote attached to a
+    chunk that only mentions a 4-hour escalation step). Fall back to the
+    chunk's own text so every card shows genuine corpus content. Without
+    a passage there is nothing to verify against, so the annotation quote
+    stands.
+    """
+    annotation_quote = (annotation or {}).get("quote")
+    passage_text = (passage or {}).get("text")
+    if annotation_quote and passage_text and not _quote_in_text(annotation_quote, passage_text):
+        return passage_text
+    return annotation_quote or passage_text
 
 
 def _relevance_score(raw_score: object) -> float | None:
