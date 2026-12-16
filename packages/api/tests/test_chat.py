@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -231,9 +232,9 @@ def test_chat_citations_carry_scores_and_quotes(client):
         "6f04d419-6c2b-558e-bd97-24fdf44e6ecf",
     ]
     assert citations[0]["quote"] == "Dampen the flapping peer for 30 minutes."
-    assert citations[0]["score"] == 0.8
+    assert citations[0]["score"] == pytest.approx(1 - math.exp(-4.0))
     assert citations[1]["quote"] == "cell outage recovery procedure"
-    assert citations[1]["score"] == 0.6
+    assert citations[1]["score"] == pytest.approx(1 - math.exp(-1.5))
     assert citations[1]["filename"] == "ran/gnb.md"
 
 

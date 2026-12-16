@@ -1,6 +1,7 @@
 """OgxClient vector-store resolution tests: caching, TTL, 404 invalidation."""
 
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -102,7 +103,13 @@ async def test_search_recovers_from_stale_store_id_on_404(make_ogx):
 
     chunks = await ogx.search("query", top_k=3)
 
-    assert chunks == [{"content": "chunk text", "document_name": "runbook.md", "score": 0.8}]
+    assert chunks == [
+        {
+            "content": "chunk text",
+            "document_name": "runbook.md",
+            "score": pytest.approx(1 - math.exp(-4.0)),
+        }
+    ]
     assert listing.call_count == 2
     assert stale.call_count == 1
     assert fresh.call_count == 1

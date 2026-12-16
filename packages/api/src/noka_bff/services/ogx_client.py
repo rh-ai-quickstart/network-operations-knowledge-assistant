@@ -525,16 +525,19 @@ def extract_citations(response: dict, marker_ids: list[str] | None = None) -> li
 def _relevance_score(raw_score: object) -> float | None:
     """Squash OGX's unbounded BM25 scores into the 0..1 relevance scale.
 
-    OGX file_search scores are BM25 (observed 3.6-4.0 on live queries), not
+    OGX file_search scores are BM25 (observed 1.9-4.0 on live queries), not
     the 0..1 similarities the citation schema assumes, so every live score
     used to be nulled by the downstream 0..1 validation and the UI relevance
-    badge never rendered. ``score / (score + 1)`` is monotone and maps any
-    non-negative score into 0..1. Anything else (strings, negatives, NaN,
-    infinity) carries no relevance meaning and drops out.
+    badge never rendered. ``1 - exp(-score)`` is monotone and maps any
+    non-negative score into 0..1; against the observed live range it reads
+    as a confidence level (a mid match ~1.9 -> 0.85, a top match 4.0 -> 0.98)
+    instead of underselling retrieved chunks as merely relevant. Anything
+    else (strings, negatives, NaN, infinity) carries no relevance meaning
+    and drops out.
     """
     if type(raw_score) not in (int, float) or not math.isfinite(raw_score) or raw_score < 0:
         return None
-    return raw_score / (raw_score + 1)
+    return 1.0 - math.exp(-raw_score)
 
 
 def _annotations_by_file_id(response: dict) -> dict[str, dict]:

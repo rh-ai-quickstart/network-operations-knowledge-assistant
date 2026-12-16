@@ -1,5 +1,8 @@
 """Unit tests for OGX payload parsing and the session store."""
 
+import math
+
+import pytest
 from noka_bff.services.ogx_client import extract_citations, normalize_chunks
 from noka_bff.services.sessions import SessionStore
 
@@ -112,7 +115,7 @@ def test_extract_citations_merges_scores_and_quotes_from_file_search_results():
             "file_id": "file-1",
             "filename": "escalation_bts-failure-escalation-criteria.md",
             "quote": "cell outage recovery procedure",
-            "score": 0.8,
+            "score": pytest.approx(1 - math.exp(-4.0)),
             "anchor": None,
             "anchors": [],
             "consulted": False,
@@ -122,10 +125,11 @@ def test_extract_citations_merges_scores_and_quotes_from_file_search_results():
 
 def test_extract_citations_normalizes_bm25_scores_to_relevance():
     # APPENG-7317: OGX file_search scores are unbounded BM25 (observed
-    # 3.6-4.0 on live queries), not 0..1 similarities. score/(score+1)
+    # 1.9-4.0 on live queries), not 0..1 similarities. 1-exp(-score)
     # squashes them into the 0..1 relevance scale the UI badge and
-    # _safe_citation assume; scores that carry no relevance meaning
-    # (strings, negatives, NaN) drop out instead of failing validation.
+    # _safe_citation assume, reading the live range as a confidence level;
+    # scores that carry no relevance meaning (strings, negatives, NaN) drop
+    # out instead of failing validation.
     response = {
         "output": [
             {
@@ -166,7 +170,7 @@ def test_extract_citations_normalizes_bm25_scores_to_relevance():
     citations = extract_citations(response)
 
     by_file = {citation["file_id"]: citation for citation in citations}
-    assert by_file["file-1"]["score"] == 3.6 / 4.6
+    assert by_file["file-1"]["score"] == pytest.approx(1 - math.exp(-3.6))
     assert by_file["file-2"]["score"] is None
     assert by_file["file-3"]["score"] is None
     assert by_file["file-4"]["score"] is None
@@ -216,7 +220,7 @@ def test_extract_citations_prefers_annotation_quote_and_canonical_document_name(
 
     assert citations[0]["quote"] == "annotation quote"
     assert citations[0]["filename"] == "ip-transport/bgp-flap-recovery.md"
-    assert citations[0]["score"] == 0.75
+    assert citations[0]["score"] == pytest.approx(1 - math.exp(-3.0))
 
 
 def test_extract_citations_falls_back_to_annotation_file_id():
@@ -329,7 +333,7 @@ def test_extract_citations_adds_uncited_retrieved_files():
     # attributes.source wins over the UUID top-level filename.
     assert hedged["filename"] == "ip-transport/mpls-lsp-congestion.md"
     assert hedged["quote"] == "lsp congestion passage"
-    assert hedged["score"] == 0.75
+    assert hedged["score"] == pytest.approx(1 - math.exp(-3.0))
     assert hedged["anchor"] is None
     # No marker stamped it: present it as possibly relevant, not asserted.
     assert hedged["consulted"] is True
