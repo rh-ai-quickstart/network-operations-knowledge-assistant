@@ -272,7 +272,15 @@ class ChatService:
             logger.info("Retrying failed OGX generation before publishing any reply")
             return await self._collect_output(messages, eval_request_id)
         if not answer.strip():
-            logger.info("Retrying OGX generation that completed without a visible answer")
+            # Warning level: nothing configures the app logger, so INFO
+            # records never reach oc logs (uvicorn's log_level only
+            # configures uvicorn's own loggers). Worst case doubles the
+            # request — ~2 min per analysis-channel ramble to the token cap
+            # — acceptable for a single-user deployment; revisit if that
+            # changes.
+            logger.warning(
+                "OGX completed without a visible answer on the first attempt; retrying once"
+            )
             return await self._collect_output(messages, eval_request_id)
         return answer, citations, contexts
 

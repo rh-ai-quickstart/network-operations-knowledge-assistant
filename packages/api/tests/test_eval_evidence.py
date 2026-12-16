@@ -11,6 +11,7 @@ from noka_bff.config import Settings
 from noka_bff.routes.chat import EVAL_REQUEST_HEADER
 from noka_bff.services.chat_service import (
     BLOCKED_REPLY,
+    FALLBACK_REPLY,
     OFF_TOPIC_RAIL,
     OFF_TOPIC_REPLY,
     REFUSAL_REPLY,
@@ -24,6 +25,7 @@ OGX_URL = "http://eval-ogx:8321"
 PASSAGE = "Hotel configuration recipe. Contact editor@3gpp.org."
 REDACTED_PASSAGE = "Hotel configuration recipe. Contact [REDACTED]."
 ANSWER = "Check the BGP peer."
+CITED_FILE_ID = "5e93c309-5b1a-447d-ac96-13eceb33d5be"
 
 
 def _ogx_completion(
@@ -53,6 +55,41 @@ def _ogx_incomplete(reason: str = "max_output_tokens") -> str:
             "type": "response.incomplete",
             "response": {"status": "incomplete", "incomplete_reason": reason},
         }
+    ]
+    return "\n".join(f"data: {json.dumps(event)}" for event in events)
+
+
+def _ogx_cited_completion() -> str:
+    """A completed stream that answers with an inline cited passage."""
+    events = [
+        {
+            "type": "response.output_text.delta",
+            "delta": f"Check the BGP peer <|{CITED_FILE_ID}|>.",
+        },
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {
+                        "type": "file_search_call",
+                        "status": "completed",
+                        "results": [
+                            {
+                                "file_id": CITED_FILE_ID,
+                                "filename": "ip-transport/bgp-flap-recovery.md",
+                                "score": 4.0,
+                                "text": PASSAGE,
+                            }
+                        ],
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": ANSWER}],
+                    },
+                ],
+            },
+        },
     ]
     return "\n".join(f"data: {json.dumps(event)}" for event in events)
 
@@ -230,6 +267,90 @@ async def test_incomplete_response_degrades_production_chat():
     assert "eval_status" not in done
     from noka_bff.services.chat_service import FALLBACK_REPLY
 
+    assert FALLBACK_REPLY in reply.text
+
+
+@pytest.mark.parametrize(
+    "empty_first_stream",
+    [
+        pytest.param(_ogx_incomplete(), id="ramble-to-token-cap"),
+        pytest.param(
+            _ogx_completion([], stream_text=False, content=[]), id="completed-without-answer"
+        ),
+    ],
+)
+@mock
+async def test_empty_first_stream_retries_once_and_serves_answer_with_citations(
+    empty_first_stream, caplog
+):
+    """The no-visible-answer class retries the full request once; the fresh
+    sample answers with citations instead of degrading to FALLBACK_REPLY."""
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        side_effect=[
+            Response(200, text=empty_first_stream),
+            Response(200, text=_ogx_cited_completion()),
+        ]
+    )
+    app = create_app(
+        Settings(
+            ogx_base_url=OGX_URL,
+            ogx_model="candidate",
+            ogx_vector_store_id="store",
+            guardrails_enabled=True,
+            eval_evidence_enabled=True,
+        )
+    )
+    moderation = app.state.guardrails
+    moderation.healthy = AsyncMock(return_value=(True, ""))
+    moderation.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2
+    # The retry rate must be observable in oc logs: the retry is logged
+    # distinctly at warning level (info records never reach a handler).
+    assert "retrying once" in caplog.text
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == "Check the BGP peer [1]."
+    citations = [e for e in events if e["type"] == "citations"][0]["citations"]
+    assert citations[0]["file_id"] == CITED_FILE_ID
+    assert citations[0]["anchors"] == [1]
+    assert citations[0]["consulted"] is False
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["deps"] == {"status": "ok"}
+    assert "eval_status" not in done
+    assert FALLBACK_REPLY not in reply.text
+
+
+@mock
+async def test_transport_failure_is_not_retried():
+    """Transport failures (non-200 / unreachable OGX) degrade immediately —
+    the empty-completion retry must not re-issue them."""
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(return_value=Response(503))
+    app = create_app(
+        Settings(
+            ogx_base_url=OGX_URL,
+            ogx_model="candidate",
+            ogx_vector_store_id="store",
+            guardrails_enabled=True,
+            eval_evidence_enabled=True,
+        )
+    )
+    moderation = app.state.guardrails
+    moderation.healthy = AsyncMock(return_value=(True, ""))
+    moderation.moderate_with_rail = AsyncMock(side_effect=lambda value: (value, None))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 1
+    done = events[-1]
+    assert done["deps"]["status"] == "degraded"
+    assert "eval_status" not in done
     assert FALLBACK_REPLY in reply.text
 
 
