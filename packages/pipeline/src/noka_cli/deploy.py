@@ -48,6 +48,13 @@ from .state import ReleaseState, release_lock
 from .storage import SEED_DATASET_KEY, Storage, corpus_digest, open_storage, secret_value
 
 RUN_TERMINAL = {"succeeded", "failed", "canceled", "cancelled", "skipped"}
+# KFP's Kubernetes pipeline store matches a PipelineVersion CR to its
+# pipeline by this label (value: the Pipeline CR UID) and, on the
+# by-name paths, by owner reference; its admission webhook normally
+# stamps both on create.
+PIPELINE_ID_LABEL = "pipelines.kubeflow.org/pipeline-id"
+PIPELINE_NAME_LABEL = "pipelines.kubeflow.org/pipeline"
+PIPELINE_API_VERSION = "pipelines.kubeflow.org/v2beta1"
 GPU_RELEASE_TIMEOUT = 10 * 60
 JOBSET_LABEL = "jobset.sigs.k8s.io/jobset-name"
 RUN_LABEL = "noka-pipeline-run"
@@ -624,11 +631,12 @@ class Orchestrator:
         self, state: ReleaseState, storage: Storage, training_config: str
     ) -> Activation:
         pipeline = self._pipeline(storage)
+        _link_version_crs(self.cluster, (self.compiled, self.compiled_gate))
         if self.compiled_gate:
             return self._run_split_pipeline(pipeline, state, storage, training_config)
         version = wait_for(
             "exact registered pipeline version",
-            lambda: pipeline.find_version(self.compiled),
+            lambda: _find_version(pipeline, self.compiled),
             INFRA_TIMEOUT,
         )
         run_id = self._get_or_submit(pipeline, version, state, storage, training_config)
@@ -717,7 +725,7 @@ class Orchestrator:
     def _run_leg(self, pipeline, state, storage, training_config, compiled, params, activation_id):
         version = wait_for(
             f"registered {compiled.pipeline_name} version",
-            lambda: pipeline.find_version(compiled),
+            lambda: _find_version(pipeline, compiled),
             INFRA_TIMEOUT,
         )
         run_id = self._get_or_submit(
@@ -1085,6 +1093,59 @@ def _run_params(config: Config, storage: Storage) -> dict:
     if config.values["sdg"]["teacher"]["enabled"]:
         params["wait_for_teacher_release"] = True
     return params
+
+
+def _find_version(pipeline: Pipeline, compiled: CompiledPipeline) -> PipelineVersion | None:
+    """find_version as a wait_for probe: a single transient DSPA connection
+    error must not kill the up while the version registers."""
+    try:
+        return pipeline.find_version(compiled)
+    except PipelineError as error:
+        if error.retryable:
+            return None
+        raise
+
+
+def _link_version_crs(cluster: Cluster, compiled: tuple[CompiledPipeline | None, ...]) -> None:
+    """Stamp the k8s-store linkage onto helm-applied PipelineVersion CRs.
+
+    The DSPA API server runs with its admission webhook disabled, so
+    version CRs applied by helm never receive the pipeline-id label and
+    owner reference the Kubernetes pipeline store matches on; without
+    them ListPipelineVersions serves nothing and the up waits out its
+    whole timeout for a version the store considers orphaned.
+    """
+    for entry in compiled:
+        if not entry:
+            continue
+        uid = cluster.oc(
+            "get", "pipeline", entry.pipeline_name, "-o", "jsonpath={.metadata.uid}"
+        ).strip()
+        cluster.oc(
+            "patch",
+            "pipelineversion",
+            entry.version_name,
+            "--type=merge",
+            "-p",
+            json.dumps(
+                {
+                    "metadata": {
+                        "labels": {
+                            PIPELINE_ID_LABEL: uid,
+                            PIPELINE_NAME_LABEL: entry.pipeline_name,
+                        },
+                        "ownerReferences": [
+                            {
+                                "apiVersion": PIPELINE_API_VERSION,
+                                "kind": "Pipeline",
+                                "name": entry.pipeline_name,
+                                "uid": uid,
+                            }
+                        ],
+                    }
+                }
+            ),
+        )
 
 
 def _failure_message(pipeline: Pipeline, run_id: str, state: str) -> str:
