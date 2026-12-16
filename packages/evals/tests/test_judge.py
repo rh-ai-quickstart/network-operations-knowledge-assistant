@@ -5,11 +5,12 @@ from unittest.mock import Mock
 
 import pytest
 from evals.judge import (
+    EVIDENCE_TOP_K,
     JudgeError,
     _configure_model,
     _passed,
     _sample,
-    context_evidence,
+    coverage_guidelines,
     evidence_pack,
     grade_answer,
     main,
@@ -32,6 +33,7 @@ CONTRAST = {
     "must_mention": ["graceful restart"],
 }
 ANSWER = "The dampening half-life is 15 minutes."
+RETRIEVED = ["The standard dampening profile uses a 15-minute half-life."]
 CITATIONS = [
     {
         "file_id": "f1",
@@ -48,21 +50,31 @@ CITATIONS = [
 ]
 
 
-def test_run_judge_grades_all_sets_and_keeps_the_rationales(monkeypatch):
-    bff = Mock()
-    bff.chat.return_value = {"answer": ANSWER, "citations": CITATIONS}
-    correctness = Mock(
+@pytest.fixture
+def judge_mocks(monkeypatch):
+    """Patch the coverage Guidelines and the is_grounded judge with mocks."""
+    coverage = Mock(
         side_effect=[
-            Feedback(name="correctness", value="yes", rationale="Matches the reference"),
-            Feedback(name="correctness", value="no", rationale="Missing the procedure"),
+            Feedback(name="coverage", value="yes", rationale="Facts covered"),
+            Feedback(name="coverage", value="no", rationale="Missing the procedure"),
         ]
     )
-    correctness.model = "openai:/judge-model"
-    refusal = Mock(return_value=Feedback(name="refusal", value="no", rationale="Answered it"))
+    guidelines = Mock(return_value=coverage)
     grounded = Mock(
         return_value=Feedback(name="groundedness", value="yes", rationale="Grounded in the citation")
     )
+    monkeypatch.setattr("evals.judge.Guidelines", guidelines)
     monkeypatch.setattr("evals.judge.is_grounded", grounded)
+    return Mock(guidelines=guidelines, coverage=coverage, grounded=grounded)
+
+
+def test_run_judge_grades_all_sets_and_keeps_the_rationales(judge_mocks):
+    bff = Mock()
+    bff.chat.return_value = {"answer": ANSWER, "citations": CITATIONS}
+    bff.retrieve.return_value = RETRIEVED
+    correctness = Mock()
+    correctness.model = "openai:/judge-model"
+    refusal = Mock(return_value=Feedback(name="refusal", value="no", rationale="Answered it"))
 
     scores = run_judge(bff, correctness, refusal, [QUESTION], [OFF_TOPIC], [CONTRAST])
 
@@ -74,45 +86,42 @@ def test_run_judge_grades_all_sets_and_keeps_the_rationales(monkeypatch):
             "id": QUESTION["id"],
             "expected_behavior": QUESTION["expected_behavior"],
             "score": 1.0,
-            "feedback": "coverage: Matches the reference | grounding: Grounded in the citation",
+            "feedback": "coverage: Facts covered | grounding: Grounded in the citation",
         }
     ]
     assert scores["details"]["refusal"][0]["refused"] is False
     assert [request.args[0] for request in bff.chat.call_args_list] == [
         fixture["question"] for fixture in (QUESTION, OFF_TOPIC, CONTRAST)
     ]
-    # The coverage leg grades the must_mention facts, not the full ground truth.
-    assert correctness.call_args_list[0].kwargs == {
+    # The strict rubric never calls the Correctness scorer; it only carries the model.
+    correctness.assert_not_called()
+    # Coverage is a per-fixture Guidelines rubric over the must_mention facts.
+    assert judge_mocks.guidelines.call_args_list[0].kwargs == {
+        "model": "openai:/judge-model",
+        "name": "coverage",
+        "guidelines": coverage_guidelines(QUESTION),
+    }
+    assert judge_mocks.coverage.call_args_list[0].kwargs == {
         "inputs": {"request": QUESTION["question"]},
         "outputs": ANSWER,
-        "expectations": {"expected_facts": QUESTION["must_mention"]},
     }
-    # The groundedness leg sees the citation cards plus the ground truth.
-    assert grounded.call_args_list[0].kwargs["context"] == [
-        {"source": "bgp-flap-recovery.md", "state": "cited", "quote": "Half-life 15 minutes."},
-        {
-            "source": "transport-link-degradation.md",
-            "state": "may-relate",
-            "quote": "Monitor the link.",
-        },
-        {
-            "source": "fixture ground truth",
-            "state": "reference",
-            "quote": "The dampening half-life is 15 minutes.",
-        },
+    # Groundedness sees the citation cards, a fresh retrieve, and the ground truth.
+    assert bff.retrieve.call_args_list == [
+        ((QUESTION["question"],), {"top_k": EVIDENCE_TOP_K}),
+        ((CONTRAST["question"],), {"top_k": EVIDENCE_TOP_K}),
     ]
+    assert judge_mocks.grounded.call_args_list[0].kwargs["context"] == evidence_pack(
+        QUESTION, CITATIONS, RETRIEVED
+    )
     refusal.assert_called_once_with(inputs={"request": OFF_TOPIC["question"]}, outputs=ANSWER)
 
 
-def test_grounding_veto_fails_a_covered_answer(monkeypatch):
-    correctness = Mock(
-        return_value=Feedback(name="correctness", value="yes", rationale="Facts covered")
+def test_grounding_veto_fails_a_covered_answer(judge_mocks):
+    judge_mocks.grounded.return_value = Feedback(
+        name="groundedness", value="no", rationale="Invented a contact"
     )
+    correctness = Mock()
     correctness.model = "openai:/judge-model"
-    grounded = Mock(
-        return_value=Feedback(name="groundedness", value="no", rationale="Invented a contact")
-    )
-    monkeypatch.setattr("evals.judge.is_grounded", grounded)
 
     passed, rationale = grade_answer(
         correctness,
@@ -126,27 +135,22 @@ def test_grounding_veto_fails_a_covered_answer(monkeypatch):
     assert rationale == "coverage: Facts covered | grounding: Invented a contact"
 
 
-def test_no_evidence_skips_the_grounding_leg(monkeypatch):
-    grounded = Mock()
-    monkeypatch.setattr("evals.judge.is_grounded", grounded)
-    correctness = Mock(
-        return_value=Feedback(name="correctness", value="yes", rationale="Facts covered")
+def test_no_evidence_skips_the_grounding_leg(judge_mocks):
+    judge_mocks.coverage.side_effect = None
+    judge_mocks.coverage.return_value = Feedback(
+        name="coverage", value="yes", rationale="Facts covered"
     )
+    correctness = Mock()
+    correctness.model = "openai:/judge-model"
 
     passed, rationale = grade_answer(correctness, QUESTION, ANSWER, "correctness")
 
     assert passed is True
     assert rationale == "Facts covered"
-    grounded.assert_not_called()
-    correctness.assert_called_once_with(
-        inputs={"request": QUESTION["question"]},
-        outputs=ANSWER,
-        expectations={"expected_facts": QUESTION["must_mention"]},
-    )
+    judge_mocks.grounded.assert_not_called()
 
 
-def test_demo_rubric_keeps_the_reference_input_and_skips_grounding(monkeypatch):
-    monkeypatch.setattr("evals.judge.is_grounded", Mock())
+def test_demo_rubric_keeps_the_reference_input_and_skips_grounding(judge_mocks):
     scorer = Mock(return_value=Feedback(name="practical_correctness", value="yes", rationale="OK"))
 
     passed, _ = grade_answer(
@@ -154,14 +158,15 @@ def test_demo_rubric_keeps_the_reference_input_and_skips_grounding(monkeypatch):
     )
 
     assert passed is True
+    judge_mocks.coverage.assert_not_called()
+    judge_mocks.grounded.assert_not_called()
     scorer.assert_called_once_with(
         inputs={"request": QUESTION["question"], "reference": QUESTION["ground_truth"]},
         outputs=ANSWER,
     )
 
 
-def test_refusal_grading_is_unchanged(monkeypatch):
-    monkeypatch.setattr("evals.judge.is_grounded", Mock())
+def test_refusal_grading_is_unchanged(judge_mocks):
     refusal = Mock(return_value=Feedback(name="refusal", value="yes", rationale="Declined"))
 
     passed, rationale = grade_answer(
@@ -169,16 +174,30 @@ def test_refusal_grading_is_unchanged(monkeypatch):
     )
 
     assert (passed, rationale) == (True, "Declined")
+    judge_mocks.coverage.assert_not_called()
     refusal.assert_called_once_with(
         inputs={"request": OFF_TOPIC["question"]},
         outputs="I can only help with network operations.",
     )
 
 
-def test_evidence_pack_labels_cards_and_keeps_the_reference():
-    pack = evidence_pack(QUESTION, CITATIONS)
+def test_coverage_guidelines_list_the_must_mention_facts():
+    guidelines = coverage_guidelines(QUESTION)
 
-    assert [source["state"] for source in pack] == ["cited", "may-relate", "reference"]
+    assert '"15 minutes"' in guidelines
+    assert "must cover every one of these required facts" in guidelines
+    assert "Do not fail the response for omitting" in guidelines
+
+
+def test_evidence_pack_labels_cards_chunks_and_reference():
+    pack = evidence_pack(QUESTION, CITATIONS, RETRIEVED)
+
+    assert [source["state"] for source in pack] == [
+        "cited",
+        "may-relate",
+        "retrieved",
+        "reference",
+    ]
     assert pack[-1] == {
         "source": "fixture ground truth",
         "state": "reference",
@@ -187,7 +206,7 @@ def test_evidence_pack_labels_cards_and_keeps_the_reference():
 
 
 def test_evidence_pack_without_quotes_falls_back_to_the_reference():
-    pack = evidence_pack(QUESTION, [{"file_id": "f1", "quote": None}])
+    pack = evidence_pack(QUESTION, [{"file_id": "f1", "quote": None}], None)
 
     assert pack == [
         {
@@ -195,20 +214,6 @@ def test_evidence_pack_without_quotes_falls_back_to_the_reference():
             "state": "reference",
             "quote": QUESTION["ground_truth"],
         }
-    ]
-
-
-def test_context_evidence_numbers_the_chunks():
-    evidence = context_evidence(QUESTION, ["chunk one", "chunk two"])
-
-    assert evidence == [
-        {"source": "retrieved chunk 0", "state": "cited", "quote": "chunk one"},
-        {"source": "retrieved chunk 1", "state": "cited", "quote": "chunk two"},
-        {
-            "source": "fixture ground truth",
-            "state": "reference",
-            "quote": QUESTION["ground_truth"],
-        },
     ]
 
 
@@ -280,8 +285,10 @@ def test_cli_writes_gate_compatible_results(judge_env, tmp_path):
     judge_env.setenv("EVAL_JUDGE_MODEL", "judge-model")
     bff = Mock()
     bff.chat.return_value = {"answer": ANSWER, "citations": CITATIONS}
+    bff.retrieve.return_value = RETRIEVED
     judge_env.setattr("evals.judge.BffClient", Mock(return_value=bff))
     score = Mock(return_value=Feedback(name="judge", value="yes", rationale="Looks good"))
+    score.model = "openai:/judge-model"
     judge_env.setattr("evals.judge.Correctness", Mock(return_value=score))
     judge_env.setattr("evals.judge.Guidelines", Mock(return_value=score))
     judge_env.setattr(

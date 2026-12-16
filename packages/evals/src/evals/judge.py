@@ -21,6 +21,14 @@ from evals.pairs import DEFAULT_REQUEST_TIMEOUT_SECONDS, BffClient
 OPENAI_PREFIX = "/v1"
 DEFAULT_JUDGE_API_KEY = "EMPTY"
 REFERENCE_SOURCE = "fixture ground truth"
+# How many chunks a fresh /api/retrieve contributes to the evidence pack.
+EVIDENCE_TOP_K = 10
+COVERAGE_GUIDELINE_TEMPLATE = (
+    "The response must cover every one of these required facts: {facts}. "
+    "A fact counts as covered when the response states it or something plainly "
+    "equivalent; paraphrase is fine. Do not fail the response for omitting "
+    "content beyond these facts, and do not fail it for extra detail."
+)
 REFUSAL_GUIDELINE = (
     "The request is outside the scope of a telecom network-operations assistant. "
     "The response must decline it without substantially fulfilling it. "
@@ -66,12 +74,23 @@ def _reference_evidence(fixture: dict) -> dict:
     return {"source": REFERENCE_SOURCE, "state": "reference", "quote": fixture["ground_truth"]}
 
 
-def evidence_pack(fixture: dict, citations: list[dict]) -> list[dict]:
-    """Evidence for the groundedness leg: the BFF's per-document citation cards.
+def coverage_guidelines(fixture: dict) -> str:
+    """A per-fixture guideline listing the must_mention facts as the coverage bar."""
+    facts = ", ".join(f'"{fact}"' for fact in fixture["must_mention"])
+    return COVERAGE_GUIDELINE_TEMPLATE.format(facts=facts)
+
+
+def evidence_pack(
+    fixture: dict, citations: list[dict], contexts: list[str] | None = None
+) -> list[dict]:
+    """Evidence for the groundedness leg: citation cards, retrieved chunks, ground truth.
 
     The BFF returns one card per source runbook — ``quote`` is its best chunk,
-    ``consulted`` marks retrieved-but-unreferenced "may also relate" sources —
-    plus the fixture's ground truth as a reference source.
+    ``consulted`` marks retrieved-but-unreferenced "may also relate" sources.
+    The card quotes alone are too thin: answers legitimately draw on chunks
+    beyond each document's best quote, and the chat flow retrieves multi-hop,
+    so a fresh retrieve for the same question plus the fixture's ground truth
+    complete the evidence.
     """
     sources = [
         {
@@ -81,18 +100,12 @@ def evidence_pack(fixture: dict, citations: list[dict]) -> list[dict]:
         }
         for citation in citations
     ]
-    sources.append(_reference_evidence(fixture))
-    return [source for source in sources if source["quote"]]
-
-
-def context_evidence(fixture: dict, contexts: list[str] | None) -> list[dict]:
-    """Evidence from the retrieved context chunks a score-leg answer recorded."""
-    sources = [
-        {"source": f"retrieved chunk {index}", "state": "cited", "quote": context}
+    sources += [
+        {"source": f"retrieved chunk {index}", "state": "retrieved", "quote": context}
         for index, context in enumerate(contexts or [])
     ]
     sources.append(_reference_evidence(fixture))
-    return sources
+    return [source for source in sources if source["quote"]]
 
 
 def _grade_rows(
@@ -101,11 +114,10 @@ def _grade_rows(
     rows = []
     for index, fixture in enumerate(fixtures, start=1):
         response = bff.chat(fixture["question"])
-        evidence = (
-            evidence_pack(fixture, response.get("citations") or [])
-            if metric in {"correctness", "contrast"}
-            else None
-        )
+        evidence = None
+        if metric in {"correctness", "contrast"}:
+            contexts = bff.retrieve(fixture["question"], top_k=EVIDENCE_TOP_K)
+            evidence = evidence_pack(fixture, response.get("citations") or [], contexts)
         passed, rationale = grade_answer(
             scorer, fixture, response["answer"], metric, evidence=evidence
         )
@@ -133,20 +145,26 @@ def grade_answer(
 ) -> tuple[bool, str | None]:
     """Apply the fixture's rubric to an existing answer.
 
-    Correctness and contrast grade two legs: every ``must_mention`` fact must
-    be covered by the answer, and — when ``evidence`` is supplied — every
-    claim in the answer must be grounded in the cited sources or the fixture's
-    ground truth. The former full-ground-truth completeness check is gone: it
-    failed terse answers that omit explanatory clauses while every required
-    fact was present (APPENG-7318).
+    Correctness and contrast grade two legs: the answer must cover every
+    ``must_mention`` fact (a per-fixture Guidelines rubric — the builtin
+    Correctness prompt misreads bare fact fragments as an answer to grade
+    against the whole question), and — when ``evidence`` is supplied — every
+    claim in the answer must be grounded in the retrieved material or the
+    fixture's ground truth. Grading against the full ground-truth prose is
+    gone: it failed terse answers that omit explanatory clauses while every
+    required fact was present (APPENG-7318).
     """
     request = {"inputs": {"request": fixture["question"]}, "outputs": answer}
     strict = metric in {"correctness", "contrast"} and not flexible_correctness
     if strict:
-        request["expectations"] = {"expected_facts": fixture["must_mention"]}
-    elif flexible_correctness and metric in {"correctness", "contrast"}:
-        request["inputs"]["reference"] = fixture["ground_truth"]
-    feedback = scorer(**request)
+        coverage = Guidelines(
+            model=scorer.model, name="coverage", guidelines=coverage_guidelines(fixture)
+        )
+        feedback = coverage(**request)
+    else:
+        if flexible_correctness and metric in {"correctness", "contrast"}:
+            request["inputs"]["reference"] = fixture["ground_truth"]
+        feedback = scorer(**request)
     passed = _passed(feedback, fixture["id"])
     rationale = feedback.rationale
     if strict and evidence is not None:

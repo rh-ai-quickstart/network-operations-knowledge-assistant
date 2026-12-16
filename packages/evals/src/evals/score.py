@@ -44,7 +44,7 @@ STRICTNESS_ENV = "EVAL_RAGAS_STRICTNESS"
 def _grade_answers(
     fixtures: dict, answers: dict, scorers: tuple, *, flexible: bool = False
 ) -> dict:
-    from evals.judge import context_evidence, grade_answer
+    from evals.judge import evidence_pack, grade_answer
 
     correctness, refusal, knowledge_gap = scorers
     details = {}
@@ -56,7 +56,7 @@ def _grade_answers(
             answer_row = answers[(fixture_set, fixture_id)]
             answer = answer_row["answer"]
             evidence = (
-                context_evidence(fixture, answer_row.get("retrieved_contexts"))
+                evidence_pack(fixture, [], answer_row.get("retrieved_contexts"))
                 if metric in {"correctness", "contrast"}
                 else None
             )
