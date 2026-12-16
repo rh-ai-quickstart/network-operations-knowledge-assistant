@@ -319,25 +319,43 @@ def test_ft_rows_fall_back_to_document_name_without_headings():
     ]
 
 
-def test_rag_chunks_merge_undersized_peers_under_same_heading():
-    """Short paragraphs sharing a heading merge into one token-aware chunk."""
+def test_rag_chunks_merge_undersized_sections_with_headings():
+    """Short sections within max_tokens merge into one heading-preserved chunk."""
     chunks = rag_chunks(make_document())
 
-    assert len(chunks) == 2  # intro, then Section A body + list + code merged
-    assert "Intro paragraph." in chunks[0]
-    section_a = chunks[1]
-    assert "Detail one under section A." in section_a
-    assert "Detail two under section A." in section_a
-    assert "item one" in section_a
+    assert len(chunks) == 1
+    chunk = chunks[0]
+    assert "Runbook title" in chunk
+    assert "Intro paragraph." in chunk
+    assert "Section A" in chunk
+    assert "Detail one under section A." in chunk
+    assert "Detail two under section A." in chunk
+    assert "item one" in chunk
 
 
-def test_rag_chunks_respect_max_tokens():
+def test_rag_chunks_preserve_headings_on_split_and_respect_max_tokens():
     markdown = b"# Heading\n\n" + b" ".join(b"word" for _ in range(40)) + b"\n"
     chunks = rag_chunks(parse_markdown("big.md", markdown), max_tokens=8)
 
-    assert chunks
+    assert len(chunks) > 1
     assert all(len(chunk.split()) <= 8 for chunk in chunks)
-    assert " ".join(chunks).split() == ["word"] * 40  # nothing lost
+    assert all(chunk.startswith("Heading\n") for chunk in chunks)
+    body_words = [token for chunk in chunks for token in chunk.splitlines()[1].split()]
+    assert body_words == ["word"] * 40  # nothing lost
+
+
+def test_vendor_tac_runbook_preserves_section_headings_and_sla_expression():
+    """Regression pin: Escalation within the vendor heading survives chunking
+    and 'SLA + 1 hour' is not parsed as a bullet list item."""
+    tac_path = Path(__file__).parents[3] / "corpus/runbooks/escalation/vendor-tac-engagement.md"
+    document = parse_markdown("escalation/vendor-tac-engagement.md", tac_path.read_bytes())
+    chunks = rag_chunks(document)
+    joined = "\n\n".join(chunks)
+
+    assert "Escalation within the vendor" in joined
+    assert "Severity assignment" in joined
+    assert "SLA + 1 hour (S1: +30 minutes)" in joined
+    assert "\n- 1 hour (S1: +30 minutes)" not in joined
 
 
 def test_single_parse_feeds_both_outputs():

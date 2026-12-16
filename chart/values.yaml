@@ -121,7 +121,7 @@ bff:
   # -- Per-call cap on file_search results (OGX max_num_results); "" keeps
   # OGX's default result window. Raising it admits secondary-domain
   # runbooks that BM25 ranks below the default window.
-  maxFileSearchResults: ""
+  maxFileSearchResults: "12"
   # -- Pre-generation retrieval gate: below this normalized relevance the
   # chat answers "not documented" without calling the model; "" disables
   # the gate. Calibrated live: off-corpus questions top out ~0.66,
@@ -134,14 +134,14 @@ bff:
   # into the prompt; "" retries the identical request.
   emptyCompletionFallback: "tools_disabled"
   # -- OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
-  # "high"; "" omits the field and keeps the model default). The tuned model
-  # defaults to HIGH effort and can burn the output budget on thinking;
-  # "medium" bounds reasoning while keeping answers complete. Clear to ""
-  # if the vLLM analysis-text leak into output_text recurs.
-  ogxReasoningEffort: ""
+  # "high"; "" omits the field and keeps the model default). "low" bounds
+  # reasoning effort and prevents analysis-channel exhaustion loops. Clear
+  # to "" if the vLLM analysis-text leak into output_text recurs.
+  ogxReasoningEffort: "low"
   # -- OpenAI Responses `text.verbosity` forwarded to OGX ("low"/"medium"/
-  # "high"; "" omits the field and keeps the model default).
-  ogxVerbosity: ""
+  # "high"; "" omits the field and keeps the model default). "high"
+  # preserves full runbook procedures and operational terms.
+  ogxVerbosity: "high"
   # -- Optional sampling temperature forwarded to OGX /v1/responses ("" omits the field).
   ogxTemperature: ""
   # -- Completion cap for promoted checkpoints, leaving room for RAG input.
@@ -272,13 +272,15 @@ sdg:
   # cross-runbook multi-incident pairs (answered one section per
   # incident), not-covered refusals for plausible-but-absent procedures,
   # distractor negatives (sibling runbook in the context, never in the
-  # answer), and category-boundary contrastive pairs (e.g. opening
-  # criteria vs chase triggers). Zero disables a class.
-  multiIncidentPairs: 4
-  multiIncidentPerPair: 1
-  notCoveredPerRunbook: 2
-  distractorNegativesPerRunbook: 2
-  contrastivePairsPerRunbook: 2
+  # answer), category-boundary contrastive pairs (e.g. opening criteria
+  # vs chase triggers), and complete list enumerations. Zero disables a
+  # class.
+  multiIncidentPairs: 15
+  multiIncidentPerPair: 6
+  notCoveredPerRunbook: 12
+  distractorNegativesPerRunbook: 10
+  contrastivePairsPerRunbook: 10
+  listEnumerationPerRunbook: 8
   # -- How long the job waits for the teacher to pass /models (the teacher
   # downloads weights first); matches the teacher's 60-min startupProbe.
   waitSeconds: "3600"
@@ -512,8 +514,11 @@ osft:
   learningRate: "1.0e-4"
   # -- Trainer pods. Each pod launches one worker per visible GPU.
   numNodes: 1
-  maxSeqLen: 1024
-  maxTokensPerGpu: 1024
+  # -- Sequence length budget: must fit serving-shaped two-runbook tool
+  # conversations (system + tools + user + tool call + 2 full runbooks +
+  # final answer ≈ 2,200-2,600 tokens) without right-truncating final answers.
+  maxSeqLen: 3072
+  maxTokensPerGpu: 3072
   # -- Optional PyTorch CUDA allocator configuration for the trainer.
   cudaAllocConf: ""
   # -- Freeze every non-SVD parameter before the optimizer is built, so

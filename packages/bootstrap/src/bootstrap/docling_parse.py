@@ -224,21 +224,88 @@ def ft_dataset_rows(document: DoclingDocument, domain: str) -> list[dict]:
     return rows
 
 
+def _format_contextualized_chunk(headings: list[str], text: str) -> str:
+    """Format a chunk with its heading hierarchy prefix."""
+    if not headings:
+        return text
+    prefix = "\n".join(headings)
+    return f"{prefix}\n{text}" if text else prefix
+
+
+def _append_chunk_under_headings(
+    current: str,
+    previous_headings: list[str],
+    headings: list[str],
+    text: str,
+) -> str:
+    """Append a subsequent chunk to ``current``, emitting only newly entered headings."""
+    shared = 0
+    for prev, curr in zip(previous_headings, headings, strict=False):
+        if prev == curr:
+            shared += 1
+        else:
+            break
+    new_headings = headings[shared:]
+    addition = _format_contextualized_chunk(new_headings, text)
+    if not addition:
+        return current
+    return f"{current}\n\n{addition}"
+
+
 def rag_chunks(
     document: DoclingDocument,
     max_tokens: int = DEFAULT_CHUNK_MAX_TOKENS,
     tokenizer: BaseTokenizer | None = None,
 ) -> list[str]:
-    """HybridChunker token-aware chunk texts for embedding.
+    """HybridChunker token-aware, heading-contextualized chunk texts for embedding.
+
+    Every emitted chunk preserves its document title and section heading path
+    (preventing headingless fragments from losing section semantics), and
+    adjacent sections of the same document are merged greedily while the
+    combined chunk stays within ``max_tokens``.
 
     ``tokenizer`` defaults to the offline ``WordTokenizer``; the seed
     job passes a ``HuggingFaceTokenizer`` matched to the embedding
     model (``hf_chunk_tokenizer``) when the Hub is reachable.
     """
-    chunker = HybridChunker(
-        tokenizer=tokenizer or WordTokenizer(max_tokens=max_tokens), max_tokens=max_tokens
-    )
-    return [chunk.text for chunk in chunker.chunk(document)]
+    effective_tokenizer = tokenizer or WordTokenizer(max_tokens=max_tokens)
+    chunker = HybridChunker(tokenizer=effective_tokenizer, max_tokens=max_tokens)
+    raw_chunks = list(chunker.chunk(document))
+    if not raw_chunks:
+        return []
+
+    merged_chunks: list[str] = []
+    current_text: str | None = None
+    current_headings: list[str] = []
+
+    for chunk in raw_chunks:
+        headings = list(getattr(chunk.meta, "headings", None) or [])
+        body = chunk.text.strip()
+        if not body:
+            continue
+        standalone = _format_contextualized_chunk(headings, body)
+        if effective_tokenizer.count_tokens(standalone) > max_tokens:
+            # HybridChunker reserves heading budget when splitting, but if a
+            # tiny max_tokens leaves no room for headings, fall back to raw text.
+            standalone = body
+
+        if current_text is None:
+            current_text = standalone
+            current_headings = headings
+            continue
+
+        candidate = _append_chunk_under_headings(current_text, current_headings, headings, body)
+        if effective_tokenizer.count_tokens(candidate) <= max_tokens:
+            current_text = candidate
+            current_headings = headings
+        else:
+            merged_chunks.append(current_text)
+            current_text = standalone
+            current_headings = headings
+
+    if current_text is not None:
+        merged_chunks.append(current_text)
+    return merged_chunks
 
 
 def chunk_digest(chunk_text: str) -> str:

@@ -747,3 +747,23 @@ def test_candidate_gate_binds_every_executor_input(values, tmp_path, mode, mlflo
         assert "--require-corpus-manifest" in resolver
         assert "--base-cache-key" in base_evaluator
         assert publisher.count("--evidence-json") == 3
+
+
+def test_compile_pipeline_plumbs_extended_sdg_knobs(values, tmp_path: Path):
+    """All extended SDG class counts from chart/values.yaml must reach the
+    KFP sdg step container env so tuning chart values takes effect in KFP."""
+    output = tmp_path / "train.yaml"
+    compile_pipeline(config_from_values(values), values, output=output, train=True)
+
+    _, version = yaml.safe_load_all(output.read_text(encoding="utf-8"))
+    sdg_container = version["spec"]["pipelineSpec"]["deploymentSpec"]["executors"]["exec-sdg"][
+        "container"
+    ]
+    env = {entry["name"]: entry.get("value") for entry in sdg_container.get("env", [])}
+    assert env["SDG_TOOL_CONVERSATIONS"] == "true"
+    assert env["SDG_MULTI_INCIDENT_PAIRS"] == "15"
+    assert env["SDG_MULTI_INCIDENT_PER_PAIR"] == "6"
+    assert env["SDG_NOT_COVERED_PER_RUNBOOK"] == "12"
+    assert env["SDG_DISTRACTOR_NEGATIVES_PER_RUNBOOK"] == "10"
+    assert env["SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK"] == "10"
+    assert env["SDG_LIST_ENUMERATION_PER_RUNBOOK"] == "8"

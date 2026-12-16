@@ -491,11 +491,15 @@ async def test_tools_disabled_fallback_answers_from_injected_passages(caplog):
     assert "tools" not in degraded
     assert "tool_choice" not in degraded
     assert "max_tool_calls" not in degraded
+    assert degraded["reasoning"] == {"effort": "low"}
+    assert degraded["temperature"] == pytest.approx(0.3)
     system_content = degraded["input"][0]["content"]
     assert f"<|{CITED_FILE_ID}|>" in system_content
     assert "do not call any tools" in system_content
     assert PASSAGE in system_content
-    assert json.loads(search.calls.last.request.content)["query"] == "BGP"
+    search_payload = json.loads(search.calls.last.request.content)
+    assert search_payload["query"] == "BGP"
+    assert search_payload["max_num_results"] == 8
     deltas = [e for e in events if e["type"] == "delta"]
     assert "".join(d["text"] for d in deltas) == "Check the BGP peer [1]."
     (citations,) = [e["citations"] for e in events if e["type"] == "citations"]
@@ -589,6 +593,36 @@ async def test_tools_disabled_fallback_reports_injected_passages_as_eval_evidenc
         "retrieved_contexts": [REDACTED_PASSAGE, "cell outage recovery procedure"],
     }
     assert events[-1]["eval_status"] == "ok"
+
+
+@mock
+async def test_tools_disabled_fallback_attaches_consulted_cards_when_no_markers_emitted():
+    """When the degraded retry answers without emitting <|file_id|> markers,
+    the injected passages still surface as hedged (consulted=True) citation cards."""
+    plain_reply = _ogx_completion(
+        [],
+        stream_text=True,
+        content=[{"type": "output_text", "text": "Check the BGP peer immediately."}],
+    )
+    mock.post(f"{OGX_URL}/v1/responses").mock(
+        side_effect=[
+            Response(200, text=_ogx_completion([], stream_text=False, content=[])),
+            Response(200, text=plain_reply),
+        ]
+    )
+    mock.post(SEARCH_URL).mock(return_value=Response(200, json=_fallback_search_body()))
+    app = _guarded_app(empty_completion_fallback="tools_disabled")
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    (citations,) = [e["citations"] for e in events if e["type"] == "citations"]
+    assert len(citations) == 2
+    assert all(c["consulted"] is True for c in citations)
+    assert citations[0]["file_id"] == CITED_FILE_ID
+    assert citations[0]["filename"] == "ip-transport/bgp-flap-recovery.md"
+    assert citations[0]["quote"] == REDACTED_PASSAGE
 
 
 @pytest.mark.parametrize(

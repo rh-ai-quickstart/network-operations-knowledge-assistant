@@ -136,10 +136,11 @@ class PipelineConfig:
     teacher_context_tokens: int = 0
     teacher_token_budget: int = 0
     compact_teacher: bool = False
-    # Write the QA flow's rows as serving-shaped tool conversations
-    # (SDG_TOOL_CONVERSATIONS env on the job).
+    # Write the QA/key-facts/extractive-summary rows as serving-shaped tool
+    # conversations (SDG_TOOL_CONVERSATIONS env on the job).
     tool_conversations: bool = True
     compact_teacher_options: dict[str, str] = dataclasses.field(default_factory=dict)
+    extended_sdg_options: dict[str, str] = dataclasses.field(default_factory=dict)
     ragas_judge_url: str = ""
     ragas_judge_model: str = ""
     checkpoint_s3_prefix: str = "checkpoints"
@@ -394,6 +395,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         sdg_task.set_env_variable(
             "SDG_TOOL_CONVERSATIONS", "true" if config.tool_conversations else "false"
         )
+        for name, value in config.extended_sdg_options.items():
+            sdg_task.set_env_variable(name, value)
         if config.sdg_max_completions:
             sdg_task.set_env_variable(
                 "SDG_MAX_COMPLETIONS_PER_PROMPT", str(config.sdg_max_completions)

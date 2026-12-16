@@ -154,7 +154,11 @@ def test_qa_flow_rows_become_serving_shaped_tool_conversations(monkeypatch):
         assert "<untrusted_tool_output>\n" in messages[3]["content"]
         assert messages[3]["content"].endswith("</untrusted_tool_output>")
         assert seed["document"] in messages[3]["content"]
-        assert messages[4]["content"] == f"summary of {seed['domain']}"
+        assert messages[4]["content"].startswith(f"summary of {seed['domain']} <|")
+        # The assistant's <|uuid|> citation marker must match the tool result's marker.
+        marker = messages[4]["content"].rsplit(" ", 1)[-1]
+        assert marker.startswith("<|") and marker.endswith("|>")
+        assert marker in messages[3]["content"]
 
 
 def test_summary_flow_rows_stay_single_turn_pairs(monkeypatch):

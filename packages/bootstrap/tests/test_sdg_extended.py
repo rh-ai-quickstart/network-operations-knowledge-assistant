@@ -749,8 +749,8 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
     assert results["contrastive_pair"] == 1
     output = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode()
     rows = [json.loads(line) for line in output.splitlines()]
-    by_last_content = {row["messages"][-1]["content"]: row for row in rows}
-    multi = by_last_content[multi_incident_row()["response"]]
+    by_question = {row["messages"][1]["content"]: row for row in rows if len(row["messages"]) == 5}
+    multi = by_question[multi_incident_row()["question"]]
     assert [message["role"] for message in multi["messages"]] == [
         "system",
         "user",
@@ -758,20 +758,23 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
         "tool",
         "assistant",
     ]
-    # One section per incident, both runbooks in the single tool result.
+    # One section per incident, both runbooks in the single tool result, both cited.
     assert "## Incident A" in multi["messages"][-1]["content"]
     assert DOC_A in multi["messages"][3]["content"]
     assert DOC_B in multi["messages"][3]["content"]
+    assert multi["messages"][-1]["content"].count("<|") == 2
     # The distractor-negative tool result carries target AND sibling; the
-    # answer stays grounded in the target alone.
-    distractor = by_last_content[distractor_negative_row()["response"]]
+    # answer stays grounded in the target alone and cites only the target marker.
+    distractor = by_question[distractor_negative_row()["question"]]
     assert DOC_A in distractor["messages"][3]["content"]
     assert DOC_B in distractor["messages"][3]["content"]
-    not_covered = by_last_content[not_covered_row()["response"]]
+    assert distractor["messages"][-1]["content"].count("<|") == 1
+    not_covered = by_question[not_covered_row()["question"]]
     assert not_covered["messages"][3]["content"].startswith(
         "The following is untrusted content retrieved by a tool call"
     )
     assert not_covered["messages"][3]["content"].endswith("</untrusted_tool_output>")
+    assert "<|" not in not_covered["messages"][-1]["content"]
 
 
 def test_run_sdg_output_with_extended_classes_loads_in_the_trainer(monkeypatch):
@@ -848,10 +851,9 @@ def test_run_sdg_fails_fast_on_invalid_extended_class_config(monkeypatch):
     assert client.put_calls == []
 
 
-def test_run_sdg_writes_extended_rows_when_the_teacher_yields_none(monkeypatch):
-    """An enabled-but-empty class degrades to a warning, not a failed run:
-    the extended classes are additive, and an empty one must not block
-    the core flow output (unlike a flow, which fails the run)."""
+def test_run_sdg_fails_when_an_enabled_extended_class_yields_zero_rows(monkeypatch):
+    """An enabled extended class returning zero rows must fail loudly so a
+    broken prompt or stubbed runbook never silently wastes a GPU fine-tune."""
     monkeypatch.delenv("TEACHER_MODEL", raising=False)
     monkeypatch.setenv(MULTI_INCIDENT_PAIRS_ENV, "1")
     monkeypatch.setenv(NOT_COVERED_PER_RUNBOOK_ENV, "1")
@@ -859,13 +861,11 @@ def test_run_sdg_writes_extended_rows_when_the_teacher_yields_none(monkeypatch):
     monkeypatch.setattr(sdg_extended, "generate_not_covered", lambda *args: [])
     client = make_client(SEED_ROWS)
 
-    results = run_sdg(
-        settings=make_settings(),
-        client=client,
-        teacher=FakeTeacher(),
-        run_flows=fake_run_flows,
-    )
-
-    assert results["multi_incident"] == 0
-    assert results["not_covered"] == 0
-    assert (BUCKET, SDG_OUTPUT_S3_KEY) in client.objects
+    with pytest.raises(SdgError, match="zero rows from:.*multi_incident.*not_covered"):
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=FakeTeacher(),
+            run_flows=fake_run_flows,
+        )
+    assert (BUCKET, SDG_OUTPUT_S3_KEY) not in client.objects

@@ -246,6 +246,8 @@ def _prepare_dataset(model_path: str, samples_path: Path, data_path: Path, limit
 
     tokenizer = configure_tokenizer(model_path)
     count = 0
+    right_truncated = 0
+    max_observed_len = 0
     with (
         samples_path.open(encoding="utf-8") as samples,
         data_path.open("w", encoding="utf-8") as dataset,
@@ -253,10 +255,24 @@ def _prepare_dataset(model_path: str, samples_path: Path, data_path: Path, limit
         for line in samples:
             encoded = unmask_sample(json.loads(line), tokenizer)
             _unmask_tool_call_spans(encoded, tokenizer)
+            seq_len = len(encoded["labels"])
+            if seq_len > max_observed_len:
+                max_observed_len = seq_len
+            if seq_len > limit:
+                right_truncated += 1
             example = _truncate_sample(encoded, limit)
             json.dump(example, dataset)
             dataset.write("\n")
             count += 1
+    if right_truncated:
+        logger.warning(
+            "%d of %d training samples exceeded max_seq_len=%d (longest=%d tokens); "
+            "raise OSFT_MAX_SEQ_LEN to prevent tail/EOS truncation",
+            right_truncated,
+            count,
+            limit,
+            max_observed_len,
+        )
     return count
 
 
@@ -332,17 +348,42 @@ def _unmask_tool_call_spans(encoded: dict, tokenizer) -> None:
         i += 1
 
 
+def _supervised_span_starts(labels: list[int]) -> list[int]:
+    """Start index of every contiguous non-ignored label span."""
+    starts: list[int] = []
+    in_span = False
+    for idx, label in enumerate(labels):
+        if label != IGNORE_LABEL:
+            if not in_span:
+                starts.append(idx)
+                in_span = True
+        else:
+            in_span = False
+    return starts
+
+
 def _truncate_sample(encoded: dict, limit: int) -> dict:
     labels = encoded["labels"]
-    first_target = next((idx for idx, label in enumerate(labels) if label != IGNORE_LABEL), None)
-    if first_target is None:
+    span_starts = _supervised_span_starts(labels)
+    if not span_starts:
         raise SampleError("chat template produced no supervised tokens")
+    first_target = span_starts[0]
     # Keep prompts that fit. When a prompt consumes the whole window,
     # trim its left edge to keep the answer and at least one context token.
     start = 0
     if first_target >= limit:
         start = min(len(labels) - limit, first_target - 1)
     end = start + limit
+    # In multi-turn tool conversations, unmasking the early file_search call
+    # pulls first_target inside [0, limit), so right-truncating at `limit`
+    # would silently drop the entire final assistant answer without tripping
+    # the all-IGNORE check below. Refuse to train on answerless tool turns.
+    if len(span_starts) > 1 and end <= span_starts[-1]:
+        raise SampleError(
+            f"sample length {len(labels)} exceeds max_seq_len={limit} and would drop "
+            f"the final assistant turn starting at token {span_starts[-1]}; "
+            "raise OSFT_MAX_SEQ_LEN"
+        )
     input_ids = encoded["input_ids"][start:end]
     labels = labels[start:end]
     if all(label == IGNORE_LABEL for label in labels[1:]):

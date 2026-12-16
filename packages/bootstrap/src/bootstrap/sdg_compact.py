@@ -6,9 +6,11 @@ import logging
 import os
 from dataclasses import replace
 
-from litellm import completion
+try:
+    from litellm import completion
+except ImportError:  # pragma: no cover - optional sdg dependency group
+    completion = None
 
-from bootstrap.sdg_budget import TeacherBudget
 from bootstrap.sdg_run import (
     DEFAULT_LITELLM_TIMEOUT,
     DEFAULT_TEACHER_API_KEY,
@@ -40,7 +42,9 @@ SYSTEM_PROMPT = (
     + "; ".join(f"{kind} ({instruction})" for kind, instruction in EXAMPLE_TYPES.items())
     + '. Each value is an object with "question", "response", and "evidence" strings, '
     "or null if the source lacks enough information for that type. "
-    "Questions must stand alone and be distinct. Keep answers brief and supported by the source. "
+    "Questions must stand alone and be distinct. Include all required numeric thresholds, "
+    "timelines, roles, and exact runbook process names supported by the source — never "
+    "paraphrase away operational terms. "
     "Copy a supporting passage verbatim into evidence. Do not infer missing thresholds or steps."
 )
 
@@ -79,7 +83,7 @@ def parse_examples(body: str, document: str) -> dict[str, list[dict]]:
             continue
         if " ".join(evidence.split()) in source:
             generated[flow_name].append(
-                {"question": question.strip(), "response": response.strip()}
+                {"document": document, "question": question.strip(), "response": response.strip()}
             )
     return generated
 
@@ -148,7 +152,7 @@ def _request_options(teacher) -> dict:
 
 
 def _checkpoint_key(
-    messages: list[dict], options: dict, budget: TeacherBudget, prefix: str = CHECKPOINT_PREFIX
+    messages: list[dict], options: dict, budget, prefix: str = CHECKPOINT_PREFIX
 ) -> str:
     identity = {
         name: value for name, value in options.items() if name not in {"api_key", "timeout"}
@@ -159,7 +163,7 @@ def _checkpoint_key(
 
 
 def _check_budget(
-    pending: list[list[dict]], options: dict, budget: TeacherBudget, *, label: str = "compact SDG"
+    pending: list[list[dict]], options: dict, budget, *, label: str = "compact SDG"
 ) -> None:
     preview = replace(budget, total_tokens=0)
     for messages in pending:
@@ -189,6 +193,8 @@ def _generate_chunk(client, bucket, key, messages, options, budget, document):
 
 
 def generate_compact(client, bucket: str, seed_rows: list[dict], teacher) -> dict:
+    from bootstrap.sdg_budget import TeacherBudget
+
     budget = _teacher_budget() or TeacherBudget(0, 0)
     options = _request_options(teacher)
     chunks = {}

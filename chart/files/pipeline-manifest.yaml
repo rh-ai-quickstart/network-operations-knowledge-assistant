@@ -1379,6 +1379,18 @@ spec:
               value: '3600'
             - name: SDG_TOOL_CONVERSATIONS
               value: 'true'
+            - name: SDG_MULTI_INCIDENT_PAIRS
+              value: '15'
+            - name: SDG_MULTI_INCIDENT_PER_PAIR
+              value: '6'
+            - name: SDG_NOT_COVERED_PER_RUNBOOK
+              value: '12'
+            - name: SDG_DISTRACTOR_NEGATIVES_PER_RUNBOOK
+              value: '10'
+            - name: SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK
+              value: '10'
+            - name: SDG_LIST_ENUMERATION_PER_RUNBOOK
+              value: '8'
             - name: S4_ENDPOINT
               value: http://s4:7480
             - name: S4_SECURE

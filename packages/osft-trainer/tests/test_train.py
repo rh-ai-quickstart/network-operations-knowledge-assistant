@@ -302,6 +302,22 @@ def test_token_clipping_rejects_no_causal_loss(labels):
         train._truncate_sample({"input_ids": [1, 2], "labels": labels}, 2)
 
 
+def test_token_clipping_rejects_tool_conversation_that_drops_final_answer():
+    """Unmasking Turn 2 (tool call) must not hide right-truncation of Turn 4."""
+    # Span 1 (tool call) at indices [2, 3]; tool output masked at [4, 5, 6];
+    # Span 2 (final assistant answer) starts at index 7. At limit=6, Turn 4 is dropped.
+    encoded = {
+        "input_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+        "labels": [-100, -100, 3, 4, -100, -100, -100, 8, 9],
+    }
+    with pytest.raises(SampleError, match="would drop the final assistant turn"):
+        train._truncate_sample(encoded, limit=6)
+
+    # Once limit covers the final answer, truncation succeeds.
+    kept = train._truncate_sample(encoded, limit=9)
+    assert kept["labels"][-2:] == [8, 9]
+
+
 def test_mini_trainer_reads_capped_tokens_and_counts_causal_labels(tmp_path, monkeypatch):
     pytest.importorskip("torch")
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))

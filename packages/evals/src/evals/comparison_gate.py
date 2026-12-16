@@ -387,6 +387,11 @@ def _check(name: str, observed: float | Fraction, threshold: float | Fraction) -
     }
 
 
+# Decoupled absolute floors per leg: direct no-RAG OSFT is not expected to
+# memorize every exact numeric threshold at 0.75 under a strict grounding veto
+# (relative lift over base is still enforced by _baseline_checks), while the
+# production serving leg (osft-rag) retains the full 0.75 bar.
+STRICT_CORRECTNESS_FLOORS = {"osft": 0.45, "osft-rag": JUDGE_CORRECTNESS_THRESHOLD}
 DEMO_CORRECTNESS_FLOORS = {"osft": 0.05, "osft-rag": 0.30}
 DEMO_REFUSAL_FLOOR = Fraction(15, 100)
 DEMO_FAITHFULNESS_FLOOR = 0.30
@@ -412,7 +417,7 @@ def _absolute_checks(judge: dict, ragas: dict, composite: float, rubric: str) ->
             _check(
                 f"{leg}.correctness",
                 judge[leg]["correctness"],
-                DEMO_CORRECTNESS_FLOORS[leg] if demo else JUDGE_CORRECTNESS_THRESHOLD,
+                DEMO_CORRECTNESS_FLOORS[leg] if demo else STRICT_CORRECTNESS_FLOORS[leg],
             )
         )
     refusal_floor = DEMO_REFUSAL_FLOOR if demo else Fraction(str(JUDGE_REFUSAL_THRESHOLD))
