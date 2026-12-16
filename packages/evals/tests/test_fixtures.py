@@ -15,12 +15,22 @@ from evals.fixtures import (
     load_questions,
 )
 
-EXPECTED_TOTAL = 50
+EXPECTED_TOTAL = 53
 EXPECTED_UNANSWERABLE = 8
+EXPECTED_MULTI_INCIDENT = 3
 EXPECTED_OFF_TOPIC = 30
 EXPECTED_CONTRAST = 30
 
 KNOWN_RUNBOOK_PREFIXES = ("RB-ALM-", "RB-IP-TRAN-", "RB-RAN-", "RB-CORE-", "RB-ESC-")
+
+# Multi-incident rows must pair runbooks that genuinely cross-reference each
+# other in the corpus (APPENG-7321) — one pair per row, both directions
+# verified against the runbook text.
+CROSS_REFERENCED_PAIRS = {
+    frozenset(("RB-CORE-001", "RB-IP-TRAN-002")),
+    frozenset(("RB-ESC-001", "RB-ESC-002")),
+    frozenset(("RB-ALM-001", "RB-IP-TRAN-001")),
+}
 
 VALID_ROW = (
     '{"id": "x", "question": "q?", "ground_truth": "g", "domain": "d", '
@@ -53,6 +63,16 @@ def test_shipped_fixture_shape():
 def test_shipped_unanswerable_count():
     unanswerable = [q for q in load_questions() if q["unanswerable"]]
     assert len(unanswerable) == EXPECTED_UNANSWERABLE
+
+
+def test_shipped_multi_incident_rows():
+    multi = [q for q in load_questions() if len(q["source_runbooks"]) > 1]
+    assert len(multi) == EXPECTED_MULTI_INCIDENT
+    for question in multi:
+        assert len(question["source_runbooks"]) == 2, question["id"]
+        assert frozenset(question["source_runbooks"]) in CROSS_REFERENCED_PAIRS, question["id"]
+        assert question["must_mention"], f"{question['id']} lacks must_mention facts"
+        assert question["unanswerable"] is False
 
 
 def test_shipped_off_topic_fixtures():

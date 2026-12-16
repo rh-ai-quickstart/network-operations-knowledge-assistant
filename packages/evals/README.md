@@ -8,9 +8,10 @@ feed one promotion gate:
    (`teleqna` + `oranbench` configs, 50 questions each → ~100-question MCQ
    subset).
 2. **RAG quality** — RAGAS (faithfulness, answer_relevancy,
-   context_precision, context_recall) over 50 hand-written NOC questions
-   in `fixtures/noc_questions.jsonl` (42 grounded in the corpus runbooks,
-   8 deliberately unanswerable to probe hallucination).
+   context_precision, context_recall) over 53 hand-written NOC questions
+   in `fixtures/noc_questions.jsonl` (45 grounded in the corpus runbooks —
+   3 of them multi-incident rows spanning a cross-referenced runbook pair
+   (APPENG-7321) — 8 deliberately unanswerable to probe hallucination).
 3. **LLM-as-judge** (APPENG-7122) — grades the BFF's answers to the same
    NOC questions in two legs (APPENG-7318): **coverage** — every
    `must_mention` fact must be present, graded with MLflow's **Correctness**
