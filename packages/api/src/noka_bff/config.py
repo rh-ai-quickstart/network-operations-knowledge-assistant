@@ -63,6 +63,19 @@ class Settings(BaseSettings):
             return None
         return value
 
+    # Per-call cap on file_search results forwarded to OGX as the tool's
+    # max_num_results (None omits the field so OGX's default window applies).
+    # BM25 vocabulary dominance can push secondary-domain runbooks below
+    # that default window; a larger window admits them into the context.
+    max_file_search_results: int | None = None
+
+    @field_validator("max_file_search_results", mode="before")
+    @classmethod
+    def _empty_results_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     # How long a name-resolved vector-store id stays cached. A re-seed
     # recreates the store under a new vs_<uuid>; without expiry (or a 404
     # invalidation on /search) the BFF would serve the stale id until a

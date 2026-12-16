@@ -174,12 +174,18 @@ class OgxClient:
         if (temperature := getattr(self._settings, "ogx_temperature", None)) is not None:
             body["temperature"] = temperature
         if vector_store_id:
-            body["tools"] = [
-                {
-                    "type": FILE_SEARCH_TOOL_TYPE,
-                    "vector_store_ids": [vector_store_id],
-                }
-            ]
+            file_search_tool: dict = {
+                "type": FILE_SEARCH_TOOL_TYPE,
+                "vector_store_ids": [vector_store_id],
+            }
+            # Without max_num_results OGX applies its default result window,
+            # which can cut off secondary-domain runbooks on multi-incident
+            # questions; unset keeps that default (purely additive knob).
+            if (
+                max_results := getattr(self._settings, "max_file_search_results", None)
+            ) is not None:
+                file_search_tool["max_num_results"] = max_results
+            body["tools"] = [file_search_tool]
             if any(message["role"] == "assistant" for message in messages):
                 body["tool_choice"] = "auto"
                 body["input"] = _with_follow_up_grounding(messages)

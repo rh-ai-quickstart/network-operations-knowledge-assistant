@@ -118,6 +118,10 @@ bff:
   # when this is raised; at 1 the extras are skipped server-side, which
   # intermittently degraded RAG eval requests (2026-12-10).
   maxFileSearchCalls: "1"
+  # -- Per-call cap on file_search results (OGX max_num_results); "" keeps
+  # OGX's default result window. Raising it admits secondary-domain
+  # runbooks that BM25 ranks below the default window.
+  maxFileSearchResults: ""
   # -- OpenAI Responses `reasoning.effort` forwarded to OGX ("low"/"medium"/
   # "high"; "" omits the field and keeps the model default). The tuned model
   # defaults to HIGH effort and can burn the output budget on thinking;

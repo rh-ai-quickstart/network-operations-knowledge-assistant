@@ -38,6 +38,8 @@ JUDGE_SECRET = "eval-judge-key"
 TEACHER_SECRET = "sdg-teacher-key"
 OGX_SECRET = "ogx-client"
 DEMO_CPU_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+# OpenAI Responses file_search caps max_num_results at 50; OGX follows.
+FILE_SEARCH_MAX_RESULTS_LIMIT = 50
 W03_COMPOSITE_FLOOR = Decimal("0.70")
 K8S_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?")
 HF_MODEL_ID = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?")
@@ -129,13 +131,17 @@ def boolean(env: dict[str, str], name: str, default: bool) -> bool:
     return choice(name, env[name].lower(), ("true", "false")) == "true"
 
 
-def integer(env: dict[str, str], name: str, default: int, minimum: int = 1) -> int:
+def integer(
+    env: dict[str, str], name: str, default: int, minimum: int = 1, maximum: int | None = None
+) -> int:
     try:
         value = int(env.get(name, default))
     except ValueError:
         raise ValueError(f"{name} must be an integer") from None
     if value < minimum:
         raise ValueError(f"{name} must be at least {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be at most {maximum}")
     return value
 
 
@@ -1028,6 +1034,15 @@ def prepare_values(
             "BFF_VERBOSITY",
             env["BFF_VERBOSITY"],
             ("", "low", "medium", "high"),
+        )
+    if env.get("BFF_MAX_FILE_SEARCH_RESULTS"):
+        values["bff"]["maxFileSearchResults"] = str(
+            integer(
+                env,
+                "BFF_MAX_FILE_SEARCH_RESULTS",
+                1,
+                maximum=FILE_SEARCH_MAX_RESULTS_LIMIT,
+            )
         )
     if s4_size := _typed(env, "S4_STORAGE_SIZE", STORAGE_QUANTITY):
         values["aws-compatible-storage"]["storage"]["data"]["size"] = s4_size

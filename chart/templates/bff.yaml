@@ -81,6 +81,13 @@ spec:
                    is silently ignored and the default cap of 1 applies. */}}
             - name: MAX_FILE_SEARCH_CALLS
               value: {{ .Values.bff.maxFileSearchCalls | quote }}
+            {{- /* Named for the BFF Settings field (same 1:1 env-to-field
+                   mapping as MAX_FILE_SEARCH_CALLS). Empty omits
+                   max_num_results so OGX's default result window applies. */}}
+            {{- if ne (toString .Values.bff.maxFileSearchResults) "" }}
+            - name: MAX_FILE_SEARCH_RESULTS
+              value: {{ .Values.bff.maxFileSearchResults | quote }}
+            {{- end }}
             {{- /* Empty keeps OGX/vLLM's default reasoning effort; "low"
                    stops the tuned gpt-oss burning its output budget on
                    thinking in the file_search agent loop (APPENG-7279). */}}

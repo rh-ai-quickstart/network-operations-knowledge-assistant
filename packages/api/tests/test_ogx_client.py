@@ -23,6 +23,7 @@ def make_settings(**overrides) -> SimpleNamespace:
         ogx_reasoning_effort="",
         ogx_verbosity="",
         ogx_temperature=None,
+        max_file_search_results=None,
         guardrails_enabled=False,
         model_timeout_seconds=60.0,
         ogx_vector_store_ttl_seconds=300.0,
@@ -235,3 +236,31 @@ async def test_request_body_temperature(make_ogx, temperature, expected_present,
     body = json.loads(route.calls.last.request.content)
     assert ("temperature" in body) is expected_present
     assert body.get("temperature") == expected_value
+
+
+@pytest.mark.parametrize(
+    ("max_results", "expected_present", "expected_value"),
+    [(None, False, None), (10, True, 10), (50, True, 50)],
+)
+@respx.mock
+async def test_request_body_file_search_max_results(
+    make_ogx, max_results, expected_present, expected_value
+):
+    """The file_search tool carries max_num_results when configured and omits it when unset."""
+    ogx = make_ogx(max_file_search_results=max_results)
+    respx.get(VECTOR_STORES_URL).mock(return_value=Response(200, json=store_page("vs-1")))
+    route = respx.post("http://ogx-test:8321/v1/responses").mock(
+        return_value=Response(
+            200, text='data: {"type":"response.output_text.delta","delta":"ok"}\n'
+        )
+    )
+    messages = [{"role": "user", "content": "BGP flap?"}]
+
+    assert [event async for event in ogx.stream_chat(messages)] == [
+        {"type": "delta", "text": "ok"},
+    ]
+
+    tool = json.loads(route.calls.last.request.content)["tools"][0]
+    assert tool["type"] == "file_search"
+    assert ("max_num_results" in tool) is expected_present
+    assert tool.get("max_num_results") == expected_value
