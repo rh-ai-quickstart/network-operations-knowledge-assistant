@@ -65,7 +65,12 @@ def _grade_answers(
             else:
                 scorer = refusal if metric == "refusal" else correctness
                 passed, _ = grade_answer(
-                    scorer, fixture, answer, metric, flexible_correctness=flexible, evidence=evidence
+                    scorer,
+                    fixture,
+                    answer,
+                    metric,
+                    flexible_correctness=flexible,
+                    evidence=evidence,
                 )
             details[metric].append({"id": fixture_id, "passed": passed})
     return {

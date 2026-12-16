@@ -61,7 +61,9 @@ def judge_mocks(monkeypatch):
     )
     guidelines = Mock(return_value=coverage)
     grounded = Mock(
-        return_value=Feedback(name="groundedness", value="yes", rationale="Grounded in the citation")
+        return_value=Feedback(
+            name="groundedness", value="yes", rationale="Grounded in the citation"
+        )
     )
     monkeypatch.setattr("evals.judge.Guidelines", guidelines)
     monkeypatch.setattr("evals.judge.is_grounded", grounded)
