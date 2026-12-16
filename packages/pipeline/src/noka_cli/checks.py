@@ -465,9 +465,10 @@ def _route_host(cluster: Cluster, name: str) -> str:
 
 
 def _probe_until_serving(url: str, path: str, seconds: int = 120) -> None:
-    """Route probes can 503 for seconds after the pods report ready — the
-    router, nginx and oauth-proxy chain warms up behind pod readiness.
-    Retry 5xx briefly instead of failing the deploy into its hold path."""
+    """Route probes can 503 or time out for seconds after the pods report
+    ready — the router, nginx and oauth-proxy chain warms up behind pod
+    readiness. Retry 5xx and socket errors briefly instead of failing the
+    deploy into its hold path."""
     deadline = time.monotonic() + seconds
     while True:
         try:
@@ -475,6 +476,11 @@ def _probe_until_serving(url: str, path: str, seconds: int = 120) -> None:
             return
         except HTTPError as error:
             if 500 <= error.code < 600 and time.monotonic() < deadline:
+                time.sleep(5)
+                continue
+            raise
+        except URLError:
+            if time.monotonic() < deadline:
                 time.sleep(5)
                 continue
             raise
