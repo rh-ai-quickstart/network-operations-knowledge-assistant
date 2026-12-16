@@ -19,10 +19,14 @@ from bootstrap.sdg_extended import (
     CONTRASTIVE_PER_RUNBOOK_ENV,
     DEFAULT_CONTRASTIVE_PER_RUNBOOK,
     DEFAULT_DISTRACTOR_PER_RUNBOOK,
+    DEFAULT_LIST_ENUMERATION_PER_RUNBOOK,
     DEFAULT_MULTI_INCIDENT_PAIRS,
+    DEFAULT_MULTI_INCIDENT_PER_PAIR,
     DEFAULT_NOT_COVERED_PER_RUNBOOK,
     DISTRACTOR_PER_RUNBOOK_ENV,
+    LIST_ENUMERATION_PER_RUNBOOK_ENV,
     MULTI_INCIDENT_PAIRS_ENV,
+    MULTI_INCIDENT_PER_PAIR_ENV,
     NOT_COVERED_PER_RUNBOOK_ENV,
     generate_contrastive_pairs,
     generate_distractor_negatives,
@@ -301,7 +305,15 @@ def test_not_covered_treats_sections_of_one_runbook_as_one_runbook(monkeypatch):
     assert len(completion.sent) == 1
     user_content = json.loads(completion.sent[0]["messages"][1]["content"])
     assert user_content["corpus_runbooks"] == ["Runbook: AMF Registration Storm"]
-    assert user_content["excerpt"] == "amf storm section: Triggers"
+    assert user_content["excerpt"] == (
+        "# Runbook: AMF Registration Storm\n\n"
+        "## Triggers\n"
+        "amf storm section: Triggers\n\n"
+        "## Diagnosis\n"
+        "amf storm section: Diagnosis\n\n"
+        "## Resolution\n"
+        "amf storm section: Resolution"
+    )
 
 
 def test_not_covered_generates_plain_refusals_with_the_source_as_context(monkeypatch):
@@ -371,21 +383,33 @@ def test_not_covered_validates_its_config(monkeypatch):
 def test_extended_class_counts_default_to_the_documented_values(monkeypatch):
     for name in (
         MULTI_INCIDENT_PAIRS_ENV,
-        "SDG_MULTI_INCIDENT_PER_PAIR",
+        MULTI_INCIDENT_PER_PAIR_ENV,
         NOT_COVERED_PER_RUNBOOK_ENV,
         DISTRACTOR_PER_RUNBOOK_ENV,
         CONTRASTIVE_PER_RUNBOOK_ENV,
+        LIST_ENUMERATION_PER_RUNBOOK_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
-    assert sdg_extended._class_count(MULTI_INCIDENT_PAIRS_ENV, DEFAULT_MULTI_INCIDENT_PAIRS) == 4
+    assert sdg_extended._class_count(MULTI_INCIDENT_PAIRS_ENV, DEFAULT_MULTI_INCIDENT_PAIRS) == 15
     assert (
-        sdg_extended._class_count(NOT_COVERED_PER_RUNBOOK_ENV, DEFAULT_NOT_COVERED_PER_RUNBOOK) == 2
+        sdg_extended._class_count(MULTI_INCIDENT_PER_PAIR_ENV, DEFAULT_MULTI_INCIDENT_PER_PAIR) == 6
     )
     assert (
-        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 2
+        sdg_extended._class_count(NOT_COVERED_PER_RUNBOOK_ENV, DEFAULT_NOT_COVERED_PER_RUNBOOK)
+        == 12
     )
     assert (
-        sdg_extended._class_count(CONTRASTIVE_PER_RUNBOOK_ENV, DEFAULT_CONTRASTIVE_PER_RUNBOOK) == 2
+        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 10
+    )
+    assert (
+        sdg_extended._class_count(CONTRASTIVE_PER_RUNBOOK_ENV, DEFAULT_CONTRASTIVE_PER_RUNBOOK)
+        == 10
+    )
+    assert (
+        sdg_extended._class_count(
+            LIST_ENUMERATION_PER_RUNBOOK_ENV, DEFAULT_LIST_ENUMERATION_PER_RUNBOOK
+        )
+        == 8
     )
 
 
