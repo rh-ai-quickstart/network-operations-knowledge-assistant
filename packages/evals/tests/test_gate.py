@@ -17,6 +17,7 @@ def clean_threshold_env(monkeypatch):
     for name in (
         "EVAL_JUDGE_CORRECTNESS_THRESHOLD",
         "EVAL_JUDGE_REFUSAL_THRESHOLD",
+        "EVAL_JUDGE_AVAILABILITY_THRESHOLD",
         "EVAL_JUDGE_REQUIRED",
         "EVAL_COMPOSITE_REQUIRED",
     ):
@@ -180,6 +181,47 @@ def test_file_mode_non_numeric_threshold_env_errors(result_files, tmp_path, monk
     )
     assert code == 1
     assert "must be a number" in capsys.readouterr().err
+
+
+def test_file_mode_availability_threshold_env_override(result_files, tmp_path, monkeypatch):
+    lm_eval, ragas, report = result_files
+    judge_path = tmp_path / "judge_avail.json"
+    judge_path.write_text(json.dumps({"correctness": 0.9, "refusal": 0.95, "availability": 0.90}))
+    # Fails against default 0.95 availability floor.
+    assert (
+        gate.main(
+            [
+                "--lm-eval",
+                str(lm_eval),
+                "--ragas",
+                str(ragas),
+                "--judge",
+                str(judge_path),
+                "--output",
+                str(report),
+            ]
+        )
+        == 1
+    )
+    # Passes when EVAL_JUDGE_AVAILABILITY_THRESHOLD is lowered to 0.85.
+    monkeypatch.setenv("EVAL_JUDGE_AVAILABILITY_THRESHOLD", "0.85")
+    assert (
+        gate.main(
+            [
+                "--lm-eval",
+                str(lm_eval),
+                "--ragas",
+                str(ragas),
+                "--judge",
+                str(judge_path),
+                "--output",
+                str(report),
+            ]
+        )
+        == 0
+    )
+    body = json.loads(report.read_text())
+    assert body["judge"]["thresholds"]["availability"] == pytest.approx(0.85)
 
 
 def test_file_mode_requires_ragas_with_lm_eval(result_files):

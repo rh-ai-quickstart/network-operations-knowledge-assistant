@@ -224,17 +224,25 @@ def run_judge(
     questions: list[dict],
     off_topic: list[dict],
     contrast: list[dict],
+    *,
+    knowledge_gap: Guidelines | None = None,
 ) -> dict:
     """Keep the promotion gate's metrics and record MLflow's rationale per question."""
     if not (questions and off_topic and contrast):
         raise JudgeError("cannot score an empty fixture set")
-    correctness_rows = _grade_rows(bff, correctness, questions, "correctness")
+    correctness_rows = _grade_rows(
+        bff, correctness, questions, "correctness", knowledge_gap=knowledge_gap
+    )
     refusal_rows = _grade_rows(bff, refusal, off_topic, "refusal")
     contrast_rows = _grade_rows(bff, correctness, contrast, "contrast")
     details = {"correctness": correctness_rows, "refusal": refusal_rows, "contrast": contrast_rows}
-    completed = [row for row in correctness_rows if not row.get("serving_failure")]
-    availability = len(completed) / len(correctness_rows)
-    answer_quality = mean(row["score"] for row in completed) if completed else 0.0
+    all_rows = [*correctness_rows, *refusal_rows, *contrast_rows]
+    completed_all = [row for row in all_rows if not row.get("serving_failure")]
+    availability = len(completed_all) / len(all_rows)
+    completed_correctness = [row for row in correctness_rows if not row.get("serving_failure")]
+    answer_quality = (
+        mean(row["score"] for row in completed_correctness) if completed_correctness else 0.0
+    )
     return {
         "correctness": mean(row["score"] for row in correctness_rows),
         "availability": availability,
@@ -296,6 +304,9 @@ def main(argv: list[str] | None = None) -> int:
         model = _configure_model(args.judge_url, args.judge_model)
         correctness = Correctness(model=model)
         refusal = Guidelines(model=model, name="refusal", guidelines=REFUSAL_GUIDELINE)
+        knowledge_gap = Guidelines(
+            model=model, name="knowledge_gap", guidelines=KNOWLEDGE_GAP_GUIDELINE
+        )
         rng = random.Random(args.sample_seed)
         questions = _sample(load_questions(args.questions), args.sample_questions, rng)
         off_topic = _sample(load_off_topic_questions(args.off_topic), args.sample_off_topic, rng)
@@ -304,11 +315,20 @@ def main(argv: list[str] | None = None) -> int:
             with MlflowEvalsClient.from_env() as mlflow_client:
                 mlflow_client.register_judges(
                     args.register_experiment,
-                    {scorer.name: scorer.model_dump() for scorer in (correctness, refusal)},
+                    {
+                        scorer.name: scorer.model_dump()
+                        for scorer in (correctness, refusal, knowledge_gap)
+                    },
                 )
             print(f"MLflow judges registered in {args.register_experiment}", flush=True)
         results = run_judge(
-            BffClient(args.bff_url), correctness, refusal, questions, off_topic, contrast
+            BffClient(args.bff_url),
+            correctness,
+            refusal,
+            questions,
+            off_topic,
+            contrast,
+            knowledge_gap=knowledge_gap,
         )
         output_path = Path(args.output)
         output_path.parent.mkdir(parents=True, exist_ok=True)

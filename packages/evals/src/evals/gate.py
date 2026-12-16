@@ -41,6 +41,7 @@ from common.mlflow import MlflowEvalsClient, MlflowResultsError
 
 from evals.comparison_gate import comparison_report, write_report
 from evals.composite import (
+    JUDGE_AVAILABILITY_THRESHOLD,
     JUDGE_CORRECTNESS_THRESHOLD,
     JUDGE_REFUSAL_THRESHOLD,
     PASS_THRESHOLD,
@@ -54,6 +55,7 @@ from evals.composite import (
 
 CORRECTNESS_THRESHOLD_ENV = "EVAL_JUDGE_CORRECTNESS_THRESHOLD"
 REFUSAL_THRESHOLD_ENV = "EVAL_JUDGE_REFUSAL_THRESHOLD"
+AVAILABILITY_THRESHOLD_ENV = "EVAL_JUDGE_AVAILABILITY_THRESHOLD"
 JUDGE_REQUIRED_ENV = "EVAL_JUDGE_REQUIRED"
 COMPOSITE_REQUIRED_ENV = "EVAL_COMPOSITE_REQUIRED"
 COMPOSITE_THRESHOLD_ENV = "EVAL_COMPOSITE_THRESHOLD"
@@ -120,7 +122,9 @@ def main(argv: list[str] | None = None) -> int:
         # file raises UnicodeDecodeError, which is a ValueError subclass.
         try:
             accuracy, ragas_scores, judge_scores = _mlflow_inputs(args.experiment, args.run_name)
-            correctness_threshold, refusal_threshold = _thresholds_from_env()
+            correctness_threshold, refusal_threshold, availability_threshold = (
+                _thresholds_from_env()
+            )
         except (MlflowResultsError, OSError, ValueError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
             return 1
@@ -139,7 +143,9 @@ def main(argv: list[str] | None = None) -> int:
         # Same error contract: loaders raise named ValueErrors; a
         # missing/unreadable file raises OSError.
         try:
-            correctness_threshold, refusal_threshold = _thresholds_from_env()
+            correctness_threshold, refusal_threshold, availability_threshold = (
+                _thresholds_from_env()
+            )
             accuracy = load_lm_eval_accuracy(args.lm_eval) if args.lm_eval else None
             ragas_scores = load_ragas_scores(args.ragas) if args.ragas else {}
             judge_scores = load_judge_scores(args.judge) if args.judge else None
@@ -147,7 +153,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {error}", file=sys.stderr)
             return 1
 
-    thresholds_error = _thresholds_error(correctness_threshold, refusal_threshold)
+    thresholds_error = _thresholds_error(
+        correctness_threshold, refusal_threshold, availability_threshold
+    )
     if thresholds_error:
         print(f"ERROR: {thresholds_error}", file=sys.stderr)
         return 1
@@ -159,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
             correctness_threshold=correctness_threshold,
             refusal_threshold=refusal_threshold,
             composite_threshold=args.composite_threshold,
+            availability_threshold=availability_threshold,
         )
     elif judge_scores is not None:
         # Judge-only verdict: composite legs disabled (EVAL_COMPOSITE_REQUIRED=false).
@@ -166,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
             judge_scores,
             correctness_threshold=correctness_threshold,
             refusal_threshold=refusal_threshold,
+            availability_threshold=availability_threshold,
         )
     else:
         # Fail-closed: a gate with no inputs must not pass by silence.
@@ -199,11 +209,12 @@ def _comparison(directory: Path, output: Path) -> int:
     return 0 if report["passed"] else 1
 
 
-def _thresholds_from_env() -> tuple[float, float]:
+def _thresholds_from_env() -> tuple[float, float, float]:
     """Judge thresholds, env-overridable; invalid values error later, loud."""
     correctness = _env_float(CORRECTNESS_THRESHOLD_ENV, JUDGE_CORRECTNESS_THRESHOLD)
     refusal = _env_float(REFUSAL_THRESHOLD_ENV, JUDGE_REFUSAL_THRESHOLD)
-    return correctness, refusal
+    availability = _env_float(AVAILABILITY_THRESHOLD_ENV, JUDGE_AVAILABILITY_THRESHOLD)
+    return correctness, refusal, availability
 
 
 def _env_float(name: str, default: float) -> float:
@@ -216,11 +227,16 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"{name} must be a number, got {raw!r}") from error
 
 
-def _thresholds_error(correctness_threshold: float, refusal_threshold: float) -> str | None:
+def _thresholds_error(
+    correctness_threshold: float,
+    refusal_threshold: float,
+    availability_threshold: float = JUDGE_AVAILABILITY_THRESHOLD,
+) -> str | None:
     """Validate threshold range; returns an error message or None."""
     for name, value in (
         (CORRECTNESS_THRESHOLD_ENV, correctness_threshold),
         (REFUSAL_THRESHOLD_ENV, refusal_threshold),
+        (AVAILABILITY_THRESHOLD_ENV, availability_threshold),
     ):
         if not 0.0 <= value <= 1.0:
             return f"{name} must be between 0.0 and 1.0, got {value}"

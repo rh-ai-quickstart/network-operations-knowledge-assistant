@@ -389,8 +389,10 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
             sdg_task.set_env_variable("SDG_TEACHER_TOKEN_BUDGET", str(config.teacher_token_budget))
         if config.compact_teacher:
             sdg_task.set_env_variable("SDG_COMPACT_TEACHER", "true")
-            for name, value in config.compact_teacher_options.items():
-                sdg_task.set_env_variable(name, value)
+        # Shared teacher request options apply to both compact and extended SDG
+        # classes, matching chart/templates/sdg.yaml.
+        for name, value in config.compact_teacher_options.items():
+            sdg_task.set_env_variable(name, value)
         # Use the same QA tool-conversation setting as the static chart Job.
         sdg_task.set_env_variable(
             "SDG_TOOL_CONVERSATIONS", "true" if config.tool_conversations else "false"

@@ -376,12 +376,14 @@ def _truncate_sample(encoded: dict, limit: int) -> dict:
     end = start + limit
     # In multi-turn tool conversations, unmasking the early file_search call
     # pulls first_target inside [0, limit), so right-truncating at `limit`
-    # would silently drop the entire final assistant answer without tripping
-    # the all-IGNORE check below. Refuse to train on answerless tool turns.
-    if len(span_starts) > 1 and end <= span_starts[-1]:
+    # would drop or clip the final assistant answer (stripping trailing
+    # citation markers and the closing return token) without tripping the
+    # all-IGNORE check below. Refuse to train on truncated tool conversations.
+    last_supervised = max(idx for idx, label in enumerate(labels) if label != IGNORE_LABEL)
+    if len(span_starts) > 1 and end <= last_supervised:
         raise SampleError(
-            f"sample length {len(labels)} exceeds max_seq_len={limit} and would drop "
-            f"the final assistant turn starting at token {span_starts[-1]}; "
+            f"sample length {len(labels)} exceeds max_seq_len={limit} and would truncate "
+            f"the final assistant turn (tokens {span_starts[-1]}..{last_supervised}); "
             "raise OSFT_MAX_SEQ_LEN"
         )
     input_ids = encoded["input_ids"][start:end]

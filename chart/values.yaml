@@ -262,7 +262,7 @@ sdg:
   # so the fine-tune is in-distribution for the live RAG chat.
   # Pair rows are still written for the summary flows.
   toolConversations: true
-  compactTeacherMaxCompletionTokens: 3072
+  compactTeacherMaxCompletionTokens: 4096
   # -- Empty uses the model-specific default.
   compactTeacherReasoningEffort: ""
   compactTeacherResponseFormat: json_schema
@@ -517,6 +517,8 @@ osft:
   # -- Sequence length budget: must fit serving-shaped two-runbook tool
   # conversations (system + tools + user + tool call + 2 full runbooks +
   # final answer ≈ 2,200-2,600 tokens) without right-truncating final answers.
+  # Raising from 1024 to 3072 increases activation and 201k-vocab logits VRAM ~3x;
+  # on 24 GB GPUs enable freezeNonTargets + reshardAllBlocks or pin 48 GB+ GPUs.
   maxSeqLen: 3072
   maxTokensPerGpu: 3072
   # -- Optional PyTorch CUDA allocator configuration for the trainer.

@@ -370,13 +370,76 @@ def test_run_judge_routes_unanswerable_to_knowledge_gap_and_separates_serving_fa
 
     scores = run_judge(bff, correctness, refusal, [gap_fixture, QUESTION], [OFF_TOPIC], [CONTRAST])
 
-    assert scores["availability"] == pytest.approx(0.5)
+    assert scores["availability"] == pytest.approx(0.75)
     assert scores["answer_quality"] == pytest.approx(1.0)
     assert scores["correctness"] == pytest.approx(0.5)
     assert calls[0][0] == "knowledge_gap"
     assert scores["details"]["correctness"][1]["serving_failure"] is True
     # Serving failure skips retrieve and judge LLM calls.
     assert bff.retrieve.call_count == 1  # contrast only; gap_fixture and serving_failure skipped
+
+
+def test_cli_register_experiment_registers_all_three_judges(judge_env, tmp_path):
+    judge_env.setenv("EVAL_JUDGE_URL", "http://judge:8080")
+    judge_env.setenv("EVAL_JUDGE_MODEL", "judge-model")
+    bff = Mock()
+    bff.chat.return_value = {"answer": ANSWER, "citations": CITATIONS}
+    bff.retrieve.return_value = RETRIEVED
+    judge_env.setattr("evals.judge.BffClient", Mock(return_value=bff))
+
+    def make_scorer(name: str):
+        scorer = Mock(return_value=Feedback(name=name, value="yes", rationale="ok"))
+        scorer.name = name
+        scorer.model = "openai:/judge-model"
+        scorer.model_dump.return_value = {"name": name}
+        return scorer
+
+    judge_env.setattr("evals.judge.Correctness", Mock(return_value=make_scorer("correctness")))
+    judge_env.setattr(
+        "evals.judge.Guidelines",
+        Mock(side_effect=lambda model, name, guidelines: make_scorer(name)),
+    )
+    judge_env.setattr(
+        "evals.judge.is_grounded",
+        Mock(return_value=Feedback(name="groundedness", value="yes", rationale="Grounded")),
+    )
+    registered: dict = {}
+
+    class FakeMlflow:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def register_judges(self, experiment, judges):
+            registered["experiment"] = experiment
+            registered["judges"] = judges
+
+    judge_env.setattr("evals.judge.MlflowEvalsClient.from_env", Mock(return_value=FakeMlflow()))
+    output = tmp_path / "judge.json"
+
+    assert (
+        main(
+            [
+                "--bff-url",
+                "http://bff:8000",
+                "--register-experiment",
+                "noka-evals",
+                "--output",
+                str(output),
+                "--sample-questions",
+                "1",
+                "--sample-off-topic",
+                "1",
+                "--sample-contrast",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert registered["experiment"] == "noka-evals"
+    assert set(registered["judges"]) == {"correctness", "refusal", "knowledge_gap"}
 
 
 def test_score_direct_leg_grounds_against_full_source_runbook(tmp_path):

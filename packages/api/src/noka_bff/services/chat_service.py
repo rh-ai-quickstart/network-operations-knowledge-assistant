@@ -610,13 +610,16 @@ def _passage_enriched_citations(citations: list[dict], passages: list[dict]) -> 
     markers, attach hedged (consulted=True) cards for the injected
     passages so the user still sees which runbooks grounded the answer."""
     if not citations and passages:
-        seen_ids: set[str] = set()
+        seen_keys: set[str] = set()
         fallback: list[dict] = []
         for passage in passages:
             file_id = passage.get("file_id")
-            if not file_id or file_id in seen_ids:
+            if not file_id:
                 continue
-            seen_ids.add(file_id)
+            dedup_key = passage.get("filename") or file_id
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
             fallback.append(
                 _safe_citation(
                     {

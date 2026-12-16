@@ -152,3 +152,21 @@ def test_enabled_extended_class_zero_rows_fails_run_sdg(monkeypatch):
             run_flows=fake_run_flows,
         )
     assert (BUCKET, SDG_OUTPUT_S3_KEY) not in client.objects
+
+
+def test_extended_batching_splits_counts_and_differentiates_batch_payloads():
+    assert sdg_extended._batch_sizes(1) == [1]
+    assert sdg_extended._batch_sizes(6) == [3, 3]
+    assert sdg_extended._batch_sizes(10) == [3, 3, 3, 1]
+    assert sdg_extended._batch_sizes(8) == [3, 3, 2]
+
+    rep = {"document": "Escalation trigger: 1000+ subscribers.", "document_outline": "RB"}
+    single = json.loads(sdg_extended._list_enumeration_messages(rep, 2, 0, 1)[1]["content"])
+    assert "batch" not in single
+    assert single["examples_wanted"] == 2
+
+    b1 = json.loads(sdg_extended._list_enumeration_messages(rep, 3, 0, 3)[1]["content"])
+    b2 = json.loads(sdg_extended._list_enumeration_messages(rep, 3, 1, 3)[1]["content"])
+    assert b1["batch"]["index"] == 1 and b1["batch"]["total"] == 3
+    assert b2["batch"]["index"] == 2 and b2["batch"]["total"] == 3
+    assert b1 != b2

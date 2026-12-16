@@ -207,6 +207,12 @@ spec:
               value: openai/gpt-oss-120b
             - name: SDG_WAIT_SECONDS
               value: '3600'
+            - name: SDG_COMPACT_MAX_COMPLETION_TOKENS
+              value: '4096'
+            - name: SDG_COMPACT_REASONING_EFFORT
+            - name: SDG_COMPACT_RESPONSE_FORMAT
+              value: json_schema
+            - name: SDG_COMPACT_INSTRUCTIONS
             - name: SDG_TOOL_CONVERSATIONS
               value: 'true'
             - name: SDG_MULTI_INCIDENT_PAIRS

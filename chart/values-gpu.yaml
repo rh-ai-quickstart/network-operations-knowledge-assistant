@@ -65,6 +65,8 @@ ogx-ai:
 
 osft:
   # One 48 GB GPU per pod. For 80 GB GPUs use four total GPU workers.
+  # On mixed 24 GB (g5-gpu A10G) + 48 GB (g6e-gpu L40S) pools at maxSeqLen=3072,
+  # set osft.nodeSelector for 48 GB nodes or enable freezeNonTargets + reshardAllBlocks.
   numNodes: 8
   resources:
     requests:

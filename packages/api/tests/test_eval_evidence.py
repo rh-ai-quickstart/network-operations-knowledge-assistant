@@ -625,6 +625,53 @@ async def test_tools_disabled_fallback_attaches_consulted_cards_when_no_markers_
     assert citations[0]["quote"] == REDACTED_PASSAGE
 
 
+@mock
+async def test_tools_disabled_fallback_deduplicates_consulted_cards_by_filename():
+    """Multiple chunks of the same runbook (distinct file_ids, same normalized
+    filename) must collapse to one consulted=True citation card keeping the
+    first (highest-scored) chunk."""
+    plain_reply = _ogx_completion(
+        [],
+        stream_text=True,
+        content=[{"type": "output_text", "text": "Check the BGP peer immediately."}],
+    )
+    mock.post(f"{OGX_URL}/v1/responses").mock(
+        side_effect=[
+            Response(200, text=_ogx_completion([], stream_text=False, content=[])),
+            Response(200, text=plain_reply),
+        ]
+    )
+    duplicate_chunks = {
+        "data": [
+            {
+                "file_id": CITED_FILE_ID,
+                "filename": "ip-transport/bgp-flap-recovery#chunk-0001-aaaa1111.md",
+                "score": 4.0,
+                "content": [{"type": "text", "text": PASSAGE}],
+            },
+            {
+                "file_id": SECOND_FILE_ID,
+                "filename": "ip-transport/bgp-flap-recovery#chunk-0002-bbbb2222.md",
+                "score": 2.5,
+                "content": [{"type": "text", "text": "Secondary BGP chunk details."}],
+            },
+        ]
+    }
+    mock.post(SEARCH_URL).mock(return_value=Response(200, json=duplicate_chunks))
+    app = _guarded_app(empty_completion_fallback="tools_disabled")
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    (citations,) = [e["citations"] for e in events if e["type"] == "citations"]
+    assert len(citations) == 1
+    assert citations[0]["consulted"] is True
+    assert citations[0]["file_id"] == CITED_FILE_ID
+    assert citations[0]["filename"] == "ip-transport/bgp-flap-recovery.md"
+    assert citations[0]["quote"] == REDACTED_PASSAGE
+
+
 @pytest.mark.parametrize(
     ("rail", "expected_reply"),
     [(OFF_TOPIC_RAIL, OFF_TOPIC_REPLY), ("detect_sensitive_data", BLOCKED_REPLY)],
