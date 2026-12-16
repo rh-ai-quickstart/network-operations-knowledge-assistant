@@ -45,8 +45,8 @@ by the duty manager.
 3. **Link the records.** Record the vendor case number in the internal
    ticket and set the ticket's `vendor_pending` state.
 4. **First response.** TAC first response should arrive per severity SLA.
-   If it does not, chase via the account's escalation contact after SLA
-   + 1 hour (S1: +30 minutes).
+   If it does not, chase via the account's escalation contact after
+   SLA + 1 hour (S1: +30 minutes).
 5. **Track to closure.** Vendor RMA or patch delivery updates go into the
    internal ticket weekly. Close the vendor case only when the internal
    incident is resolved and verified.

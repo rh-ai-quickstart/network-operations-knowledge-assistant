@@ -304,3 +304,54 @@ def test_legacy_revision_within_live_history_is_kept():
     release_state, _ = _state_with({"verified_revision": 3})
     status = {"version": 5, "info": {"first_deployed": "whenever"}}
     assert deploy._verified_revision(status, release_state) == 3
+
+
+def test_version_wait_probe_rides_out_retryable_dspa_errors():
+    from noka_pipeline.up_pipeline import PipelineError, PipelineVersion
+
+    class _Pipeline:
+        def __init__(self):
+            self.calls = 0
+
+        def find_version(self, compiled):
+            self.calls += 1
+            if self.calls == 1:
+                raise PipelineError("DSPA could not connect", retryable=True)
+            return PipelineVersion("pipe-1", "version-1")
+
+    pipeline = _Pipeline()
+    # The first probe swallows the transient error; wait_for polls again.
+    assert deploy._find_version(pipeline, object()) is None
+    assert deploy._find_version(pipeline, object()) == PipelineVersion("pipe-1", "version-1")
+
+
+def test_version_wait_probe_raises_terminal_dspa_errors():
+    from noka_pipeline.up_pipeline import PipelineError
+
+    class _Pipeline:
+        def find_version(self, compiled):
+            raise PipelineError("DSPA pipeline_service_list_pipelines failed (HTTP 404)")
+
+    with pytest.raises(PipelineError, match="HTTP 404"):
+        deploy._find_version(_Pipeline(), object())
+
+
+def test_link_version_crs_stamps_store_linkage():
+    from noka_pipeline.up_pipeline import CompiledPipeline
+
+    calls = []
+
+    class _Cluster:
+        def oc(self, *args):
+            calls.append(args)
+            return "uid-1\n" if args[0] == "get" else ""
+
+    compiled = (CompiledPipeline("noka-fine-tuning", "noka-fine-tuning-abc", "digest", True), None)
+    deploy._link_version_crs(_Cluster(), compiled)
+    get_call, patch_call = calls
+    assert get_call[:3] == ("get", "pipeline", "noka-fine-tuning")
+    assert patch_call[:3] == ("patch", "pipelineversion", "noka-fine-tuning-abc")
+    metadata = json.loads(patch_call[5])["metadata"]
+    assert metadata["labels"]["pipelines.kubeflow.org/pipeline-id"] == "uid-1"
+    owner = metadata["ownerReferences"][0]
+    assert (owner["name"], owner["uid"]) == ("noka-fine-tuning", "uid-1")

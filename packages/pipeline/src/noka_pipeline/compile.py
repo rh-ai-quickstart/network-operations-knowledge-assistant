@@ -344,6 +344,18 @@ def config_from_values(values: dict) -> PipelineConfig:
             )
             if key in values["sdg"]
         },
+        extended_sdg_options={
+            name: str(values["sdg"][key])
+            for name, key in (
+                ("SDG_MULTI_INCIDENT_PAIRS", "multiIncidentPairs"),
+                ("SDG_MULTI_INCIDENT_PER_PAIR", "multiIncidentPerPair"),
+                ("SDG_NOT_COVERED_PER_RUNBOOK", "notCoveredPerRunbook"),
+                ("SDG_DISTRACTOR_NEGATIVES_PER_RUNBOOK", "distractorNegativesPerRunbook"),
+                ("SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK", "contrastivePairsPerRunbook"),
+                ("SDG_LIST_ENUMERATION_PER_RUNBOOK", "listEnumerationPerRunbook"),
+            )
+            if key in values["sdg"]
+        },
         sdg_max_completions=values["pipelines"].get("sdgMaxCompletionsPerPrompt", 0),
         trainer_resources=values["osft"]["resources"],
         vllm_args=_without_download_dir(serving_model.get("args") or []),
@@ -505,6 +517,8 @@ def pipeline_parameters(values: dict) -> dict:
         "effective_batch_size": osft["effectiveBatchSize"],
         "learning_rate": osft["learningRate"],
         "unfreeze_rank_ratio": osft["unfreezeRankRatio"],
+        "max_seq_len": osft["maxSeqLen"],
+        "max_tokens_per_gpu": osft["maxTokensPerGpu"],
     }
 
 

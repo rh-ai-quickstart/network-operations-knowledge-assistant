@@ -44,7 +44,9 @@ import json
 import logging
 import math
 import os
+import re
 import time
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -66,22 +68,37 @@ FLOW_NAMES = (
     "knowledge_infusion/enhanced_multi_summary_qa/key_facts",
     "knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",
 )
-# The QA flow's rows become serving-shaped tool conversations: a
-# fine-tune trained only on single-turn user/assistant pairs loses its
-# harmony channel discipline on the tool turns the live RAG chat serves
-# — analysis text leaks into the visible answer. Training on the exact
-# serving shape (system prompt + user question + file_search call +
-# result + grounded answer) is the root-cause fix.
-TOOL_CONVERSATION_FLOWS = ("knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",)
+# Flows converted to serving-shaped tool conversations: converting
+# doc_direct_qa, key_facts, and extractive_summary keeps >=75% of the
+# training mix in the live RAG tool-call format while preserving single-turn
+# pairs from detailed_summary.
+TOOL_CONVERSATION_FLOWS = (
+    "knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",
+    "knowledge_infusion/enhanced_multi_summary_qa/key_facts",
+    "knowledge_infusion/enhanced_multi_summary_qa/extractive_summary",
+)
 # The extended example classes (bootstrap.sdg_extended): multi-incident
 # pairs, not-covered refusals, distractor negatives (sibling runbook in
-# the context, never in the answer), and category-boundary contrastive
-# pairs. Added to the flow output, converted to tool conversations with
-# it, and exempt from the seed-row floors (their row counts are
-# configured per class, not derived from the seed count).
-EXTENDED_CLASSES = ("multi_incident", "not_covered", "distractor_negative", "contrastive_pair")
+# the context, never in the answer), category-boundary contrastive
+# pairs, and complete list enumerations. Added to the flow output,
+# converted to tool conversations with it, and exempt from the seed-row
+# fraction floor (their row counts are configured per class, not derived
+# from the seed count) — while still subject to the zero-row guard when
+# enabled.
+EXTENDED_CLASSES = (
+    "multi_incident",
+    "not_covered",
+    "distractor_negative",
+    "contrastive_pair",
+    "list_enumeration",
+)
 TOOL_CONVERSATION_ENV = "SDG_TOOL_CONVERSATIONS"
 FILE_SEARCH_TOOL_NAME = "file_search"
+SYNTHETIC_FILE_ID_NAMESPACE = uuid.UUID("7f3b5c1a-4b28-4e92-9f6d-8d2f4e1a9b0c")
+CITATION_MARKER_PATTERN = re.compile(
+    r"<\|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\|>", re.IGNORECASE
+)
+MULTI_DOC_SEPARATOR = "\n\n---\n\n"
 # Mirrors ogx-core's tool_executor._wrap_untrusted_tool_output: serving
 # feeds tool results to the model inside this delimiter, so training
 # must show the same wrapper (byte-alignment keeps the shapes identical).
@@ -216,10 +233,9 @@ def run_sdg(
     seed_count = len(seed_rows)
     for flow_name, count in counts.items():
         if flow_name in EXTENDED_CLASSES:
-            # Configured per class, not seed-derived: the seed-row ratio
-            # log line (and floors below) do not apply.
-            if count == 0:
-                logger.warning("%s: teacher produced no usable examples", flow_name)
+            # Configured per class, not seed-derived: log raw count (zero
+            # rows still fail the empty_flows guard below).
+            logger.info("%s: %d extended examples kept", flow_name, count)
             continue
         logger.info(
             "%s: %d of %d seed rows kept (%.0f%%)",
@@ -228,11 +244,7 @@ def run_sdg(
             seed_count,
             100.0 * count / seed_count,
         )
-    empty_flows = [
-        flow_name
-        for flow_name, count in counts.items()
-        if count == 0 and flow_name not in EXTENDED_CLASSES
-    ]
+    empty_flows = [flow_name for flow_name, count in counts.items() if count == 0]
     if empty_flows:
         raise SdgError(
             f"refusing to overwrite s3://{settings.bucket}/{output_key} "
@@ -364,6 +376,7 @@ def _extended_class_rows(
         ("not_covered", sdg_extended.generate_not_covered),
         ("distractor_negative", sdg_extended.generate_distractor_negatives),
         ("contrastive_pair", sdg_extended.generate_contrastive_pairs),
+        ("list_enumeration", sdg_extended.generate_list_enumeration),
     )
     for class_name, generate in generators:
         generated = generate(client, bucket, seed_rows, teacher)
@@ -502,17 +515,53 @@ def _tool_conversations_enabled() -> bool:
     return raw in ("true", "1", "yes")
 
 
-def _to_tool_conversation_row(row: dict, system_prompt: str) -> dict:
-    """One QA flow row as the serving-shaped RAG tool conversation.
+def _synthetic_file_id(document_segment: str) -> str:
+    """Deterministic UUID file_id for a training tool-output passage."""
+    return str(uuid.uuid5(SYNTHETIC_FILE_ID_NAMESPACE, document_segment))
 
-    Exactly the conversation the live chat serves: the production system
-    prompt, the question, an assistant file_search call (the query is
-    the question — the serving agent generates its own query), the
-    wrapped document as the tool result, and the generated response as
-    the grounded final answer.
+
+def _format_tool_output_with_markers(document: str) -> tuple[str, list[str]]:
+    """Wrap one or more document segments with synthetic <|uuid|> markers."""
+    segments = [segment for segment in document.split(MULTI_DOC_SEPARATOR) if segment.strip()]
+    if not segments:
+        segments = [document]
+    markers: list[str] = []
+    formatted_segments: list[str] = []
+    for segment in segments:
+        marker = f"<|{_synthetic_file_id(segment)}|>"
+        markers.append(marker)
+        formatted_segments.append(f"{marker}\n{segment}")
+    body = MULTI_DOC_SEPARATOR.join(formatted_segments)
+    return f"{UNTRUSTED_TOOL_OUTPUT_HEADER}\n{body}\n{UNTRUSTED_TOOL_OUTPUT_FOOTER}", markers
+
+
+def _response_with_citation_markers(response: str, markers: list[str], flow_name: str) -> str:
+    """Append matching <|uuid|> citation marker(s) to grounded answers.
+
+    - ``not_covered`` refusals intentionally carry no citation markers.
+    - ``distractor_negative`` rows carry [target, sibling] in the tool output
+      and must cite only the target runbook's marker.
+    - All other grounded flows cite every passage marker used in the answer
+      unless the response already contains a <|uuid|> marker.
+    """
+    if flow_name == "not_covered" or not markers or CITATION_MARKER_PATTERN.search(response):
+        return response
+    cited = markers[:1] if flow_name == "distractor_negative" else markers
+    return f"{response} {' '.join(cited)}"
+
+
+def _to_tool_conversation_row(row: dict, system_prompt: str, flow_name: str = "") -> dict:
+    """One QA/extended flow row as the serving-shaped RAG tool conversation.
+
+    Matches the live serving contract: the production system prompt, the
+    question, an assistant file_search call, the wrapped document(s) tagged
+    with deterministic <|uuid|> file_id markers, and the grounded final
+    answer carrying matching <|uuid|> citation markers.
     """
     document = row["document"]
     call_id = "call_file_search"
+    tool_content, markers = _format_tool_output_with_markers(document)
+    answer = _response_with_citation_markers(row["response"], markers, flow_name)
     return {
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -534,9 +583,9 @@ def _to_tool_conversation_row(row: dict, system_prompt: str) -> dict:
             {
                 "role": "tool",
                 "tool_call_id": call_id,
-                "content": f"{UNTRUSTED_TOOL_OUTPUT_HEADER}\n{document}\n{UNTRUSTED_TOOL_OUTPUT_FOOTER}",
+                "content": tool_content,
             },
-            {"role": "assistant", "content": row["response"]},
+            {"role": "assistant", "content": answer},
         ]
     }
 
@@ -544,10 +593,11 @@ def _to_tool_conversation_row(row: dict, system_prompt: str) -> dict:
 def _training_row(row: dict, flow_name: str, system_prompt: str) -> dict:
     """One flow row in its training shape.
 
-    QA-flow rows and the extended classes become tool conversations when
-    the knob is on and the row carries a usable document; everything
-    else (and rows without a document) stays the single-turn pair. Falls
-    back loudly-counted, never silently: the run log records the mix.
+    QA/key-facts/extractive-summary rows and the extended classes become
+    tool conversations when the knob is on and the row carries a usable
+    document; everything else (and rows without a document) stays the
+    single-turn pair. Falls back loudly-counted, never silently: the run
+    log records the mix.
     """
     is_tool_conversation_source = flow_name in TOOL_CONVERSATION_FLOWS or flow_name in (
         EXTENDED_CLASSES
@@ -555,7 +605,7 @@ def _training_row(row: dict, flow_name: str, system_prompt: str) -> dict:
     if is_tool_conversation_source and _tool_conversations_enabled():
         document = row.get("document")
         if isinstance(document, str) and document.strip():
-            return _to_tool_conversation_row(row, system_prompt)
+            return _to_tool_conversation_row(row, system_prompt, flow_name=flow_name)
         logger.warning(
             "%s row carries no document; writing the single-turn pair instead "
             "(tool-conversation conversion needs the source document)",

@@ -600,3 +600,17 @@ def test_empty_row_values_are_valid_partial_evidence(bundle):
     )
     exit_code, report = compare(bundle)
     assert exit_code == 0 and report["status"] == "pass"
+
+
+def test_strict_gate_decouples_direct_osft_floor_from_osft_rag(bundle):
+    """Direct no-RAG osft clears a 0.45 absolute floor (+ relative lift over base),
+    while osft-rag still enforces the 0.75 production correctness floor."""
+    for leg, correct in (("base", 22), ("osft", 28), ("osft-rag", 41)):
+        write_judge(bundle / leg, correct)
+        refresh_file_digest(bundle / leg, "judge.json")
+
+    exit_code, report = compare(bundle)
+    assert exit_code == 0 and report["status"] == "pass"
+    checks = {check["name"]: check for check in report["checks"]}
+    assert checks["osft.correctness"]["threshold"] == 0.45
+    assert checks["osft-rag.correctness"]["threshold"] == 0.75

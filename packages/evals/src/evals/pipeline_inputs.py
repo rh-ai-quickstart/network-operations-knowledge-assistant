@@ -123,7 +123,15 @@ def _load_fixture_bundle(directory: Path) -> tuple[dict, dict]:
 
 def service_url(value: str, *, openai_base: bool = False) -> str:
     parsed = urlsplit(value)
-    allowed_path = "/v1" if openai_base else ""
+    path = parsed.path.rstrip("/")
+    segments = path.split("/")[1:] if path else []
+    valid_path = (
+        path.startswith("/")
+        and path.endswith(("/v1", "/openai"))
+        and not any(seg in {"", ".", ".."} for seg in segments)
+        if openai_base
+        else path == ""
+    )
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.hostname
@@ -131,7 +139,7 @@ def service_url(value: str, *, openai_base: bool = False) -> str:
         or parsed.password
         or parsed.query
         or parsed.fragment
-        or parsed.path.rstrip("/") != allowed_path
+        or not valid_path
     ):
         raise ValueError("endpoint must be an absolute HTTP(S) service URL with the expected path")
     return value.rstrip("/")

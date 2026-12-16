@@ -26,7 +26,11 @@ class BffClient:
     def __init__(self, base_url: str, transport: httpx.BaseTransport | None = None) -> None:
         self._base_url = base_url.rstrip("/")
         timeout = float(os.environ.get("REQUEST_TIMEOUT_SECONDS", DEFAULT_REQUEST_TIMEOUT_SECONDS))
-        self._client = httpx.Client(timeout=timeout, transport=transport)
+        # Auth-enabled BFF trusts X-Forwarded-User only from the pod's
+        # loopback hop, so a port-forward caller must present it explicitly.
+        forwarded_user = os.environ.get("EVAL_BFF_FORWARDED_USER")
+        headers = {"X-Forwarded-User": forwarded_user} if forwarded_user else {}
+        self._client = httpx.Client(timeout=timeout, transport=transport, headers=headers)
 
     def chat(self, message: str) -> dict:
         """Stream one chat completion; returns {"answer", "citations", "deps"}."""

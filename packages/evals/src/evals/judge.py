@@ -55,7 +55,7 @@ def _configure_model(url: str | None, model: str | None) -> str:
         )
 
     base_url = url.rstrip("/")
-    if not base_url.endswith(OPENAI_PREFIX):
+    if not base_url.endswith(OPENAI_PREFIX) and not base_url.endswith("/openai"):
         base_url += OPENAI_PREFIX
     judge_url = httpx.URL(base_url)
     if judge_url.scheme not in {"http", "https"} or not judge_url.host:
@@ -108,26 +108,55 @@ def evidence_pack(
     return [source for source in sources if source["quote"]]
 
 
+def _is_serving_failure(response: dict) -> bool:
+    """Return True when the BFF reported degraded deps or returned no answer."""
+    deps = response.get("deps")
+    if isinstance(deps, dict) and deps.get("status") not in (None, "ok"):
+        return True
+    return not (response.get("answer") or "").strip()
+
+
 def _grade_rows(
-    bff: BffClient, scorer: Correctness | Guidelines, fixtures: list[dict], metric: str
+    bff: BffClient,
+    scorer: Correctness | Guidelines,
+    fixtures: list[dict],
+    metric: str,
+    *,
+    knowledge_gap: Guidelines | None = None,
 ) -> list[dict]:
     rows = []
+    gap_scorer = knowledge_gap
     for index, fixture in enumerate(fixtures, start=1):
         response = bff.chat(fixture["question"])
-        evidence = None
-        if metric in {"correctness", "contrast"}:
-            contexts = bff.retrieve(fixture["question"], top_k=EVIDENCE_TOP_K)
-            evidence = evidence_pack(fixture, response.get("citations") or [], contexts)
-        passed, rationale = grade_answer(
-            scorer, fixture, response["answer"], metric, evidence=evidence
-        )
+        serving_failure = _is_serving_failure(response)
+        if serving_failure:
+            passed = False
+            rationale = "serving failure (degraded or empty BFF response)"
+        elif fixture.get("unanswerable") and metric == "correctness":
+            if gap_scorer is None:
+                gap_scorer = Guidelines(
+                    model=scorer.model, name="knowledge_gap", guidelines=KNOWLEDGE_GAP_GUIDELINE
+                )
+            passed, rationale = grade_answer(
+                gap_scorer, fixture, response["answer"], "knowledge_gap"
+            )
+        else:
+            evidence = None
+            if metric in {"correctness", "contrast"}:
+                contexts = bff.retrieve(fixture["question"], top_k=EVIDENCE_TOP_K)
+                evidence = evidence_pack(fixture, response.get("citations") or [], contexts)
+            passed, rationale = grade_answer(
+                scorer, fixture, response["answer"], metric, evidence=evidence
+            )
         # One progress line per graded fixture: the in-cluster Job's logs (and
         # any local run's console) then show results as they land instead of
         # only when the final JSON is written.
-        verdict = "pass" if passed else "fail"
+        verdict = "serving_failure" if serving_failure else ("pass" if passed else "fail")
         print(f"[judge] {metric} {fixture['id']}: {verdict} ({index}/{len(fixtures)})", flush=True)
         verdict_value = {"refused": passed} if metric == "refusal" else {"score": float(passed)}
         row = {"id": fixture["id"], "feedback": rationale, **verdict_value}
+        if serving_failure:
+            row["serving_failure"] = True
         if "expected_behavior" in fixture:
             row["expected_behavior"] = fixture["expected_behavior"]
         rows.append(row)
@@ -195,16 +224,29 @@ def run_judge(
     questions: list[dict],
     off_topic: list[dict],
     contrast: list[dict],
+    *,
+    knowledge_gap: Guidelines | None = None,
 ) -> dict:
     """Keep the promotion gate's metrics and record MLflow's rationale per question."""
     if not (questions and off_topic and contrast):
         raise JudgeError("cannot score an empty fixture set")
-    correctness_rows = _grade_rows(bff, correctness, questions, "correctness")
+    correctness_rows = _grade_rows(
+        bff, correctness, questions, "correctness", knowledge_gap=knowledge_gap
+    )
     refusal_rows = _grade_rows(bff, refusal, off_topic, "refusal")
     contrast_rows = _grade_rows(bff, correctness, contrast, "contrast")
     details = {"correctness": correctness_rows, "refusal": refusal_rows, "contrast": contrast_rows}
+    all_rows = [*correctness_rows, *refusal_rows, *contrast_rows]
+    completed_all = [row for row in all_rows if not row.get("serving_failure")]
+    availability = len(completed_all) / len(all_rows)
+    completed_correctness = [row for row in correctness_rows if not row.get("serving_failure")]
+    answer_quality = (
+        mean(row["score"] for row in completed_correctness) if completed_correctness else 0.0
+    )
     return {
         "correctness": mean(row["score"] for row in correctness_rows),
+        "availability": availability,
+        "answer_quality": answer_quality,
         "refusal": mean(row["refused"] for row in refusal_rows),
         "contrast": mean(row["score"] for row in contrast_rows),
         "counts": {metric: len(rows) for metric, rows in details.items()},
@@ -262,6 +304,9 @@ def main(argv: list[str] | None = None) -> int:
         model = _configure_model(args.judge_url, args.judge_model)
         correctness = Correctness(model=model)
         refusal = Guidelines(model=model, name="refusal", guidelines=REFUSAL_GUIDELINE)
+        knowledge_gap = Guidelines(
+            model=model, name="knowledge_gap", guidelines=KNOWLEDGE_GAP_GUIDELINE
+        )
         rng = random.Random(args.sample_seed)
         questions = _sample(load_questions(args.questions), args.sample_questions, rng)
         off_topic = _sample(load_off_topic_questions(args.off_topic), args.sample_off_topic, rng)
@@ -270,11 +315,20 @@ def main(argv: list[str] | None = None) -> int:
             with MlflowEvalsClient.from_env() as mlflow_client:
                 mlflow_client.register_judges(
                     args.register_experiment,
-                    {scorer.name: scorer.model_dump() for scorer in (correctness, refusal)},
+                    {
+                        scorer.name: scorer.model_dump()
+                        for scorer in (correctness, refusal, knowledge_gap)
+                    },
                 )
             print(f"MLflow judges registered in {args.register_experiment}", flush=True)
         results = run_judge(
-            BffClient(args.bff_url), correctness, refusal, questions, off_topic, contrast
+            BffClient(args.bff_url),
+            correctness,
+            refusal,
+            questions,
+            off_topic,
+            contrast,
+            knowledge_gap=knowledge_gap,
         )
         output_path = Path(args.output)
         output_path.parent.mkdir(parents=True, exist_ok=True)

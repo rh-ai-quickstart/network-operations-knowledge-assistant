@@ -214,6 +214,23 @@ def test_composite_full_ragas_set_reports_no_missing_metrics():
     assert "missing_ragas_metrics" not in report
 
 
+def test_judge_availability_gates_when_present():
+    degraded = {"correctness": 0.85, "refusal": 0.95, "availability": 0.90, "answer_quality": 0.94}
+    report = composite_score(
+        lm_eval_accuracy=0.8, ragas_scores=perfect_ragas(), judge_scores=degraded
+    )
+    assert report["passed"] is False
+    assert report["judge"]["availability"] == 0.90
+    assert report["judge"]["answer_quality"] == 0.94
+    assert report["judge"]["thresholds"]["availability"] == 0.95
+
+    healthy = {**degraded, "availability": 0.96}
+    ok_report = composite_score(
+        lm_eval_accuracy=0.8, ragas_scores=perfect_ragas(), judge_scores=healthy
+    )
+    assert ok_report["passed"] is True
+
+
 def test_load_lm_eval_accuracy_averages_tasks(tmp_path: Path):
     results = {
         "results": {

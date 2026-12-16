@@ -561,6 +561,36 @@ def test_judge_cannot_resolve_to_candidate_service():
         )
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://judge.example/v1", "https://judge.example/v1"),
+        ("https://judge.example/v1/", "https://judge.example/v1"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ),
+        ("https://gateway.example/openai", "https://gateway.example/openai"),
+    ],
+)
+def test_service_url_accepts_openai_compat_paths(raw, expected):
+    assert pipeline_inputs.service_url(raw, openai_base=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "openai_base"),
+    [
+        ("https://judge.example/other", True),
+        ("https://judge.example/v1/../v1", True),
+        ("https://judge.example//v1", True),
+        ("https://bff.example/v1", False),
+    ],
+)
+def test_service_url_rejects_unexpected_paths(raw, openai_base):
+    with pytest.raises(ValueError, match="expected path"):
+        pipeline_inputs.service_url(raw, openai_base=openai_base)
+
+
 PRIOR_RUN_ID = "ef870282-cac2-4f47-b250-d37fa6bee62a"
 ARTIFACT_ROOT = "pipelines/noka-fine-tuning"
 

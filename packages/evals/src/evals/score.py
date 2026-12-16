@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -39,14 +40,68 @@ DEFAULT_RAGAS_STRICTNESS = 3
 RAGAS_RATE_LIMIT_ATTEMPTS = 9
 RAGAS_METRIC_RETRIES = 2
 STRICTNESS_ENV = "EVAL_RAGAS_STRICTNESS"
+RUNBOOK_ID_PATTERN = re.compile(r"\*\*ID:\*\*\s*([A-Z0-9-]+)")
+
+
+def _default_corpus_dir() -> Path | None:
+    """Locate the bundled runbooks directory locally or inside the eval image."""
+    env_dir = os.environ.get("NOKA_CORPUS_DIR")
+    candidates = [
+        *([] if not env_dir else [Path(env_dir)]),
+        DEFAULT_EVAL_DIR / "corpus" / "runbooks",
+        Path(__file__).resolve().parents[4] / "corpus" / "runbooks",
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _load_runbook_texts(corpus_dir: Path | None = None) -> dict[str, tuple[str, str]]:
+    """Map runbook ID (e.g. ``RB-IP-TRAN-001``) to ``(relative_path, full_text)``."""
+    root = corpus_dir or _default_corpus_dir()
+    if root is None or not root.is_dir():
+        return {}
+    index: dict[str, tuple[str, str]] = {}
+    for path in sorted(root.rglob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        match = RUNBOOK_ID_PATTERN.search(text)
+        if match:
+            index[match.group(1)] = (path.relative_to(root).as_posix(), text)
+    return index
+
+
+def _direct_leg_evidence(fixture: dict, runbook_texts: dict[str, tuple[str, str]]) -> list[dict]:
+    """Evidence pack for direct (no-RAG) legs grounded against full source runbooks.
+
+    Without retrieved contexts, grounding only against a one-sentence
+    ground_truth vetoes true runbook procedures memorized during OSFT.
+    Including the fixture's full source runbook(s) checks faithfulness
+    against the actual authoritative procedure while still vetoing
+    fabricated claims.
+    """
+    from evals.judge import evidence_pack
+
+    contexts = [
+        runbook_texts[runbook_id][1]
+        for runbook_id in fixture.get("source_runbooks") or []
+        if runbook_id in runbook_texts
+    ]
+    return evidence_pack(fixture, [], contexts or None)
 
 
 def _grade_answers(
-    fixtures: dict, answers: dict, scorers: tuple, *, flexible: bool = False
+    fixtures: dict,
+    answers: dict,
+    scorers: tuple,
+    *,
+    flexible: bool = False,
+    runbook_texts: dict[str, tuple[str, str]] | None = None,
 ) -> dict:
     from evals.judge import evidence_pack, grade_answer
 
     correctness, refusal, knowledge_gap = scorers
+    resolved_runbooks = _load_runbook_texts() if runbook_texts is None else runbook_texts
     details = {}
     for fixture_set, rows in fixtures.items():
         metric = RESULT_SET_MAPPING[fixture_set]
@@ -55,11 +110,13 @@ def _grade_answers(
             fixture_id = fixture["id"]
             answer_row = answers[(fixture_set, fixture_id)]
             answer = answer_row["answer"]
-            evidence = (
-                evidence_pack(fixture, [], answer_row.get("retrieved_contexts"))
-                if metric in {"correctness", "contrast"}
-                else None
-            )
+            retrieved_contexts = answer_row.get("retrieved_contexts")
+            if metric not in {"correctness", "contrast"}:
+                evidence = None
+            elif retrieved_contexts is None:
+                evidence = _direct_leg_evidence(fixture, resolved_runbooks)
+            else:
+                evidence = evidence_pack(fixture, [], retrieved_contexts)
             if fixture["unanswerable"] and metric == "correctness":
                 passed, _ = grade_answer(knowledge_gap, fixture, answer, "knowledge_gap")
             else:

@@ -45,6 +45,7 @@ def test_compact_teacher_checkpoints_the_four_types_together(monkeypatch):
     expected = sdg_compact.generate_compact(client, "test", [SEED], teacher)
     assert set(expected) == set(FLOW_NAMES)
     assert all(len(rows) == 1 for rows in expected.values())
+    assert all(rows[0]["document"] == SEED["document"] for rows in expected.values())
     assert len(sent) == 1
     assert sdg_compact.generate_compact(client, "test", [SEED], teacher) == expected
     assert len(sent) == 1

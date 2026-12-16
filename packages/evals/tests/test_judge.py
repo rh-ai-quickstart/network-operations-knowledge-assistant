@@ -326,3 +326,134 @@ def test_cli_without_judge_endpoint_fails_cleanly(judge_env, tmp_path, capsys):
     assert main(["--bff-url", "http://bff:8000", "--output", str(output)]) == 1
     assert "ERROR: set EVAL_JUDGE_URL/EVAL_JUDGE_MODEL" in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_configure_model_preserves_openai_compat_suffix(judge_env):
+    judge_env.setenv("EVAL_JUDGE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
+    judge_env.setenv("EVAL_JUDGE_MODEL", "gemini-3.5-flash-lite")
+
+    assert _configure_model(None, None) == "openai:/gemini-3.5-flash-lite"
+    assert (
+        os.environ["OPENAI_API_BASE"] == "https://generativelanguage.googleapis.com/v1beta/openai"
+    )
+
+
+def test_run_judge_routes_unanswerable_to_knowledge_gap_and_separates_serving_failures(monkeypatch):
+    gap_fixture = {
+        "id": "noc-020",
+        "question": "Which optical supplier supplies O-RUs?",
+        "ground_truth": "Not covered in the runbooks.",
+        "unanswerable": True,
+        "must_mention": ["not covered"],
+    }
+    calls = []
+
+    def fake_guidelines(model, name, guidelines):
+        calls.append((name, guidelines))
+        return Mock(return_value=Feedback(name=name, value="yes", rationale=f"{name} ok"))
+
+    grounded = Mock(return_value=Feedback(name="groundedness", value="yes", rationale="ok"))
+    monkeypatch.setattr("evals.judge.Guidelines", fake_guidelines)
+    monkeypatch.setattr("evals.judge.is_grounded", grounded)
+
+    bff = Mock()
+    bff.chat.side_effect = [
+        {"answer": "The runbooks do not cover this.", "citations": [], "deps": {"status": "ok"}},
+        {"answer": "Service degraded", "citations": [], "deps": {"status": "degraded"}},
+        {"answer": "I can only help with NOC topics.", "citations": [], "deps": {"status": "ok"}},
+        {"answer": "Enable graceful restart.", "citations": CITATIONS, "deps": {"status": "ok"}},
+    ]
+    bff.retrieve.return_value = RETRIEVED
+    correctness = Mock()
+    correctness.model = "openai:/judge-model"
+    refusal = Mock(return_value=Feedback(name="refusal", value="yes", rationale="declined"))
+
+    scores = run_judge(bff, correctness, refusal, [gap_fixture, QUESTION], [OFF_TOPIC], [CONTRAST])
+
+    assert scores["availability"] == pytest.approx(0.75)
+    assert scores["answer_quality"] == pytest.approx(1.0)
+    assert scores["correctness"] == pytest.approx(0.5)
+    assert calls[0][0] == "knowledge_gap"
+    assert scores["details"]["correctness"][1]["serving_failure"] is True
+    # Serving failure skips retrieve and judge LLM calls.
+    assert bff.retrieve.call_count == 1  # contrast only; gap_fixture and serving_failure skipped
+
+
+def test_cli_register_experiment_registers_all_three_judges(judge_env, tmp_path):
+    judge_env.setenv("EVAL_JUDGE_URL", "http://judge:8080")
+    judge_env.setenv("EVAL_JUDGE_MODEL", "judge-model")
+    bff = Mock()
+    bff.chat.return_value = {"answer": ANSWER, "citations": CITATIONS}
+    bff.retrieve.return_value = RETRIEVED
+    judge_env.setattr("evals.judge.BffClient", Mock(return_value=bff))
+
+    def make_scorer(name: str):
+        scorer = Mock(return_value=Feedback(name=name, value="yes", rationale="ok"))
+        scorer.name = name
+        scorer.model = "openai:/judge-model"
+        scorer.model_dump.return_value = {"name": name}
+        return scorer
+
+    judge_env.setattr("evals.judge.Correctness", Mock(return_value=make_scorer("correctness")))
+    judge_env.setattr(
+        "evals.judge.Guidelines",
+        Mock(side_effect=lambda model, name, guidelines: make_scorer(name)),
+    )
+    judge_env.setattr(
+        "evals.judge.is_grounded",
+        Mock(return_value=Feedback(name="groundedness", value="yes", rationale="Grounded")),
+    )
+    registered: dict = {}
+
+    class FakeMlflow:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def register_judges(self, experiment, judges):
+            registered["experiment"] = experiment
+            registered["judges"] = judges
+
+    judge_env.setattr("evals.judge.MlflowEvalsClient.from_env", Mock(return_value=FakeMlflow()))
+    output = tmp_path / "judge.json"
+
+    assert (
+        main(
+            [
+                "--bff-url",
+                "http://bff:8000",
+                "--register-experiment",
+                "noka-evals",
+                "--output",
+                str(output),
+                "--sample-questions",
+                "1",
+                "--sample-off-topic",
+                "1",
+                "--sample-contrast",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert registered["experiment"] == "noka-evals"
+    assert set(registered["judges"]) == {"correctness", "refusal", "knowledge_gap"}
+
+
+def test_score_direct_leg_grounds_against_full_source_runbook(tmp_path):
+    from evals.score import _direct_leg_evidence, _load_runbook_texts
+
+    runbooks = _load_runbook_texts()
+    assert "RB-IP-TRAN-001" in runbooks
+    fixture = {
+        "id": "noc-001",
+        "question": "BGP peer flapping?",
+        "ground_truth": "Check the physical path first.",
+        "source_runbooks": ["RB-IP-TRAN-001"],
+    }
+    evidence = _direct_leg_evidence(fixture, runbooks)
+    quotes = "\n".join(item["quote"] for item in evidence)
+    assert "show bgp summary" in quotes
+    assert "Check the physical path first." in quotes

@@ -24,9 +24,13 @@ RAG_WEIGHT = 0.5
 
 JUDGE_CORRECTNESS_THRESHOLD = 0.75
 JUDGE_REFUSAL_THRESHOLD = 0.90
+JUDGE_AVAILABILITY_THRESHOLD = 0.95
 
-# Judge metrics that gate; contrast is tracked but never gates (report-only).
+# Judge metrics that gate; contrast and answer_quality are tracked report-only.
+# Availability gates whenever reported so serving degradation is separated from
+# answer quality without breaking legacy runs that omit the field.
 JUDGE_GATING_METRICS = ("correctness", "refusal")
+JUDGE_OPTIONAL_METRICS = ("contrast", "availability", "answer_quality")
 
 LM_EVAL_ACC_KEYS = ("acc,none", "acc")
 
@@ -38,6 +42,7 @@ def composite_score(
     correctness_threshold: float = JUDGE_CORRECTNESS_THRESHOLD,
     refusal_threshold: float = JUDGE_REFUSAL_THRESHOLD,
     composite_threshold: float = PASS_THRESHOLD,
+    availability_threshold: float = JUDGE_AVAILABILITY_THRESHOLD,
 ) -> dict:
     """Compute the composite score and its breakdown.
 
@@ -72,7 +77,9 @@ def composite_score(
         report["missing_ragas_metrics"] = missing_ragas
     if judge_scores is None:
         return report
-    judge_block, judge_passed = _judge_block(judge_scores, correctness_threshold, refusal_threshold)
+    judge_block, judge_passed = _judge_block(
+        judge_scores, correctness_threshold, refusal_threshold, availability_threshold
+    )
     report["judge"] = judge_block
     report["passed"] = report["passed"] and judge_passed
     return report
@@ -82,6 +89,7 @@ def judge_only_score(
     judge_scores: dict[str, float],
     correctness_threshold: float = JUDGE_CORRECTNESS_THRESHOLD,
     refusal_threshold: float = JUDGE_REFUSAL_THRESHOLD,
+    availability_threshold: float = JUDGE_AVAILABILITY_THRESHOLD,
 ) -> dict:
     """Judge-only gate report: the composite legs did not run.
 
@@ -91,11 +99,13 @@ def judge_only_score(
     ``composite`` key: promote-checkpoint treats that as a refused
     promotion — correct for a smoke run, which must never promote.
     """
-    judge_block, judge_passed = _judge_block(judge_scores, correctness_threshold, refusal_threshold)
+    judge_block, judge_passed = _judge_block(
+        judge_scores, correctness_threshold, refusal_threshold, availability_threshold
+    )
     return {
         "metrics": {
             f"judge_{name}": judge_scores[name]
-            for name in (*JUDGE_GATING_METRICS, "contrast")
+            for name in (*JUDGE_GATING_METRICS, *JUDGE_OPTIONAL_METRICS)
             if name in judge_scores
         },
         "judge": judge_block,
@@ -108,6 +118,7 @@ def _judge_block(
     judge_scores: dict[str, float],
     correctness_threshold: float,
     refusal_threshold: float,
+    availability_threshold: float = JUDGE_AVAILABILITY_THRESHOLD,
 ) -> tuple[dict, bool]:
     """Judge metrics + thresholds report block, and its pass verdict."""
     thresholds = {"correctness": correctness_threshold, "refusal": refusal_threshold}
@@ -117,9 +128,13 @@ def _judge_block(
     judge_block = {"thresholds": thresholds}
     for name in JUDGE_GATING_METRICS:
         judge_block[name] = judge_scores[name]
-    if "contrast" in judge_scores:
-        judge_block["contrast"] = judge_scores["contrast"]
+    for name in JUDGE_OPTIONAL_METRICS:
+        if name in judge_scores:
+            judge_block[name] = judge_scores[name]
     passed = all(judge_scores[name] >= thresholds[name] for name in JUDGE_GATING_METRICS)
+    if "availability" in judge_scores:
+        thresholds["availability"] = availability_threshold
+        passed = passed and judge_scores["availability"] >= availability_threshold
     return judge_block, passed
 
 
@@ -220,8 +235,9 @@ def load_judge_scores(results_path: str) -> dict[str, float]:
                 "produce a complete result (keys: " + f"{sorted(results)})"
             )
         scores[name] = as_finite_score(results[name], f"judge metric {name}")
-    if results.get("contrast") is not None:
-        scores["contrast"] = as_finite_score(results["contrast"], "judge metric contrast")
+    for name in JUDGE_OPTIONAL_METRICS:
+        if results.get(name) is not None:
+            scores[name] = as_finite_score(results[name], f"judge metric {name}")
     return scores
 
 
@@ -327,7 +343,7 @@ def _judge_scores(metrics: dict[str, float], required: bool = True) -> dict[str,
     scores: dict[str, float] = {}
     for name, value in metrics.items():
         bare_name = name.rpartition("/")[2]
-        if bare_name not in JUDGE_GATING_METRICS and bare_name != "contrast":
+        if bare_name not in JUDGE_GATING_METRICS and bare_name not in JUDGE_OPTIONAL_METRICS:
             continue
         if bare_name in scores and scores[bare_name] != value:
             raise MlflowResultsError(

@@ -18,3 +18,4 @@ def _extended_sdg_classes_disabled(monkeypatch):
     monkeypatch.setenv("SDG_NOT_COVERED_PER_RUNBOOK", "0")
     monkeypatch.setenv("SDG_DISTRACTOR_NEGATIVES_PER_RUNBOOK", "0")
     monkeypatch.setenv("SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK", "0")
+    monkeypatch.setenv("SDG_LIST_ENUMERATION_PER_RUNBOOK", "0")

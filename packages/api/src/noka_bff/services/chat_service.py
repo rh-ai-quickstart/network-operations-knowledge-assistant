@@ -87,7 +87,12 @@ CITATION_TEXT_FIELDS = ("filename", "quote")
 REDACTED = "[REDACTED]"
 # Passages retrieved for the tools-disabled retry: generous enough to cover
 # a multi-incident answer, small enough to keep the injected prompt bounded.
-DEGRADED_SEARCH_TOP_K = 5
+DEGRADED_SEARCH_TOP_K = 8
+# Sampling overrides on the tools-disabled retry: lowering reasoning effort
+# and nudging temperature breaks deterministic analysis-channel loops even
+# when tools are already absent.
+DEGRADED_RETRY_REASONING_EFFORT = "low"
+DEGRADED_RETRY_TEMPERATURE = 0.3
 # Grounding clause appended to the system message on the degraded retry:
 # the model must answer from the injected passages (citing each by its
 # file_id marker) instead of re-entering the tool loop.
@@ -392,9 +397,14 @@ class ChatService:
         )
         grounded = _with_degraded_grounding(messages, passages)
         answer, citations, contexts = await self._collect_output(
-            grounded, eval_request_id, disable_tools=True
+            grounded,
+            eval_request_id,
+            disable_tools=True,
+            reasoning_effort=DEGRADED_RETRY_REASONING_EFFORT,
+            temperature=DEGRADED_RETRY_TEMPERATURE,
         )
-        citations = _passage_enriched_citations(citations, passages)
+        if answer.strip():
+            citations = _passage_enriched_citations(citations, passages)
         if eval_request_id and not contexts:
             # The degraded completion carries no file_search telemetry; the
             # injected passages are the retrieval evidence.
@@ -402,15 +412,27 @@ class ChatService:
         return answer, citations, contexts
 
     async def _collect_output(
-        self, messages: list[dict], eval_request_id: str | None, *, disable_tools: bool = False
+        self,
+        messages: list[dict],
+        eval_request_id: str | None,
+        *,
+        disable_tools: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
     ) -> tuple[str, list[dict], list[str] | None]:
         fragments: list[str] = []
         citations: list[dict] = []
         contexts: list[str] | None = None
         output_bytes = 0
-        stream = self._ogx.stream_chat(
-            messages, include_eval_evidence=bool(eval_request_id), disable_tools=disable_tools
-        )
+        stream_kwargs: dict = {
+            "include_eval_evidence": bool(eval_request_id),
+            "disable_tools": disable_tools,
+        }
+        if reasoning_effort is not None:
+            stream_kwargs["reasoning_effort"] = reasoning_effort
+        if temperature is not None:
+            stream_kwargs["temperature"] = temperature
+        stream = self._ogx.stream_chat(messages, **stream_kwargs)
         async with aclosing(stream):
             try:
                 async for event in stream:
@@ -584,7 +606,33 @@ def _passage_enriched_citations(citations: list[dict], passages: list[dict]) -> 
     With tools disabled the completed response carries no file_search
     results, so cards the model cited by marker would render without a
     filename, quote, or score. The injected passages (keyed by file_id)
-    supply them."""
+    supply them. When the model answers without emitting any file_id
+    markers, attach hedged (consulted=True) cards for the injected
+    passages so the user still sees which runbooks grounded the answer."""
+    if not citations and passages:
+        seen_keys: set[str] = set()
+        fallback: list[dict] = []
+        for passage in passages:
+            file_id = passage.get("file_id")
+            if not file_id:
+                continue
+            dedup_key = passage.get("filename") or file_id
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            fallback.append(
+                _safe_citation(
+                    {
+                        "file_id": file_id,
+                        "filename": passage.get("filename"),
+                        "quote": passage.get("text"),
+                        "score": passage.get("score"),
+                        "consulted": True,
+                    }
+                )
+            )
+        return fallback
+
     passages_by_id = {passage["file_id"]: passage for passage in passages}
     for citation in citations:
         passage = passages_by_id.get(citation["file_id"])

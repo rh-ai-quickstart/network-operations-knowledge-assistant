@@ -54,6 +54,8 @@ spec:
               value: {{ .Values.sdg.teacherTokenBudget | quote }}
             - name: SDG_COMPACT_TEACHER
               value: {{ .Values.sdg.compactTeacher | quote }}
+            - name: SDG_TOOL_CONVERSATIONS
+              value: {{ .Values.sdg.toolConversations | quote }}
             - name: SDG_COMPACT_MAX_COMPLETION_TOKENS
               value: {{ .Values.sdg.compactTeacherMaxCompletionTokens | quote }}
             - name: SDG_COMPACT_REASONING_EFFORT
@@ -72,6 +74,8 @@ spec:
               value: {{ .Values.sdg.distractorNegativesPerRunbook | quote }}
             - name: SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK
               value: {{ .Values.sdg.contrastivePairsPerRunbook | quote }}
+            - name: SDG_LIST_ENUMERATION_PER_RUNBOOK
+              value: {{ .Values.sdg.listEnumerationPerRunbook | quote }}
             - name: SDG_WAIT_SECONDS
               value: {{ .Values.sdg.waitSeconds | quote }}
             # Arbitrary UIDs (restricted-v2 / non-root image user): $HOME

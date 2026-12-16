@@ -15,7 +15,7 @@ from common.checkpoint_manifest import COMMIT_PATTERN
 # Recommended band (notebooks/osft/osft_finetune.ipynb): low preserves
 # general telecom knowledge, high absorbs more runbook specificity.
 RECOMMENDED_RATIO_BAND = (0.2, 0.3)
-DEFAULT_TOKEN_LIMIT = 1024
+DEFAULT_TOKEN_LIMIT = 3072
 
 
 @dataclass(frozen=True)

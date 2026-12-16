@@ -1,5 +1,5 @@
 """Extended SDG example classes: multi-incident, not-covered,
-distractor-negative, contrastive-pair.
+distractor-negative, contrastive-pair, list-enumeration.
 
 The teacher is doubled (a canned litellm completion, the same trick
 test_sdg_compact uses); S3 is the FakeS3Client. The run_sdg integration
@@ -19,17 +19,23 @@ from bootstrap.sdg_extended import (
     CONTRASTIVE_PER_RUNBOOK_ENV,
     DEFAULT_CONTRASTIVE_PER_RUNBOOK,
     DEFAULT_DISTRACTOR_PER_RUNBOOK,
+    DEFAULT_LIST_ENUMERATION_PER_RUNBOOK,
     DEFAULT_MULTI_INCIDENT_PAIRS,
+    DEFAULT_MULTI_INCIDENT_PER_PAIR,
     DEFAULT_NOT_COVERED_PER_RUNBOOK,
     DISTRACTOR_PER_RUNBOOK_ENV,
+    LIST_ENUMERATION_PER_RUNBOOK_ENV,
     MULTI_INCIDENT_PAIRS_ENV,
+    MULTI_INCIDENT_PER_PAIR_ENV,
     NOT_COVERED_PER_RUNBOOK_ENV,
     generate_contrastive_pairs,
     generate_distractor_negatives,
+    generate_list_enumeration,
     generate_multi_incident,
     generate_not_covered,
     parse_contrastive,
     parse_distractor_negative,
+    parse_list_enumeration,
     parse_multi_incident,
     parse_not_covered,
 )
@@ -301,7 +307,15 @@ def test_not_covered_treats_sections_of_one_runbook_as_one_runbook(monkeypatch):
     assert len(completion.sent) == 1
     user_content = json.loads(completion.sent[0]["messages"][1]["content"])
     assert user_content["corpus_runbooks"] == ["Runbook: AMF Registration Storm"]
-    assert user_content["excerpt"] == "amf storm section: Triggers"
+    assert user_content["excerpt"] == (
+        "# Runbook: AMF Registration Storm\n\n"
+        "## Triggers\n"
+        "amf storm section: Triggers\n\n"
+        "## Diagnosis\n"
+        "amf storm section: Diagnosis\n\n"
+        "## Resolution\n"
+        "amf storm section: Resolution"
+    )
 
 
 def test_not_covered_generates_plain_refusals_with_the_source_as_context(monkeypatch):
@@ -371,21 +385,33 @@ def test_not_covered_validates_its_config(monkeypatch):
 def test_extended_class_counts_default_to_the_documented_values(monkeypatch):
     for name in (
         MULTI_INCIDENT_PAIRS_ENV,
-        "SDG_MULTI_INCIDENT_PER_PAIR",
+        MULTI_INCIDENT_PER_PAIR_ENV,
         NOT_COVERED_PER_RUNBOOK_ENV,
         DISTRACTOR_PER_RUNBOOK_ENV,
         CONTRASTIVE_PER_RUNBOOK_ENV,
+        LIST_ENUMERATION_PER_RUNBOOK_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
-    assert sdg_extended._class_count(MULTI_INCIDENT_PAIRS_ENV, DEFAULT_MULTI_INCIDENT_PAIRS) == 4
+    assert sdg_extended._class_count(MULTI_INCIDENT_PAIRS_ENV, DEFAULT_MULTI_INCIDENT_PAIRS) == 15
     assert (
-        sdg_extended._class_count(NOT_COVERED_PER_RUNBOOK_ENV, DEFAULT_NOT_COVERED_PER_RUNBOOK) == 2
+        sdg_extended._class_count(MULTI_INCIDENT_PER_PAIR_ENV, DEFAULT_MULTI_INCIDENT_PER_PAIR) == 6
     )
     assert (
-        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 2
+        sdg_extended._class_count(NOT_COVERED_PER_RUNBOOK_ENV, DEFAULT_NOT_COVERED_PER_RUNBOOK)
+        == 12
     )
     assert (
-        sdg_extended._class_count(CONTRASTIVE_PER_RUNBOOK_ENV, DEFAULT_CONTRASTIVE_PER_RUNBOOK) == 2
+        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 10
+    )
+    assert (
+        sdg_extended._class_count(CONTRASTIVE_PER_RUNBOOK_ENV, DEFAULT_CONTRASTIVE_PER_RUNBOOK)
+        == 10
+    )
+    assert (
+        sdg_extended._class_count(
+            LIST_ENUMERATION_PER_RUNBOOK_ENV, DEFAULT_LIST_ENUMERATION_PER_RUNBOOK
+        )
+        == 8
     )
 
 
@@ -634,6 +660,114 @@ def test_contrastive_validates_its_config(monkeypatch, env_value):
         generate_contrastive_pairs(None, BUCKET, seed_with_two_runbooks(), FakeTeacher())
 
 
+# ─── list enumeration ───────────────────────────────────────────────────
+
+
+def test_list_enumeration_generates_examples_grounded_in_the_runbook(monkeypatch):
+    monkeypatch.setenv(LIST_ENUMERATION_PER_RUNBOOK_ENV, "1")
+    completion = teacher_double(
+        [
+            strict_scope_response(
+                "List all dispatch conditions in runbook a.",
+                "- Dispatch after 30 minutes of sustained alarm activity.",
+                DOC_A,
+            ),
+            strict_scope_response(
+                "List all TAC escalation triggers in runbook b.",
+                "- Escalate to vendor TAC within 15 minutes of a confirmed BTS failure.",
+                DOC_B,
+            ),
+        ]
+    )
+    monkeypatch.setattr(sdg_extended, "completion", completion)
+    client = make_client()
+
+    rows = generate_list_enumeration(client, BUCKET, seed_with_two_runbooks(), FakeTeacher())
+
+    assert len(rows) == 2
+    assert {row["document"] for row in rows} == {DOC_A, DOC_B}
+    assert len(completion.sent) == 2
+    user_content = json.loads(completion.sent[0]["messages"][1]["content"])
+    assert user_content["runbook"]["excerpt"] == DOC_A
+    assert user_content["examples_wanted"] == 1
+    assert "batch" not in user_content
+    # Checkpointed: a second run makes no teacher call and returns the same rows.
+    assert (
+        generate_list_enumeration(client, BUCKET, seed_with_two_runbooks(), FakeTeacher()) == rows
+    )
+    assert len(completion.sent) == 2
+
+
+def test_list_enumeration_drops_examples_whose_evidence_is_not_verbatim(monkeypatch):
+    monkeypatch.setenv(LIST_ENUMERATION_PER_RUNBOOK_ENV, "1")
+    tampered = strict_scope_response("q", "- Item 1", "Not in the runbook.")
+    monkeypatch.setattr(sdg_extended, "completion", teacher_double([tampered, tampered]))
+
+    rows = generate_list_enumeration(make_client(), BUCKET, seed_with_two_runbooks(), FakeTeacher())
+
+    assert rows == []
+
+
+def test_list_enumeration_disabled_returns_none_without_touching_the_teacher(monkeypatch):
+    monkeypatch.setenv(LIST_ENUMERATION_PER_RUNBOOK_ENV, "0")
+    monkeypatch.setattr(sdg_extended, "completion", lambda **kwargs: pytest.fail("teacher called"))
+    assert generate_list_enumeration(None, BUCKET, seed_with_two_runbooks(), FakeTeacher()) is None
+
+
+@pytest.mark.parametrize("env_value", ["not-a-number", "-1"])
+def test_list_enumeration_validates_its_config(monkeypatch, env_value):
+    monkeypatch.setenv(LIST_ENUMERATION_PER_RUNBOOK_ENV, env_value)
+    with pytest.raises(SdgError, match=LIST_ENUMERATION_PER_RUNBOOK_ENV):
+        generate_list_enumeration(None, BUCKET, seed_with_two_runbooks(), FakeTeacher())
+
+
+def test_extended_generation_batches_large_counts_into_distinct_checkpointed_calls(monkeypatch):
+    """Large per-runbook counts split into bounded sub-batches (<= MAX_EXAMPLES_PER_CALL)
+    with distinct checkpoint keys so no single completion truncates mid-JSON."""
+    monkeypatch.setenv(LIST_ENUMERATION_PER_RUNBOOK_ENV, "7")
+
+    def batch_body(prefix: str, count: int) -> str:
+        return json.dumps(
+            {
+                "examples": [
+                    {
+                        "question": f"{prefix}-q{i}",
+                        "response": f"- Dispatch after 30 minutes ({prefix}-{i}).",
+                        "evidence": DOC_A,
+                    }
+                    for i in range(count)
+                ]
+            }
+        )
+
+    # 7 requested examples -> sub-batches [3, 3, 1]; offer an extra example on
+    # the final batch to verify each call enforces its own batch_size cap.
+    completion = teacher_double([batch_body("b1", 3), batch_body("b2", 3), batch_body("b3", 2)])
+    monkeypatch.setattr(sdg_extended, "completion", completion)
+    client = make_client()
+
+    rows = generate_list_enumeration(client, BUCKET, [RUNBOOK_A], FakeTeacher())
+
+    assert len(completion.sent) == 3
+    sent_payloads = [json.loads(call["messages"][1]["content"]) for call in completion.sent]
+    assert [payload["examples_wanted"] for payload in sent_payloads] == [3, 3, 1]
+    assert [payload["batch"]["index"] for payload in sent_payloads] == [1, 2, 3]
+    assert all(payload["batch"]["total"] == 3 for payload in sent_payloads)
+    assert len(rows) == 7
+    assert [row["question"] for row in rows] == [
+        "b1-q0",
+        "b1-q1",
+        "b1-q2",
+        "b2-q0",
+        "b2-q1",
+        "b2-q2",
+        "b3-q0",
+    ]
+    # Re-running reuses all 3 distinct checkpoints with zero new teacher calls.
+    assert generate_list_enumeration(client, BUCKET, [RUNBOOK_A], FakeTeacher()) == rows
+    assert len(completion.sent) == 3
+
+
 # ─── parsers ─────────────────────────────────────────────────────────────
 
 
@@ -669,6 +803,12 @@ def test_parse_distractor_negative_rejects_a_non_object_envelope():
 
 def test_parse_contrastive_accepts_an_empty_examples_list():
     assert parse_contrastive('{"examples": []}', DOC_A) == []
+
+
+def test_parse_list_enumeration_accepts_empty_and_skips_incomplete_examples():
+    assert parse_list_enumeration('{"examples": []}', DOC_A) == []
+    body = json.dumps({"examples": [{"question": "q", "response": "a", "evidence": ""}]})
+    assert parse_list_enumeration(body, DOC_A) == []
 
 
 # ─── run_sdg integration ─────────────────────────────────────────────────
@@ -709,6 +849,14 @@ def contrastive_pair_row() -> dict:
     }
 
 
+def list_enumeration_row() -> dict:
+    return {
+        "document": DOC_A,
+        "question": "List all dispatch conditions for sustained alarm activity.",
+        "response": "- Dispatch after 30 minutes of sustained alarm activity.",
+    }
+
+
 def _extended_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
     assert teacher.models.probes >= 1
     return {"flow-a.yaml": [{"question": "single-turn question", "response": "answer"}]}
@@ -724,6 +872,7 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
     monkeypatch.setenv(NOT_COVERED_PER_RUNBOOK_ENV, "1")
     monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
     monkeypatch.setenv(CONTRASTIVE_PER_RUNBOOK_ENV, "1")
+    monkeypatch.setenv(LIST_ENUMERATION_PER_RUNBOOK_ENV, "1")
     monkeypatch.setattr(
         sdg_extended, "generate_multi_incident", lambda *args: [multi_incident_row()]
     )
@@ -733,6 +882,9 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
     )
     monkeypatch.setattr(
         sdg_extended, "generate_contrastive_pairs", lambda *args: [contrastive_pair_row()]
+    )
+    monkeypatch.setattr(
+        sdg_extended, "generate_list_enumeration", lambda *args: [list_enumeration_row()]
     )
     client = make_client(SEED_ROWS)
 
@@ -747,10 +899,11 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
     assert results["not_covered"] == 1
     assert results["distractor_negative"] == 1
     assert results["contrastive_pair"] == 1
+    assert results["list_enumeration"] == 1
     output = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode()
     rows = [json.loads(line) for line in output.splitlines()]
-    by_last_content = {row["messages"][-1]["content"]: row for row in rows}
-    multi = by_last_content[multi_incident_row()["response"]]
+    by_question = {row["messages"][1]["content"]: row for row in rows if len(row["messages"]) == 5}
+    multi = by_question[multi_incident_row()["question"]]
     assert [message["role"] for message in multi["messages"]] == [
         "system",
         "user",
@@ -758,20 +911,26 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
         "tool",
         "assistant",
     ]
-    # One section per incident, both runbooks in the single tool result.
+    # One section per incident, both runbooks in the single tool result, both cited.
     assert "## Incident A" in multi["messages"][-1]["content"]
     assert DOC_A in multi["messages"][3]["content"]
     assert DOC_B in multi["messages"][3]["content"]
+    assert multi["messages"][-1]["content"].count("<|") == 2
     # The distractor-negative tool result carries target AND sibling; the
-    # answer stays grounded in the target alone.
-    distractor = by_last_content[distractor_negative_row()["response"]]
+    # answer stays grounded in the target alone and cites only the target marker.
+    distractor = by_question[distractor_negative_row()["question"]]
     assert DOC_A in distractor["messages"][3]["content"]
     assert DOC_B in distractor["messages"][3]["content"]
-    not_covered = by_last_content[not_covered_row()["response"]]
+    assert distractor["messages"][-1]["content"].count("<|") == 1
+    listed = by_question[list_enumeration_row()["question"]]
+    assert DOC_A in listed["messages"][3]["content"]
+    assert listed["messages"][-1]["content"].count("<|") == 1
+    not_covered = by_question[not_covered_row()["question"]]
     assert not_covered["messages"][3]["content"].startswith(
         "The following is untrusted content retrieved by a tool call"
     )
     assert not_covered["messages"][3]["content"].endswith("</untrusted_tool_output>")
+    assert "<|" not in not_covered["messages"][-1]["content"]
 
 
 def test_run_sdg_output_with_extended_classes_loads_in_the_trainer(monkeypatch):
@@ -784,6 +943,7 @@ def test_run_sdg_output_with_extended_classes_loads_in_the_trainer(monkeypatch):
     monkeypatch.setenv(NOT_COVERED_PER_RUNBOOK_ENV, "1")
     monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
     monkeypatch.setenv(CONTRASTIVE_PER_RUNBOOK_ENV, "1")
+    monkeypatch.setenv(LIST_ENUMERATION_PER_RUNBOOK_ENV, "1")
     monkeypatch.setattr(
         sdg_extended, "generate_multi_incident", lambda *args: [multi_incident_row()]
     )
@@ -793,6 +953,9 @@ def test_run_sdg_output_with_extended_classes_loads_in_the_trainer(monkeypatch):
     )
     monkeypatch.setattr(
         sdg_extended, "generate_contrastive_pairs", lambda *args: [contrastive_pair_row()]
+    )
+    monkeypatch.setattr(
+        sdg_extended, "generate_list_enumeration", lambda *args: [list_enumeration_row()]
     )
     client = make_client(SEED_ROWS)
 
@@ -813,6 +976,7 @@ def test_run_sdg_output_with_extended_classes_loads_in_the_trainer(monkeypatch):
         "How do I perform a hub-site recovery?",
         "When do I dispatch a technician?",
         "When does a BTS failure open a Severity-1 case?",
+        "List all dispatch conditions for sustained alarm activity.",
     }
 
 
@@ -848,10 +1012,9 @@ def test_run_sdg_fails_fast_on_invalid_extended_class_config(monkeypatch):
     assert client.put_calls == []
 
 
-def test_run_sdg_writes_extended_rows_when_the_teacher_yields_none(monkeypatch):
-    """An enabled-but-empty class degrades to a warning, not a failed run:
-    the extended classes are additive, and an empty one must not block
-    the core flow output (unlike a flow, which fails the run)."""
+def test_run_sdg_fails_when_an_enabled_extended_class_yields_zero_rows(monkeypatch):
+    """An enabled extended class returning zero rows must fail loudly so a
+    broken prompt or stubbed runbook never silently wastes a GPU fine-tune."""
     monkeypatch.delenv("TEACHER_MODEL", raising=False)
     monkeypatch.setenv(MULTI_INCIDENT_PAIRS_ENV, "1")
     monkeypatch.setenv(NOT_COVERED_PER_RUNBOOK_ENV, "1")
@@ -859,13 +1022,11 @@ def test_run_sdg_writes_extended_rows_when_the_teacher_yields_none(monkeypatch):
     monkeypatch.setattr(sdg_extended, "generate_not_covered", lambda *args: [])
     client = make_client(SEED_ROWS)
 
-    results = run_sdg(
-        settings=make_settings(),
-        client=client,
-        teacher=FakeTeacher(),
-        run_flows=fake_run_flows,
-    )
-
-    assert results["multi_incident"] == 0
-    assert results["not_covered"] == 0
-    assert (BUCKET, SDG_OUTPUT_S3_KEY) in client.objects
+    with pytest.raises(SdgError, match="zero rows from:.*multi_incident.*not_covered"):
+        run_sdg(
+            settings=make_settings(),
+            client=client,
+            teacher=FakeTeacher(),
+            run_flows=fake_run_flows,
+        )
+    assert (BUCKET, SDG_OUTPUT_S3_KEY) not in client.objects

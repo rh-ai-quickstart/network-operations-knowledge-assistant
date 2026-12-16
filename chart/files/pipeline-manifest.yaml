@@ -586,6 +586,10 @@ spec:
                     componentInputParameter: pipelinechannel--epochs
                   learning_rate:
                     componentInputParameter: pipelinechannel--learning_rate
+                  max_seq_len:
+                    componentInputParameter: pipelinechannel--max_seq_len
+                  max_tokens_per_gpu:
+                    componentInputParameter: pipelinechannel--max_tokens_per_gpu
                   training_key:
                     taskOutputParameter:
                       outputParameterKey: training_key
@@ -624,6 +628,10 @@ spec:
               parameterType: BOOLEAN
             pipelinechannel--learning_rate:
               parameterType: STRING
+            pipelinechannel--max_seq_len:
+              parameterType: NUMBER_INTEGER
+            pipelinechannel--max_tokens_per_gpu:
+              parameterType: NUMBER_INTEGER
             pipelinechannel--unfreeze_rank_ratio:
               parameterType: STRING
             pipelinechannel--wait_for_teacher_release:
@@ -644,6 +652,14 @@ spec:
               defaultValue: '1.0e-4'
               isOptional: true
               parameterType: STRING
+            max_seq_len:
+              defaultValue: 3072.0
+              isOptional: true
+              parameterType: NUMBER_INTEGER
+            max_tokens_per_gpu:
+              defaultValue: 3072.0
+              isOptional: true
+              parameterType: NUMBER_INTEGER
             training_key:
               parameterType: STRING
             unfreeze_rank_ratio:
@@ -1099,6 +1115,10 @@ spec:
             - '{{$.inputs.parameters[''effective_batch_size'']}}'
             - --learning-rate
             - '{{$.inputs.parameters[''learning_rate'']}}'
+            - --max-seq-len
+            - '{{$.inputs.parameters[''max_seq_len'']}}'
+            - --max-tokens-per-gpu
+            - '{{$.inputs.parameters[''max_tokens_per_gpu'']}}'
             - --resources-json
             - '{"requests": {"cpu": "7", "memory": "80Gi", "nvidia.com/gpu": "1"},
               "limits": {"cpu": "8", "memory": "80Gi", "nvidia.com/gpu": "1"}}'
@@ -1377,8 +1397,26 @@ spec:
               value: openai/gpt-oss-120b
             - name: SDG_WAIT_SECONDS
               value: '3600'
+            - name: SDG_COMPACT_MAX_COMPLETION_TOKENS
+              value: '4096'
+            - name: SDG_COMPACT_REASONING_EFFORT
+            - name: SDG_COMPACT_RESPONSE_FORMAT
+              value: json_schema
+            - name: SDG_COMPACT_INSTRUCTIONS
             - name: SDG_TOOL_CONVERSATIONS
               value: 'true'
+            - name: SDG_MULTI_INCIDENT_PAIRS
+              value: '15'
+            - name: SDG_MULTI_INCIDENT_PER_PAIR
+              value: '6'
+            - name: SDG_NOT_COVERED_PER_RUNBOOK
+              value: '12'
+            - name: SDG_DISTRACTOR_NEGATIVES_PER_RUNBOOK
+              value: '10'
+            - name: SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK
+              value: '10'
+            - name: SDG_LIST_ENUMERATION_PER_RUNBOOK
+              value: '8'
             - name: S4_ENDPOINT
               value: http://s4:7480
             - name: S4_SECURE
@@ -1455,6 +1493,10 @@ spec:
                   componentInputParameter: evaluate_reused_dataset
                 pipelinechannel--learning_rate:
                   componentInputParameter: learning_rate
+                pipelinechannel--max_seq_len:
+                  componentInputParameter: max_seq_len
+                pipelinechannel--max_tokens_per_gpu:
+                  componentInputParameter: max_tokens_per_gpu
                 pipelinechannel--unfreeze_rank_ratio:
                   componentInputParameter: unfreeze_rank_ratio
                 pipelinechannel--wait_for_teacher_release:
@@ -1491,6 +1533,14 @@ spec:
             defaultValue: '1.0e-4'
             isOptional: true
             parameterType: STRING
+          max_seq_len:
+            defaultValue: 3072.0
+            isOptional: true
+            parameterType: NUMBER_INTEGER
+          max_tokens_per_gpu:
+            defaultValue: 3072.0
+            isOptional: true
+            parameterType: NUMBER_INTEGER
           unfreeze_rank_ratio:
             defaultValue: '0.25'
             isOptional: true

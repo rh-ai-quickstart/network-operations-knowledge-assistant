@@ -136,10 +136,11 @@ class PipelineConfig:
     teacher_context_tokens: int = 0
     teacher_token_budget: int = 0
     compact_teacher: bool = False
-    # Write the QA flow's rows as serving-shaped tool conversations
-    # (SDG_TOOL_CONVERSATIONS env on the job).
+    # Write the QA/key-facts/extractive-summary rows as serving-shaped tool
+    # conversations (SDG_TOOL_CONVERSATIONS env on the job).
     tool_conversations: bool = True
     compact_teacher_options: dict[str, str] = dataclasses.field(default_factory=dict)
+    extended_sdg_options: dict[str, str] = dataclasses.field(default_factory=dict)
     ragas_judge_url: str = ""
     ragas_judge_model: str = ""
     checkpoint_s3_prefix: str = "checkpoints"
@@ -291,6 +292,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         effective_batch_size: int = 32,
         learning_rate: str = "1.0e-4",
         unfreeze_rank_ratio: str = "0.25",
+        max_seq_len: int = 3072,
+        max_tokens_per_gpu: int = 3072,
     ):
         return dsl.ContainerSpec(
             image=images.bootstrap,
@@ -324,6 +327,10 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
                 effective_batch_size,
                 "--learning-rate",
                 learning_rate,
+                "--max-seq-len",
+                max_seq_len,
+                "--max-tokens-per-gpu",
+                max_tokens_per_gpu,
                 "--resources-json",
                 json.dumps(config.trainer_resources or {}),
                 *(
@@ -366,6 +373,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         effective_batch_size,
         learning_rate,
         unfreeze_rank_ratio,
+        max_seq_len,
+        max_tokens_per_gpu,
     ):
         # Stable dev tag is re-pushed on rebuilds; without Always a node
         # that cached the older build runs stale code.
@@ -388,12 +397,16 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
             sdg_task.set_env_variable("SDG_TEACHER_TOKEN_BUDGET", str(config.teacher_token_budget))
         if config.compact_teacher:
             sdg_task.set_env_variable("SDG_COMPACT_TEACHER", "true")
-            for name, value in config.compact_teacher_options.items():
-                sdg_task.set_env_variable(name, value)
+        # Shared teacher request options apply to both compact and extended SDG
+        # classes, matching chart/templates/sdg.yaml.
+        for name, value in config.compact_teacher_options.items():
+            sdg_task.set_env_variable(name, value)
         # Use the same QA tool-conversation setting as the static chart Job.
         sdg_task.set_env_variable(
             "SDG_TOOL_CONVERSATIONS", "true" if config.tool_conversations else "false"
         )
+        for name, value in config.extended_sdg_options.items():
+            sdg_task.set_env_variable(name, value)
         if config.sdg_max_completions:
             sdg_task.set_env_variable(
                 "SDG_MAX_COMPLETIONS_PER_PROMPT", str(config.sdg_max_completions)
@@ -410,6 +423,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
             effective_batch_size=effective_batch_size,
             learning_rate=learning_rate,
             unfreeze_rank_ratio=unfreeze_rank_ratio,
+            max_seq_len=max_seq_len,
+            max_tokens_per_gpu=max_tokens_per_gpu,
         )
         train_task.set_caching_options(False)
         set_image_pull_policy(train_task, "Always")
@@ -432,6 +447,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         effective_batch_size: int = 32,
         learning_rate: str = "1.0e-4",
         unfreeze_rank_ratio: str = "0.25",
+        max_seq_len: int = 3072,
+        max_tokens_per_gpu: int = 3072,
         wait_for_teacher_release: bool = False,
     ):
         teardown = evaluation.down(phase="trainer")
@@ -445,6 +462,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
                 effective_batch_size,
                 learning_rate,
                 unfreeze_rank_ratio,
+                max_seq_len,
+                max_tokens_per_gpu,
             )
             candidate = stage_candidate().after(train_task)
             configure_task(candidate, config.step_timeouts.endpoints, config.executor_tolerations)
@@ -467,6 +486,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         effective_batch_size: int = 32,
         learning_rate: str = "1.0e-4",
         unfreeze_rank_ratio: str = "0.25",
+        max_seq_len: int = 3072,
+        max_tokens_per_gpu: int = 3072,
         evaluate_reused_dataset: bool = False,
         wait_for_teacher_release: bool = False,
         corpus_manifest_uri: str = "",
@@ -490,6 +511,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
                 effective_batch_size,
                 learning_rate,
                 unfreeze_rank_ratio,
+                max_seq_len,
+                max_tokens_per_gpu,
             )
 
             with dsl.If(preflight.outputs["evaluate"] == "true", name="evaluate-and-promote"):

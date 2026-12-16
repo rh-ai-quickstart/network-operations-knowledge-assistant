@@ -511,6 +511,8 @@ def test_pipeline_parameters_include_hyperparameters_and_opt_in_evaluation(compi
         "effective_batch_size",
         "learning_rate",
         "unfreeze_rank_ratio",
+        "max_seq_len",
+        "max_tokens_per_gpu",
         "evaluate_reused_dataset",
         "corpus_manifest_uri",
         "corpus_manifest_sha256",

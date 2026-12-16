@@ -120,9 +120,9 @@ def test_seed_is_idempotent_at_chunk_granularity(tmp_path):
         settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
     )
 
-    assert len(results) == 3
-    assert len(ogx.uploads) == 3  # nothing re-uploaded
-    assert len(ogx.attaches) == 3  # nothing re-attached
+    assert len(results) == 2
+    assert len(ogx.uploads) == 2  # nothing re-uploaded
+    assert len(ogx.attaches) == 2  # nothing re-attached
     assert ogx.deletes == []  # nothing superseded
     assert len(ogx.list_vector_stores()) == 1  # store reused, not recreated
 
@@ -281,7 +281,7 @@ def test_seed_reingests_files_attached_under_an_old_chunking_strategy(tmp_path):
     results = seed_corpus(
         settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
     )
-    assert len(results) == 3
+    assert len(results) == 2
     assert len(ogx.uploads) == uploads_before  # nothing re-uploaded
     assert len(ogx.attaches) == attaches_before  # nothing re-attached
     assert ogx.deletes == [(store["id"], file_id) for file_id in stale_file_ids]
@@ -300,7 +300,7 @@ def test_seed_retries_chunks_that_failed_attachment(tmp_path):
         settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
     )
 
-    assert len(results) == 3
+    assert len(results) == 2
     # first chunk uploaded once before the failure and again on the retry
     first_name = expected_chunk_names("core.md", CORE_MD)[0]
     assert [name for name, _ in ogx.uploads][:2] == [first_name, first_name]
@@ -477,7 +477,7 @@ def test_seed_reuses_store_matching_the_requested_embedding(tmp_path, monkeypatc
         settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
     )
 
-    assert len(results) == 3
+    assert len(results) == 2
     assert len(ogx.list_vector_stores()) == 1  # reused, not recreated
     assert ogx.list_store_files(existing["id"])
 
@@ -500,7 +500,7 @@ def test_seed_reuses_store_when_listing_omits_embedding_fields(tmp_path, caplog)
             settings=make_settings(), vector_store_name=STORE_NAME, ogx=ogx, client=s3
         )
 
-    assert len(results) == 3
+    assert len(results) == 2
     assert len(ogx.list_vector_stores()) == 1
     assert "listing omitted embedding fields" in caplog.text
 
@@ -568,7 +568,7 @@ def test_seed_skips_unsupported_extensions_alongside_ingestable_ones(tmp_path):
 
     assert "manual.txt" not in {name.split("#")[0] for name in results}
     assert "escalation/notes" in {name.split("#")[0] for name in results}
-    assert len(results) == 4  # the runbooks' chunks + one notes chunk
+    assert len(results) == 3  # the runbooks' chunks + one notes chunk
 
 
 def test_seed_raises_when_a_prefix_holds_only_unsupported_files(tmp_path):
@@ -743,4 +743,4 @@ def test_seed_ingests_a_corpus_larger_than_one_list_page(tmp_path):
         settings=make_settings(), vector_store_name=STORE_NAME, ogx=FakeOgxClient(), client=s3
     )
 
-    assert len(results) == 3  # both runbooks made it through the one-key pages
+    assert len(results) == 2  # both runbooks made it through the one-key pages

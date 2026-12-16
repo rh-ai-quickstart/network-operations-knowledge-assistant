@@ -158,7 +158,13 @@ class OgxClient:
             return False
 
     def _request_body(
-        self, messages: list[dict], vector_store_id: str | None, disable_tools: bool = False
+        self,
+        messages: list[dict],
+        vector_store_id: str | None,
+        disable_tools: bool = False,
+        *,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
     ) -> dict:
         body: dict = {
             "model": self._settings.ogx_model,
@@ -169,12 +175,22 @@ class OgxClient:
             # once file-search results inflate the prompt.
             "max_output_tokens": self._settings.ogx_max_output_tokens,
         }
-        if self._settings.ogx_reasoning_effort:
-            body["reasoning"] = {"effort": self._settings.ogx_reasoning_effort}
+        effective_reasoning_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else self._settings.ogx_reasoning_effort
+        )
+        if effective_reasoning_effort:
+            body["reasoning"] = {"effort": effective_reasoning_effort}
         if self._settings.ogx_verbosity:
             body["text"] = {"verbosity": self._settings.ogx_verbosity}
-        if (temperature := getattr(self._settings, "ogx_temperature", None)) is not None:
-            body["temperature"] = temperature
+        effective_temperature = (
+            temperature
+            if temperature is not None
+            else getattr(self._settings, "ogx_temperature", None)
+        )
+        if effective_temperature is not None:
+            body["temperature"] = effective_temperature
         # The tools-disabled degraded retry injects the retrieved passages
         # directly (see chat_service._tools_disabled_retry): without the
         # file_search tool the model cannot re-enter the tool-budget
@@ -211,6 +227,8 @@ class OgxClient:
         *,
         include_eval_evidence: bool = False,
         disable_tools: bool = False,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
     ) -> AsyncGenerator[dict, None]:
         """Yield parsed events from OGX ``/v1/responses``.
 
@@ -227,7 +245,12 @@ class OgxClient:
         try:
             async with aclosing(
                 self._stream_with_store_retry(
-                    messages, vector_store_id, include_eval_evidence, disable_tools
+                    messages,
+                    vector_store_id,
+                    include_eval_evidence,
+                    disable_tools,
+                    reasoning_effort=reasoning_effort,
+                    temperature=temperature,
                 )
             ) as events:
                 async for event in events:
@@ -243,13 +266,22 @@ class OgxClient:
         vector_store_id: str | None,
         include_eval_evidence: bool,
         disable_tools: bool,
+        *,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
     ) -> AsyncGenerator[dict, None]:
         can_retry = bool(vector_store_id and not self._settings.ogx_vector_store_id)
         while True:
             async with self._client.stream(
                 "POST",
                 self._responses_url(),
-                json=self._request_body(messages, vector_store_id, disable_tools),
+                json=self._request_body(
+                    messages,
+                    vector_store_id,
+                    disable_tools,
+                    reasoning_effort=reasoning_effort,
+                    temperature=temperature,
+                ),
                 headers=self._headers(),
             ) as response:
                 if response.status_code != httpx.codes.NOT_FOUND or not can_retry:

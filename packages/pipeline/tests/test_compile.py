@@ -52,6 +52,8 @@ def minimal_values(**overrides) -> dict:
             "effectiveBatchSize": 32,
             "learningRate": "1.0e-4",
             "unfreezeRankRatio": "0.25",
+            "maxSeqLen": 3072,
+            "maxTokensPerGpu": 3072,
             "resources": {"limits": {"nvidia.com/gpu": "1"}},
         },
         "sdg": {
@@ -454,6 +456,8 @@ def test_pipeline_parameters_come_from_osft_values():
         "effective_batch_size": 32,
         "learning_rate": "1.0e-4",
         "unfreeze_rank_ratio": "0.25",
+        "max_seq_len": 3072,
+        "max_tokens_per_gpu": 3072,
     }
 
 
@@ -747,3 +751,28 @@ def test_candidate_gate_binds_every_executor_input(values, tmp_path, mode, mlflo
         assert "--require-corpus-manifest" in resolver
         assert "--base-cache-key" in base_evaluator
         assert publisher.count("--evidence-json") == 3
+
+
+def test_compile_pipeline_plumbs_extended_sdg_knobs(values, tmp_path: Path):
+    """All extended SDG class counts and shared teacher request options from
+    chart/values.yaml must reach the KFP sdg step container env even when
+    compactTeacher is disabled."""
+    values["sdg"]["compactTeacherReasoningEffort"] = "low"
+    output = tmp_path / "train.yaml"
+    compile_pipeline(config_from_values(values), values, output=output, train=True)
+
+    _, version = yaml.safe_load_all(output.read_text(encoding="utf-8"))
+    sdg_container = version["spec"]["pipelineSpec"]["deploymentSpec"]["executors"]["exec-sdg"][
+        "container"
+    ]
+    env = {entry["name"]: entry.get("value", "") for entry in sdg_container.get("env", [])}
+    assert env["SDG_TOOL_CONVERSATIONS"] == "true"
+    assert env["SDG_COMPACT_MAX_COMPLETION_TOKENS"] == "4096"
+    assert env["SDG_COMPACT_REASONING_EFFORT"] == "low"
+    assert env["SDG_COMPACT_RESPONSE_FORMAT"] == "json_schema"
+    assert env["SDG_MULTI_INCIDENT_PAIRS"] == "15"
+    assert env["SDG_MULTI_INCIDENT_PER_PAIR"] == "6"
+    assert env["SDG_NOT_COVERED_PER_RUNBOOK"] == "12"
+    assert env["SDG_DISTRACTOR_NEGATIVES_PER_RUNBOOK"] == "10"
+    assert env["SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK"] == "10"
+    assert env["SDG_LIST_ENUMERATION_PER_RUNBOOK"] == "8"
