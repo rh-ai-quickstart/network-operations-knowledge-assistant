@@ -1,6 +1,7 @@
 """Capability checks and serving probes shared by preflight and reconciliation."""
 
 import json
+import time
 from collections import Counter
 from urllib.error import HTTPError, URLError
 
@@ -463,10 +464,26 @@ def _route_host(cluster: Cluster, name: str) -> str:
     return ""
 
 
+def _probe_until_serving(url: str, path: str, seconds: int = 120) -> None:
+    """Route probes can 503 for seconds after the pods report ready — the
+    router, nginx and oauth-proxy chain warms up behind pod readiness.
+    Retry 5xx briefly instead of failing the deploy into its hold path."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            request(url + path)
+            return
+        except HTTPError as error:
+            if 500 <= error.code < 600 and time.monotonic() < deadline:
+                time.sleep(5)
+                continue
+            raise
+
+
 def _test_chat(cluster: Cluster, url: str, values: dict) -> None:
-    request(url + "/")
-    request(url + "/health")
-    request(url + "/ready")
+    _probe_until_serving(url, "/")
+    _probe_until_serving(url, "/health")
+    _probe_until_serving(url, "/ready")
     message = "A cell site reports SITE_DOWN. What is the first triage step?"
     if values.get("auth", {}).get("enabled"):
         _require_rejected_chat(url)
