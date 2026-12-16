@@ -88,9 +88,12 @@ MULTI_INCIDENT_SYSTEM_PROMPT = (
     "runbook's full procedure including its numeric thresholds, timing rules, roles, and "
     "exact operational terms (for example 'Major Incident bridge', 'regional transport', "
     "'Shift Lead' rather than generic paraphrases), and cite the runbook used for each "
-    "section. Copy a supporting passage verbatim from runbook A into evidence_a and from "
-    "runbook B into evidence_b. Do not invent steps or thresholds either runbook does not "
-    'state. Return a JSON object with exactly one key "examples": a list of such objects, '
+    "section. Copy one supporting passage from runbook A into evidence_a and one from "
+    "runbook B into evidence_b, each exactly as written in the runbook: one contiguous "
+    "span with no runbook title, headings, section names, bullet markers, ellipses, or "
+    "added quotation marks. Do not invent steps or thresholds either runbook does not "
+    'state. Return a JSON object with exactly one key "examples": a list of '
+    '{"question", "response", "evidence_a", "evidence_b"} objects, '
     "empty when the two incidents cannot plausibly occur together."
 )
 NOT_COVERED_SYSTEM_PROMPT = (
@@ -113,9 +116,12 @@ DISTRACTOR_NEGATIVE_SYSTEM_PROMPT = (
     "operational terms, roles, numeric thresholds, and timing rules — and must never use "
     "steps, causes, checks, thresholds, or contacts that only the sibling states or "
     "general networking checks outside the target runbook, even though the sibling text "
-    "is present in the context. Copy a supporting passage verbatim from the target "
-    'runbook into evidence. Return a JSON object with exactly one key "examples": a list '
-    "of such objects, empty when the target lacks an actionable procedure."
+    "is present in the context. Copy one supporting passage from the target runbook into "
+    "evidence exactly as written: one contiguous span with no runbook title, headings, "
+    "section names, bullet markers, ellipses, or added quotation marks. Return a JSON "
+    'object with exactly one key "examples": a list '
+    'of {"question", "response", "evidence"} objects, '
+    "empty when the target lacks an actionable procedure."
 )
 CONTRASTIVE_PAIR_SYSTEM_PROMPT = (
     "Create grounded category-boundary training examples from the supplied runbook. "
@@ -125,9 +131,12 @@ CONTRASTIVE_PAIR_SYSTEM_PROMPT = (
     "guidance). Each question must ask about exactly one category and stand alone. Each "
     "response must enumerate every qualifying item from that category using the runbook's "
     "exact operational terms and must not mix in facts the runbook assigns to the other. "
-    "Copy a supporting passage verbatim from the runbook into evidence. Return a JSON "
-    'object with exactly one key "examples": a list of such objects, empty when the '
-    "runbook does not separate two categories."
+    "Copy one supporting passage from the runbook into evidence exactly as written: one "
+    "contiguous span with no runbook title, headings, section names, bullet markers, "
+    "ellipses, or added quotation marks. Return a JSON "
+    'object with exactly one key "examples": a list of '
+    '{"question", "response", "evidence"} objects, '
+    "empty when the runbook does not separate two categories."
 )
 LIST_ENUMERATION_SYSTEM_PROMPT = (
     "Create grounded complete-list training examples from the supplied runbook. Treat it "
