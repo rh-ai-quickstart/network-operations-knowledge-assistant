@@ -382,10 +382,10 @@ def test_extended_class_counts_default_to_the_documented_values(monkeypatch):
         sdg_extended._class_count(NOT_COVERED_PER_RUNBOOK_ENV, DEFAULT_NOT_COVERED_PER_RUNBOOK) == 2
     )
     assert (
-        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 1
+        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 2
     )
     assert (
-        sdg_extended._class_count(CONTRASTIVE_PER_RUNBOOK_ENV, DEFAULT_CONTRASTIVE_PER_RUNBOOK) == 1
+        sdg_extended._class_count(CONTRASTIVE_PER_RUNBOOK_ENV, DEFAULT_CONTRASTIVE_PER_RUNBOOK) == 2
     )
 
 
