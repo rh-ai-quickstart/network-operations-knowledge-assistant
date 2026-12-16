@@ -986,7 +986,15 @@ class Orchestrator:
             else:
                 self._apply_phase(held)
             if previous:
-                self._restore(previous, state.values.get("verified_checkpoint", ""))
+                # verified_checkpoint is empty when its S4 copy was dropped,
+                # but the rolled-back release still serves that checkpoint:
+                # fall back to the report record or wait_predictor probes a
+                # base-model ISVC name that never exists and spins to timeout.
+                self._restore(
+                    previous,
+                    state.values.get("verified_checkpoint")
+                    or state.values.get("report_checkpoint", ""),
+                )
             raise
         state.save(
             verified_checkpoint=checkpoint,
