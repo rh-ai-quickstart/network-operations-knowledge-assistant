@@ -52,6 +52,8 @@ def minimal_values(**overrides) -> dict:
             "effectiveBatchSize": 32,
             "learningRate": "1.0e-4",
             "unfreezeRankRatio": "0.25",
+            "maxSeqLen": 3072,
+            "maxTokensPerGpu": 3072,
             "resources": {"limits": {"nvidia.com/gpu": "1"}},
         },
         "sdg": {
@@ -454,6 +456,8 @@ def test_pipeline_parameters_come_from_osft_values():
         "effective_batch_size": 32,
         "learning_rate": "1.0e-4",
         "unfreeze_rank_ratio": "0.25",
+        "max_seq_len": 3072,
+        "max_tokens_per_gpu": 3072,
     }
 
 

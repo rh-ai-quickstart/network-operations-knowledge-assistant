@@ -54,6 +54,8 @@ def build_trainjob_manifest(
     epochs: int,
     effective_batch_size: int,
     learning_rate: str,
+    max_seq_len: int | None = None,
+    max_tokens_per_gpu: int | None = None,
     resume_from_checkpoint: str = "",
     resources: dict | None = None,
     base_revision: str = "",
@@ -87,6 +89,9 @@ def build_trainjob_manifest(
                     f"--epochs={epochs}",
                     f"--effective-batch-size={effective_batch_size}",
                     f"--learning-rate={learning_rate}",
+                    # Omitted flags fall back to the trainer's built-in limit.
+                    *([f"--max-seq-len={max_seq_len}"] if max_seq_len else []),
+                    *([f"--max-tokens-per-gpu={max_tokens_per_gpu}"] if max_tokens_per_gpu else []),
                     f"--resume-from-checkpoint={resume_from_checkpoint}",
                     # Without this flag an unset S4 env would exit 0 with
                     # the checkpoint lost to the emptyDir pod.
@@ -233,6 +238,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--effective-batch-size", type=int, default=32)
     parser.add_argument("--learning-rate", default="1.0e-4")
     parser.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=None,
+        help="sample encoding limit (omit for the trainer's built-in default)",
+    )
+    parser.add_argument(
+        "--max-tokens-per-gpu",
+        type=int,
+        default=None,
+        help="packed forward budget per GPU (omit for the trainer's built-in default)",
+    )
+    parser.add_argument(
         "--resume-from-checkpoint",
         default="",
         help="s3:// URI of a previously uploaded checkpoint to continue from",
@@ -273,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
             epochs=args.epochs,
             effective_batch_size=args.effective_batch_size,
             learning_rate=args.learning_rate,
+            max_seq_len=args.max_seq_len,
+            max_tokens_per_gpu=args.max_tokens_per_gpu,
             resume_from_checkpoint=args.resume_from_checkpoint,
             resources=resources,
             base_revision=args.base_revision,

@@ -586,6 +586,10 @@ spec:
                     componentInputParameter: pipelinechannel--epochs
                   learning_rate:
                     componentInputParameter: pipelinechannel--learning_rate
+                  max_seq_len:
+                    componentInputParameter: pipelinechannel--max_seq_len
+                  max_tokens_per_gpu:
+                    componentInputParameter: pipelinechannel--max_tokens_per_gpu
                   training_key:
                     taskOutputParameter:
                       outputParameterKey: training_key
@@ -624,6 +628,10 @@ spec:
               parameterType: BOOLEAN
             pipelinechannel--learning_rate:
               parameterType: STRING
+            pipelinechannel--max_seq_len:
+              parameterType: NUMBER_INTEGER
+            pipelinechannel--max_tokens_per_gpu:
+              parameterType: NUMBER_INTEGER
             pipelinechannel--unfreeze_rank_ratio:
               parameterType: STRING
             pipelinechannel--wait_for_teacher_release:
@@ -644,6 +652,14 @@ spec:
               defaultValue: '1.0e-4'
               isOptional: true
               parameterType: STRING
+            max_seq_len:
+              defaultValue: 3072.0
+              isOptional: true
+              parameterType: NUMBER_INTEGER
+            max_tokens_per_gpu:
+              defaultValue: 3072.0
+              isOptional: true
+              parameterType: NUMBER_INTEGER
             training_key:
               parameterType: STRING
             unfreeze_rank_ratio:
@@ -1099,6 +1115,10 @@ spec:
             - '{{$.inputs.parameters[''effective_batch_size'']}}'
             - --learning-rate
             - '{{$.inputs.parameters[''learning_rate'']}}'
+            - --max-seq-len
+            - '{{$.inputs.parameters[''max_seq_len'']}}'
+            - --max-tokens-per-gpu
+            - '{{$.inputs.parameters[''max_tokens_per_gpu'']}}'
             - --resources-json
             - '{"requests": {"cpu": "7", "memory": "80Gi", "nvidia.com/gpu": "1"},
               "limits": {"cpu": "8", "memory": "80Gi", "nvidia.com/gpu": "1"}}'
@@ -1473,6 +1493,10 @@ spec:
                   componentInputParameter: evaluate_reused_dataset
                 pipelinechannel--learning_rate:
                   componentInputParameter: learning_rate
+                pipelinechannel--max_seq_len:
+                  componentInputParameter: max_seq_len
+                pipelinechannel--max_tokens_per_gpu:
+                  componentInputParameter: max_tokens_per_gpu
                 pipelinechannel--unfreeze_rank_ratio:
                   componentInputParameter: unfreeze_rank_ratio
                 pipelinechannel--wait_for_teacher_release:
@@ -1509,6 +1533,14 @@ spec:
             defaultValue: '1.0e-4'
             isOptional: true
             parameterType: STRING
+          max_seq_len:
+            defaultValue: 3072.0
+            isOptional: true
+            parameterType: NUMBER_INTEGER
+          max_tokens_per_gpu:
+            defaultValue: 3072.0
+            isOptional: true
+            parameterType: NUMBER_INTEGER
           unfreeze_rank_ratio:
             defaultValue: '0.25'
             isOptional: true

@@ -292,6 +292,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         effective_batch_size: int = 32,
         learning_rate: str = "1.0e-4",
         unfreeze_rank_ratio: str = "0.25",
+        max_seq_len: int = 3072,
+        max_tokens_per_gpu: int = 3072,
     ):
         return dsl.ContainerSpec(
             image=images.bootstrap,
@@ -325,6 +327,10 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
                 effective_batch_size,
                 "--learning-rate",
                 learning_rate,
+                "--max-seq-len",
+                max_seq_len,
+                "--max-tokens-per-gpu",
+                max_tokens_per_gpu,
                 "--resources-json",
                 json.dumps(config.trainer_resources or {}),
                 *(
@@ -367,6 +373,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         effective_batch_size,
         learning_rate,
         unfreeze_rank_ratio,
+        max_seq_len,
+        max_tokens_per_gpu,
     ):
         # Stable dev tag is re-pushed on rebuilds; without Always a node
         # that cached the older build runs stale code.
@@ -415,6 +423,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
             effective_batch_size=effective_batch_size,
             learning_rate=learning_rate,
             unfreeze_rank_ratio=unfreeze_rank_ratio,
+            max_seq_len=max_seq_len,
+            max_tokens_per_gpu=max_tokens_per_gpu,
         )
         train_task.set_caching_options(False)
         set_image_pull_policy(train_task, "Always")
@@ -437,6 +447,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         effective_batch_size: int = 32,
         learning_rate: str = "1.0e-4",
         unfreeze_rank_ratio: str = "0.25",
+        max_seq_len: int = 3072,
+        max_tokens_per_gpu: int = 3072,
         wait_for_teacher_release: bool = False,
     ):
         teardown = evaluation.down(phase="trainer")
@@ -450,6 +462,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
                 effective_batch_size,
                 learning_rate,
                 unfreeze_rank_ratio,
+                max_seq_len,
+                max_tokens_per_gpu,
             )
             candidate = stage_candidate().after(train_task)
             configure_task(candidate, config.step_timeouts.endpoints, config.executor_tolerations)
@@ -472,6 +486,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
         effective_batch_size: int = 32,
         learning_rate: str = "1.0e-4",
         unfreeze_rank_ratio: str = "0.25",
+        max_seq_len: int = 3072,
+        max_tokens_per_gpu: int = 3072,
         evaluate_reused_dataset: bool = False,
         wait_for_teacher_release: bool = False,
         corpus_manifest_uri: str = "",
@@ -495,6 +511,8 @@ def build_fine_tuning_pipeline(config: PipelineConfig, *, train_only: bool = Fal
                 effective_batch_size,
                 learning_rate,
                 unfreeze_rank_ratio,
+                max_seq_len,
+                max_tokens_per_gpu,
             )
 
             with dsl.If(preflight.outputs["evaluate"] == "true", name="evaluate-and-promote"):

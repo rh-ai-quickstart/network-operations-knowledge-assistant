@@ -517,6 +517,8 @@ def pipeline_parameters(values: dict) -> dict:
         "effective_batch_size": osft["effectiveBatchSize"],
         "learning_rate": osft["learningRate"],
         "unfreeze_rank_ratio": osft["unfreezeRankRatio"],
+        "max_seq_len": osft["maxSeqLen"],
+        "max_tokens_per_gpu": osft["maxTokensPerGpu"],
     }
 
 
