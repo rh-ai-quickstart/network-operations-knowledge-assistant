@@ -84,12 +84,25 @@ def parse_examples(body: str, document: str) -> dict[str, list[dict]]:
     return generated
 
 
-def _response_format() -> dict:
+def _response_format_for(schema: dict, name: str) -> dict:
+    """A strict json_schema response format, or the json_object fallback.
+
+    Shared by every SDG class this package generates (compact + the
+    extended classes): the RESPONSE_FORMAT_ENV knob exists for teachers
+    whose json_schema support is broken, and it must apply uniformly.
+    """
     format_type = os.environ.get(RESPONSE_FORMAT_ENV, "json_schema")
     if format_type == "json_object":
         return {"type": "json_object"}
     if format_type != "json_schema":
         raise SdgError(f"{RESPONSE_FORMAT_ENV} must be json_schema or json_object")
+    return {
+        "type": "json_schema",
+        "json_schema": {"name": name, "strict": True, "schema": schema},
+    }
+
+
+def _response_format() -> dict:
     fields = ("question", "response", "evidence")
     example = {
         "type": "object",
@@ -103,13 +116,16 @@ def _response_format() -> dict:
         "required": list(EXAMPLE_TYPES),
         "additionalProperties": False,
     }
-    return {
-        "type": "json_schema",
-        "json_schema": {"name": "sdg_examples", "strict": True, "schema": schema},
-    }
+    return _response_format_for(schema, "sdg_examples")
 
 
-def _request_options(teacher) -> dict:
+def _base_request_options(teacher) -> dict:
+    """The teacher request settings every SDG class shares (no response_format).
+
+    The completion-token and reasoning-effort knobs are the compact
+    teacher's (SDG_COMPACT_*): one teacher serves all SDG classes, so
+    its request shape is configured once.
+    """
     model = _litellm_model_string()
     max_tokens = int(os.environ.get(COMPLETION_TOKENS_ENV, COMPLETION_TOKENS))
     if max_tokens < 1:
@@ -120,7 +136,6 @@ def _request_options(teacher) -> dict:
         "api_key": os.environ.get(TEACHER_API_KEY_ENV) or DEFAULT_TEACHER_API_KEY,
         "timeout": int(os.environ.get(LITELLM_TIMEOUT_ENV, DEFAULT_LITELLM_TIMEOUT)),
         "max_tokens": max_tokens,
-        "response_format": _response_format(),
     }
     effort = os.environ.get(REASONING_EFFORT_ENV) or ("low" if "gpt-oss-" in model else "")
     if effort:
@@ -128,26 +143,34 @@ def _request_options(teacher) -> dict:
     return options
 
 
-def _checkpoint_key(messages: list[dict], options: dict, budget: TeacherBudget) -> str:
+def _request_options(teacher) -> dict:
+    return {**_base_request_options(teacher), "response_format": _response_format()}
+
+
+def _checkpoint_key(
+    messages: list[dict], options: dict, budget: TeacherBudget, prefix: str = CHECKPOINT_PREFIX
+) -> str:
     identity = {
         name: value for name, value in options.items() if name not in {"api_key", "timeout"}
     }
     identity.update(messages=messages, context_tokens=budget.context_tokens)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    return f"{CHECKPOINT_PREFIX}/{digest}.json"
+    return f"{prefix}/{digest}.json"
 
 
-def _check_budget(pending: list[list[dict]], options: dict, budget: TeacherBudget) -> None:
+def _check_budget(
+    pending: list[list[dict]], options: dict, budget: TeacherBudget, *, label: str = "compact SDG"
+) -> None:
     preview = replace(budget, total_tokens=0)
     for messages in pending:
-        preview.reserve(messages, options, "compact teacher preflight")
+        preview.reserve(messages, options, f"{label} preflight")
     if budget.total_tokens and preview.used_tokens > budget.total_tokens:
         raise SdgError(
-            f"compact SDG needs up to {preview.used_tokens} tokens for {len(pending)} uncached "
+            f"{label} needs up to {preview.used_tokens} tokens for {len(pending)} uncached "
             f"chunks; configured budget is {budget.total_tokens}. No teacher requests were sent."
         )
     logger.info(
-        "Compact SDG plans %d teacher calls, up to %d tokens", len(pending), preview.used_tokens
+        "%s plans %d teacher calls, up to %d tokens", label, len(pending), preview.used_tokens
     )
 
 

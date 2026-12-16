@@ -233,8 +233,8 @@ def test_run_sdg_refuses_to_overwrite_when_every_flow_generates_zero_rows(monkey
 
 def test_run_sdg_refuses_to_overwrite_when_one_flow_generates_zero_rows(monkeypatch):
     """A single empty flow must fail the run, not silently truncate the
-    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     training set by overwriting the previous output with the remainder."""
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     client = make_client(SEED_ROWS)
     client._put(
         BUCKET,
@@ -259,11 +259,11 @@ def test_run_sdg_refuses_to_overwrite_when_one_flow_generates_zero_rows(monkeypa
 
 def test_run_sdg_refuses_to_overwrite_when_rows_have_empty_completions(monkeypatch):
     """The zero-row guard is not enough: sdg_hub 0.9.3's response
-    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     extractor downgrades a None teacher response to "" with only a
     warning, so a flow can return non-empty rows whose generated columns
     are blank. Those must fail the run, not train the OSFT step on empty
     strings."""
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     client = make_client(SEED_ROWS)
     client._put(
         BUCKET,
@@ -294,11 +294,11 @@ def test_run_sdg_refuses_to_overwrite_when_rows_have_empty_completions(monkeypat
 
 def test_run_sdg_refuses_to_overwrite_when_a_flow_keeps_too_few_seed_rows(monkeypatch):
     """sdg_hub 0.9.3's TagParserBlock returns [] for an unparseable teacher
-    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     completion and every knowledge-infusion flow ends with a faithfulness
     filter, so a garbage teacher yields shrunken-but-valid rows that pass
     the zero-row and blank-column guards. A flow below the seed-row floor
     must fail the run instead of training on a sliver of the corpus."""
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     seed_rows = SEED_ROWS * 5  # 10 rows -> floor max(1, 10 * 0.25) = 2
     client = make_client(seed_rows)
     client._put(
@@ -326,9 +326,9 @@ def test_run_sdg_refuses_to_overwrite_when_a_flow_keeps_too_few_seed_rows(monkey
 
 def test_run_sdg_allows_a_flow_that_legitimately_filters_rows(monkeypatch):
     """The floor is a fraction, not equality: the flows' faithfulness
-    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     filter legitimately drops rows, so a flow keeping a healthy share of
     the seed rows must pass — a strict >= would fail every real run."""
+    monkeypatch.delenv("TEACHER_MODEL", raising=False)
     seed_rows = SEED_ROWS * 5  # 10 rows -> floor 2; 5 kept is above it
     client = make_client(seed_rows)
 

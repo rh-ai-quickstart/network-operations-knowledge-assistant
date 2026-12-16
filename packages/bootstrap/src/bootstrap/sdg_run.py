@@ -74,6 +74,11 @@ FLOW_NAMES = (
 # prompt + user question + file_search call + result + grounded answer)
 # is the root-cause fix.
 TOOL_CONVERSATION_FLOWS = ("knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",)
+# The APPENG-7322 example classes (bootstrap.sdg_extended): multi-incident
+# pairs and not-covered refusals. Added to the flow output, converted to
+# tool conversations with it, and exempt from the seed-row floors (their
+# row counts are configured per class, not derived from the seed count).
+EXTENDED_CLASSES = ("multi_incident", "not_covered")
 TOOL_CONVERSATION_ENV = "SDG_TOOL_CONVERSATIONS"
 FILE_SEARCH_TOOL_NAME = "file_search"
 # Mirrors ogx-core's tool_executor._wrap_untrusted_tool_output: serving
@@ -188,7 +193,10 @@ def run_sdg(
     health probe, and its response is checked against TEACHER_MODEL; its
     ``base_url`` is the endpoint the flows' LLM blocks generate against);
     ``run_flows(seed_rows, teacher)`` maps flow name to its generated rows.
-    Both default to the sdg_hub/openai implementations.
+    Both default to the sdg_hub/openai implementations. On top of the flow
+    output, the extended example classes (multi-incident, not-covered —
+    bootstrap.sdg_extended, env-count-gated) are generated and mixed in
+    under their class names.
     """
     settings = settings or S4Settings.from_env()
     client = client or s4_client(settings)
@@ -201,10 +209,17 @@ def run_sdg(
         if run_flows is not None
         else _generate_training_rows(client, settings.bucket, seed_rows, teacher)
     )
+    generated.update(_extended_class_rows(client, settings.bucket, seed_rows, teacher))
 
     counts = {flow_name: len(flow_rows) for flow_name, flow_rows in generated.items()}
     seed_count = len(seed_rows)
     for flow_name, count in counts.items():
+        if flow_name in EXTENDED_CLASSES:
+            # Configured per class, not seed-derived: the seed-row ratio
+            # log line (and floors below) do not apply.
+            if count == 0:
+                logger.warning("%s: teacher produced no usable examples", flow_name)
+            continue
         logger.info(
             "%s: %d of %d seed rows kept (%.0f%%)",
             flow_name,
@@ -212,7 +227,11 @@ def run_sdg(
             seed_count,
             100.0 * count / seed_count,
         )
-    empty_flows = [flow_name for flow_name, count in counts.items() if count == 0]
+    empty_flows = [
+        flow_name
+        for flow_name, count in counts.items()
+        if count == 0 and flow_name not in EXTENDED_CLASSES
+    ]
     if empty_flows:
         raise SdgError(
             f"refusing to overwrite s3://{settings.bucket}/{output_key} "
@@ -222,7 +241,7 @@ def run_sdg(
     thin_flows = [
         f"{flow_name} ({count} of {seed_count} seed rows)"
         for flow_name, count in counts.items()
-        if count < minimum_rows
+        if count < minimum_rows and flow_name not in EXTENDED_CLASSES
     ]
     if thin_flows:
         raise SdgError(
@@ -325,6 +344,29 @@ def _generate_training_rows(client, bucket: str, seed_rows: list[dict], teacher)
 
         return generate_compact(client, bucket, seed_rows, teacher)
     return _generate_batches(client, bucket, seed_rows, teacher)
+
+
+def _extended_class_rows(
+    client, bucket: str, seed_rows: list[dict], teacher
+) -> dict[str, list[dict]]:
+    """The APPENG-7322 example classes (bootstrap.sdg_extended), keyed by
+    class name so they mix into the flow output.
+
+    Each generator returns None when its class is disabled — a disabled
+    class must be absent entirely, not present with zero rows (the
+    zero-row guard protects the seed-derived flows only)."""
+    from bootstrap import sdg_extended
+
+    rows: dict[str, list[dict]] = {}
+    generators = (
+        ("multi_incident", sdg_extended.generate_multi_incident),
+        ("not_covered", sdg_extended.generate_not_covered),
+    )
+    for class_name, generate in generators:
+        generated = generate(client, bucket, seed_rows, teacher)
+        if generated is not None:
+            rows[class_name] = generated
+    return rows
 
 
 def _generate_batches(client, bucket: str, seed_rows: list[dict], teacher) -> dict:
@@ -499,12 +541,16 @@ def _to_tool_conversation_row(row: dict, system_prompt: str) -> dict:
 def _training_row(row: dict, flow_name: str, system_prompt: str) -> dict:
     """One flow row in its training shape.
 
-    QA-flow rows become tool conversations when the knob is on and the
-    row carries a usable document; everything else (and QA rows without
-    a document) stays the single-turn pair. Falls back loudly-counted,
-    never silently: the run log records the mix.
+    QA-flow rows and the extended classes (multi-incident, not-covered)
+    become tool conversations when the knob is on and the row carries a
+    usable document; everything else (and rows without a document) stays
+    the single-turn pair. Falls back loudly-counted, never silently: the
+    run log records the mix.
     """
-    if flow_name in TOOL_CONVERSATION_FLOWS and _tool_conversations_enabled():
+    is_tool_conversation_source = flow_name in TOOL_CONVERSATION_FLOWS or flow_name in (
+        EXTENDED_CLASSES
+    )
+    if is_tool_conversation_source and _tool_conversations_enabled():
         document = row.get("document")
         if isinstance(document, str) and document.strip():
             return _to_tool_conversation_row(row, system_prompt)

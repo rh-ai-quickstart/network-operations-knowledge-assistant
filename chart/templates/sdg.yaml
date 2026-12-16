@@ -62,6 +62,12 @@ spec:
               value: {{ .Values.sdg.compactTeacherResponseFormat | quote }}
             - name: SDG_COMPACT_INSTRUCTIONS
               value: {{ .Values.sdg.compactTeacherInstructions | quote }}
+            - name: SDG_MULTI_INCIDENT_PAIRS
+              value: {{ .Values.sdg.multiIncidentPairs | quote }}
+            - name: SDG_MULTI_INCIDENT_PER_PAIR
+              value: {{ .Values.sdg.multiIncidentPerPair | quote }}
+            - name: SDG_NOT_COVERED_PER_RUNBOOK
+              value: {{ .Values.sdg.notCoveredPerRunbook | quote }}
             - name: SDG_WAIT_SECONDS
               value: {{ .Values.sdg.waitSeconds | quote }}
             # Arbitrary UIDs (restricted-v2 / non-root image user): $HOME
