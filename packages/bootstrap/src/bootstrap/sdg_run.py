@@ -74,11 +74,13 @@ FLOW_NAMES = (
 # prompt + user question + file_search call + result + grounded answer)
 # is the root-cause fix.
 TOOL_CONVERSATION_FLOWS = ("knowledge_infusion/enhanced_multi_summary_qa/doc_direct_qa",)
-# The APPENG-7322 example classes (bootstrap.sdg_extended): multi-incident
-# pairs and not-covered refusals. Added to the flow output, converted to
-# tool conversations with it, and exempt from the seed-row floors (their
-# row counts are configured per class, not derived from the seed count).
-EXTENDED_CLASSES = ("multi_incident", "not_covered")
+# The extended example classes (bootstrap.sdg_extended): multi-incident
+# pairs, not-covered refusals, distractor negatives (sibling runbook in
+# the context, never in the answer), and category-boundary contrastive
+# pairs. Added to the flow output, converted to tool conversations with
+# it, and exempt from the seed-row floors (their row counts are
+# configured per class, not derived from the seed count).
+EXTENDED_CLASSES = ("multi_incident", "not_covered", "distractor_negative", "contrastive_pair")
 TOOL_CONVERSATION_ENV = "SDG_TOOL_CONVERSATIONS"
 FILE_SEARCH_TOOL_NAME = "file_search"
 # Mirrors ogx-core's tool_executor._wrap_untrusted_tool_output: serving
@@ -349,7 +351,7 @@ def _generate_training_rows(client, bucket: str, seed_rows: list[dict], teacher)
 def _extended_class_rows(
     client, bucket: str, seed_rows: list[dict], teacher
 ) -> dict[str, list[dict]]:
-    """The APPENG-7322 example classes (bootstrap.sdg_extended), keyed by
+    """The extended example classes (bootstrap.sdg_extended), keyed by
     class name so they mix into the flow output.
 
     Each generator returns None when its class is disabled — a disabled
@@ -361,6 +363,8 @@ def _extended_class_rows(
     generators = (
         ("multi_incident", sdg_extended.generate_multi_incident),
         ("not_covered", sdg_extended.generate_not_covered),
+        ("distractor_negative", sdg_extended.generate_distractor_negatives),
+        ("contrastive_pair", sdg_extended.generate_contrastive_pairs),
     )
     for class_name, generate in generators:
         generated = generate(client, bucket, seed_rows, teacher)
@@ -541,11 +545,10 @@ def _to_tool_conversation_row(row: dict, system_prompt: str) -> dict:
 def _training_row(row: dict, flow_name: str, system_prompt: str) -> dict:
     """One flow row in its training shape.
 
-    QA-flow rows and the extended classes (multi-incident, not-covered)
-    become tool conversations when the knob is on and the row carries a
-    usable document; everything else (and rows without a document) stays
-    the single-turn pair. Falls back loudly-counted, never silently: the
-    run log records the mix.
+    QA-flow rows and the extended classes become tool conversations when
+    the knob is on and the row carries a usable document; everything
+    else (and rows without a document) stays the single-turn pair. Falls
+    back loudly-counted, never silently: the run log records the mix.
     """
     is_tool_conversation_source = flow_name in TOOL_CONVERSATION_FLOWS or flow_name in (
         EXTENDED_CLASSES

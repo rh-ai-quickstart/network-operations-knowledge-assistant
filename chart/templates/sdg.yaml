@@ -68,6 +68,10 @@ spec:
               value: {{ .Values.sdg.multiIncidentPerPair | quote }}
             - name: SDG_NOT_COVERED_PER_RUNBOOK
               value: {{ .Values.sdg.notCoveredPerRunbook | quote }}
+            - name: SDG_DISTRACTOR_NEGATIVES_PER_RUNBOOK
+              value: {{ .Values.sdg.distractorNegativesPerRunbook | quote }}
+            - name: SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK
+              value: {{ .Values.sdg.contrastivePairsPerRunbook | quote }}
             - name: SDG_WAIT_SECONDS
               value: {{ .Values.sdg.waitSeconds | quote }}
             # Arbitrary UIDs (restricted-v2 / non-root image user): $HOME

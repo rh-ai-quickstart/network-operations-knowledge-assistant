@@ -262,13 +262,17 @@ sdg:
   compactTeacherResponseFormat: json_schema
   # -- Additional instructions. The output schema and evidence rules still apply.
   compactTeacherInstructions: ""
-  # -- Extended example classes added to the flow output (APPENG-7322):
-  # cross-runbook multi-incident pairs (answered one section per incident)
-  # and not-covered refusals for plausible-but-absent procedures. Zero
-  # disables a class.
+  # -- Extended example classes added to the flow output:
+  # cross-runbook multi-incident pairs (answered one section per
+  # incident), not-covered refusals for plausible-but-absent procedures,
+  # distractor negatives (sibling runbook in the context, never in the
+  # answer), and category-boundary contrastive pairs (e.g. opening
+  # criteria vs chase triggers). Zero disables a class.
   multiIncidentPairs: 4
   multiIncidentPerPair: 1
   notCoveredPerRunbook: 2
+  distractorNegativesPerRunbook: 1
+  contrastivePairsPerRunbook: 1
   # -- How long the job waits for the teacher to pass /models (the teacher
   # downloads weights first); matches the teacher's 60-min startupProbe.
   waitSeconds: "3600"

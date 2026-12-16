@@ -1,4 +1,5 @@
-"""Extended SDG example classes (APPENG-7322): multi-incident and not-covered.
+"""Extended SDG example classes: multi-incident, not-covered,
+distractor-negative, contrastive-pair.
 
 The teacher is doubled (a canned litellm completion, the same trick
 test_sdg_compact uses); S3 is the FakeS3Client. The run_sdg integration
@@ -15,16 +16,24 @@ pytest.importorskip("sdg_hub")
 
 from bootstrap import sdg_extended
 from bootstrap.sdg_extended import (
+    CONTRASTIVE_PER_RUNBOOK_ENV,
+    DEFAULT_CONTRASTIVE_PER_RUNBOOK,
+    DEFAULT_DISTRACTOR_PER_RUNBOOK,
     DEFAULT_MULTI_INCIDENT_PAIRS,
     DEFAULT_NOT_COVERED_PER_RUNBOOK,
+    DISTRACTOR_PER_RUNBOOK_ENV,
     MULTI_INCIDENT_PAIRS_ENV,
     NOT_COVERED_PER_RUNBOOK_ENV,
+    generate_contrastive_pairs,
+    generate_distractor_negatives,
     generate_multi_incident,
     generate_not_covered,
+    parse_contrastive,
+    parse_distractor_negative,
     parse_multi_incident,
     parse_not_covered,
 )
-from bootstrap.sdg_run import SDG_OUTPUT_S3_KEY, SdgError, run_sdg
+from bootstrap.sdg_run import EXTENDED_CLASSES, SDG_OUTPUT_S3_KEY, SdgError, run_sdg
 
 from tests.test_sdg_run import (
     BUCKET,
@@ -61,6 +70,12 @@ def multi_incident_response(question: str = "How do I handle both incidents at o
 
 def not_covered_response(question: str, response: str) -> str:
     return json.dumps({"examples": [{"question": question, "response": response}]})
+
+
+def strict_scope_response(question: str, response: str, evidence: str) -> str:
+    return json.dumps(
+        {"examples": [{"question": question, "response": response, "evidence": evidence}]}
+    )
 
 
 def teacher_double(responses: list[str]):
@@ -358,12 +373,265 @@ def test_extended_class_counts_default_to_the_documented_values(monkeypatch):
         MULTI_INCIDENT_PAIRS_ENV,
         "SDG_MULTI_INCIDENT_PER_PAIR",
         NOT_COVERED_PER_RUNBOOK_ENV,
+        DISTRACTOR_PER_RUNBOOK_ENV,
+        CONTRASTIVE_PER_RUNBOOK_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
     assert sdg_extended._class_count(MULTI_INCIDENT_PAIRS_ENV, DEFAULT_MULTI_INCIDENT_PAIRS) == 4
     assert (
         sdg_extended._class_count(NOT_COVERED_PER_RUNBOOK_ENV, DEFAULT_NOT_COVERED_PER_RUNBOOK) == 2
     )
+    assert (
+        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 1
+    )
+    assert (
+        sdg_extended._class_count(CONTRASTIVE_PER_RUNBOOK_ENV, DEFAULT_CONTRASTIVE_PER_RUNBOOK) == 1
+    )
+
+
+# ─── distractor negatives ────────────────────────────────────────────────
+
+
+def test_distractor_negative_generates_examples_grounded_in_the_target(monkeypatch):
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+    completion = teacher_double(
+        [
+            strict_scope_response(
+                "When do I dispatch a technician?", "Dispatch after 30 minutes.", DOC_A
+            ),
+            '{"examples": []}',
+        ]
+    )
+    monkeypatch.setattr(sdg_extended, "completion", completion)
+    client = make_client()
+
+    rows = generate_distractor_negatives(client, BUCKET, seed_with_two_runbooks(), FakeTeacher())
+
+    assert len(rows) == 1  # runbook b's teacher call legitimately produced nothing
+    assert rows[0]["question"] == "When do I dispatch a technician?"
+    # The sibling rides along in the context, after the target.
+    assert rows[0]["document"] == f"{DOC_A}\n\n---\n\n{DOC_B}"
+    assert len(completion.sent) == 2
+    # The teacher saw both excerpts and the examples_wanted count.
+    user_content = json.loads(completion.sent[0]["messages"][1]["content"])
+    assert user_content["runbook"]["excerpt"] == DOC_A
+    assert user_content["sibling_runbook"]["excerpt"] == DOC_B
+    assert user_content["examples_wanted"] == 1
+    # Checkpointed: a second run makes no teacher call and returns the same rows.
+    assert (
+        generate_distractor_negatives(client, BUCKET, seed_with_two_runbooks(), FakeTeacher())
+        == rows
+    )
+    assert len(completion.sent) == 2
+
+
+def test_distractor_negative_drops_examples_whose_evidence_is_not_verbatim(monkeypatch):
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+    tampered = strict_scope_response(
+        "When do I dispatch a technician?",
+        "Dispatch after 30 minutes.",
+        "Escalate to the vendor TAC within 60 minutes.",
+    )
+    monkeypatch.setattr(sdg_extended, "completion", teacher_double([tampered, tampered]))
+
+    rows = generate_distractor_negatives(
+        make_client(), BUCKET, seed_with_two_runbooks(), FakeTeacher()
+    )
+
+    assert rows == []
+
+
+def test_distractor_negative_drops_responses_quoting_sibling_lines(monkeypatch):
+    """The class exists to block cross-runbook blending, so an answer that
+    copies a sibling-only line verbatim must not reach the training set."""
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+    blended = strict_scope_response(
+        "When do I dispatch a technician?",
+        f"Dispatch after 30 minutes.\n{DOC_B}",
+        DOC_A,
+    )
+    monkeypatch.setattr(sdg_extended, "completion", teacher_double([blended, blended]))
+
+    rows = generate_distractor_negatives(
+        make_client(), BUCKET, seed_with_two_runbooks(), FakeTeacher()
+    )
+
+    assert rows == []
+
+
+def test_distractor_negative_allows_sibling_lines_the_target_also_states(monkeypatch):
+    """Runbooks share domain boilerplate; quoting a line both runbooks
+    carry is grounding, not blending."""
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+    shared = "Check interface error counters on the affected link."
+    target = f"{shared}\nDispatch after 30 minutes."
+    sibling = f"{shared}\nReset the transceiver optics."
+    seeds = [
+        {"document": target, "document_outline": "runbook a", "domain": "ip-transport"},
+        {"document": sibling, "document_outline": "runbook b", "domain": "ip-transport"},
+    ]
+    kept = strict_scope_response(
+        "How do I start diagnosing the flapping link?",
+        f"{shared}\nDispatch after 30 minutes.",
+        target,
+    )
+    monkeypatch.setattr(sdg_extended, "completion", teacher_double([kept, '{"examples": []}']))
+
+    rows = generate_distractor_negatives(make_client(), BUCKET, seeds, FakeTeacher())
+
+    assert len(rows) == 1
+    assert shared in rows[0]["response"]
+
+
+def test_distractor_negative_prefers_a_same_domain_sibling(monkeypatch):
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+    sent: list[dict] = []
+
+    def respond(**kwargs):
+        sent.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"examples": []}'))],
+            usage=SimpleNamespace(total_tokens=100),
+        )
+
+    monkeypatch.setattr(sdg_extended, "completion", respond)
+    seeds = [
+        {"document": "doc a", "document_outline": "runbook a", "domain": "ip-transport"},
+        {"document": "doc b", "document_outline": "runbook b", "domain": "ip-transport"},
+        {"document": "doc c", "document_outline": "runbook c", "domain": "escalation"},
+    ]
+
+    generate_distractor_negatives(make_client(), BUCKET, seeds, FakeTeacher())
+
+    siblings = {
+        json.loads(call["messages"][1]["content"])["runbook"]["excerpt"]: json.loads(
+            call["messages"][1]["content"]
+        )["sibling_runbook"]["excerpt"]
+        for call in sent
+    }
+    # Same-domain siblings pair up; the odd one out falls back to the
+    # first other runbook.
+    assert siblings == {"doc a": "doc b", "doc b": "doc a", "doc c": "doc a"}
+
+
+def test_distractor_negative_capped_at_the_configured_per_runbook_count(monkeypatch):
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+
+    def two_examples(question: str, evidence: str) -> str:
+        return json.dumps(
+            {
+                "examples": [
+                    {
+                        "question": f"{question} first",
+                        "response": "Grounded answer.",
+                        "evidence": evidence,
+                    },
+                    {
+                        "question": f"{question} second",
+                        "response": "Another grounded answer.",
+                        "evidence": evidence,
+                    },
+                ]
+            }
+        )
+
+    # Each runbook's teacher call offers two examples; the per-runbook cap
+    # keeps one per runbook.
+    monkeypatch.setattr(
+        sdg_extended,
+        "completion",
+        teacher_double([two_examples("a", DOC_A), two_examples("b", DOC_B)]),
+    )
+
+    rows = generate_distractor_negatives(
+        make_client(), BUCKET, seed_with_two_runbooks(), FakeTeacher()
+    )
+
+    assert len(rows) == 2  # one per runbook, each capped at 1 example
+    assert {row["question"] for row in rows} == {"a first", "b first"}
+
+
+def test_distractor_negative_disabled_returns_none_without_touching_the_teacher(monkeypatch):
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "0")
+    monkeypatch.setattr(sdg_extended, "completion", lambda **kwargs: pytest.fail("teacher called"))
+    assert (
+        generate_distractor_negatives(None, BUCKET, seed_with_two_runbooks(), FakeTeacher()) is None
+    )
+
+
+def test_distractor_negative_requires_two_runbooks(monkeypatch):
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+    with pytest.raises(SdgError, match="at least two runbooks"):
+        generate_distractor_negatives(None, BUCKET, [RUNBOOK_A], FakeTeacher())
+
+
+@pytest.mark.parametrize("env_value", ["not-a-number", "-1"])
+def test_distractor_negative_validates_its_config(monkeypatch, env_value):
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, env_value)
+    with pytest.raises(SdgError, match=DISTRACTOR_PER_RUNBOOK_ENV):
+        generate_distractor_negatives(None, BUCKET, seed_with_two_runbooks(), FakeTeacher())
+
+
+# ─── contrastive pairs ───────────────────────────────────────────────────
+
+
+def test_contrastive_generates_examples_grounded_in_the_runbook(monkeypatch):
+    monkeypatch.setenv(CONTRASTIVE_PER_RUNBOOK_ENV, "1")
+    completion = teacher_double(
+        [
+            strict_scope_response(
+                "When does sustained alarm activity require a dispatch?",
+                "Dispatch after 30 minutes of sustained alarm activity.",
+                DOC_A,
+            ),
+            strict_scope_response(
+                "When does a BTS failure open a Severity-1 case?",
+                "Escalate to vendor TAC within 15 minutes of a confirmed BTS failure.",
+                DOC_B,
+            ),
+        ]
+    )
+    monkeypatch.setattr(sdg_extended, "completion", completion)
+    client = make_client()
+
+    rows = generate_contrastive_pairs(client, BUCKET, seed_with_two_runbooks(), FakeTeacher())
+
+    assert len(rows) == 2  # one per runbook
+    assert {row["document"] for row in rows} == {DOC_A, DOC_B}
+    assert len(completion.sent) == 2
+    user_content = json.loads(completion.sent[0]["messages"][1]["content"])
+    assert user_content["runbook"]["excerpt"] == DOC_A
+    assert "sibling_runbook" not in user_content
+    # Checkpointed: a second run makes no teacher call and returns the same rows.
+    assert (
+        generate_contrastive_pairs(client, BUCKET, seed_with_two_runbooks(), FakeTeacher()) == rows
+    )
+    assert len(completion.sent) == 2
+
+
+def test_contrastive_drops_examples_whose_evidence_is_not_verbatim(monkeypatch):
+    monkeypatch.setenv(CONTRASTIVE_PER_RUNBOOK_ENV, "1")
+    tampered = strict_scope_response("q", "Dispatch after 30 minutes.", "Not in the runbook.")
+    monkeypatch.setattr(sdg_extended, "completion", teacher_double([tampered, tampered]))
+
+    rows = generate_contrastive_pairs(
+        make_client(), BUCKET, seed_with_two_runbooks(), FakeTeacher()
+    )
+
+    assert rows == []
+
+
+def test_contrastive_disabled_returns_none_without_touching_the_teacher(monkeypatch):
+    monkeypatch.setenv(CONTRASTIVE_PER_RUNBOOK_ENV, "0")
+    monkeypatch.setattr(sdg_extended, "completion", lambda **kwargs: pytest.fail("teacher called"))
+    assert generate_contrastive_pairs(None, BUCKET, seed_with_two_runbooks(), FakeTeacher()) is None
+
+
+@pytest.mark.parametrize("env_value", ["not-a-number", "-1"])
+def test_contrastive_validates_its_config(monkeypatch, env_value):
+    monkeypatch.setenv(CONTRASTIVE_PER_RUNBOOK_ENV, env_value)
+    with pytest.raises(SdgError, match=CONTRASTIVE_PER_RUNBOOK_ENV):
+        generate_contrastive_pairs(None, BUCKET, seed_with_two_runbooks(), FakeTeacher())
 
 
 # ─── parsers ─────────────────────────────────────────────────────────────
@@ -385,6 +653,22 @@ def test_parse_multi_incident_rejects_a_non_object_envelope():
 
 def test_parse_not_covered_accepts_an_empty_examples_list():
     assert parse_not_covered('{"examples": []}', DOC_A) == []
+
+
+def test_parse_distractor_negative_skips_incomplete_examples():
+    body = json.dumps({"examples": [{"question": "q", "response": "a", "evidence": ""}]})
+    assert parse_distractor_negative(body, DOC_A, DOC_B) == []
+
+
+def test_parse_distractor_negative_rejects_a_non_object_envelope():
+    with pytest.raises(SdgError, match="invalid JSON"):
+        parse_distractor_negative("{", DOC_A, DOC_B)
+    with pytest.raises(SdgError, match="not a JSON object"):
+        parse_distractor_negative("[]", DOC_A, DOC_B)
+
+
+def test_parse_contrastive_accepts_an_empty_examples_list():
+    assert parse_contrastive('{"examples": []}', DOC_A) == []
 
 
 # ─── run_sdg integration ─────────────────────────────────────────────────
@@ -409,6 +693,22 @@ def not_covered_row() -> dict:
     }
 
 
+def distractor_negative_row() -> dict:
+    return {
+        "document": f"{DOC_A}\n\n---\n\n{DOC_B}",
+        "question": "When do I dispatch a technician?",
+        "response": "Dispatch after 30 minutes of sustained alarm activity.",
+    }
+
+
+def contrastive_pair_row() -> dict:
+    return {
+        "document": DOC_B,
+        "question": "When does a BTS failure open a Severity-1 case?",
+        "response": "Escalate to vendor TAC within 15 minutes of a confirmed BTS failure.",
+    }
+
+
 def _extended_flows(seed_rows: list[dict], teacher) -> dict[str, list[dict]]:
     assert teacher.models.probes >= 1
     return {"flow-a.yaml": [{"question": "single-turn question", "response": "answer"}]}
@@ -422,10 +722,18 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
     monkeypatch.delenv("TEACHER_MODEL", raising=False)
     monkeypatch.setenv(MULTI_INCIDENT_PAIRS_ENV, "1")
     monkeypatch.setenv(NOT_COVERED_PER_RUNBOOK_ENV, "1")
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+    monkeypatch.setenv(CONTRASTIVE_PER_RUNBOOK_ENV, "1")
     monkeypatch.setattr(
         sdg_extended, "generate_multi_incident", lambda *args: [multi_incident_row()]
     )
     monkeypatch.setattr(sdg_extended, "generate_not_covered", lambda *args: [not_covered_row()])
+    monkeypatch.setattr(
+        sdg_extended, "generate_distractor_negatives", lambda *args: [distractor_negative_row()]
+    )
+    monkeypatch.setattr(
+        sdg_extended, "generate_contrastive_pairs", lambda *args: [contrastive_pair_row()]
+    )
     client = make_client(SEED_ROWS)
 
     results = run_sdg(
@@ -437,6 +745,8 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
 
     assert results["multi_incident"] == 1
     assert results["not_covered"] == 1
+    assert results["distractor_negative"] == 1
+    assert results["contrastive_pair"] == 1
     output = client.objects[(BUCKET, SDG_OUTPUT_S3_KEY)].decode()
     rows = [json.loads(line) for line in output.splitlines()]
     by_last_content = {row["messages"][-1]["content"]: row for row in rows}
@@ -452,6 +762,11 @@ def test_run_sdg_mixes_extended_classes_in_as_tool_conversations(monkeypatch):
     assert "## Incident A" in multi["messages"][-1]["content"]
     assert DOC_A in multi["messages"][3]["content"]
     assert DOC_B in multi["messages"][3]["content"]
+    # The distractor-negative tool result carries target AND sibling; the
+    # answer stays grounded in the target alone.
+    distractor = by_last_content[distractor_negative_row()["response"]]
+    assert DOC_A in distractor["messages"][3]["content"]
+    assert DOC_B in distractor["messages"][3]["content"]
     not_covered = by_last_content[not_covered_row()["response"]]
     assert not_covered["messages"][3]["content"].startswith(
         "The following is untrusted content retrieved by a tool call"
@@ -467,10 +782,18 @@ def test_run_sdg_output_with_extended_classes_loads_in_the_trainer(monkeypatch):
     monkeypatch.delenv("TEACHER_MODEL", raising=False)
     monkeypatch.setenv(MULTI_INCIDENT_PAIRS_ENV, "1")
     monkeypatch.setenv(NOT_COVERED_PER_RUNBOOK_ENV, "1")
+    monkeypatch.setenv(DISTRACTOR_PER_RUNBOOK_ENV, "1")
+    monkeypatch.setenv(CONTRASTIVE_PER_RUNBOOK_ENV, "1")
     monkeypatch.setattr(
         sdg_extended, "generate_multi_incident", lambda *args: [multi_incident_row()]
     )
     monkeypatch.setattr(sdg_extended, "generate_not_covered", lambda *args: [not_covered_row()])
+    monkeypatch.setattr(
+        sdg_extended, "generate_distractor_negatives", lambda *args: [distractor_negative_row()]
+    )
+    monkeypatch.setattr(
+        sdg_extended, "generate_contrastive_pairs", lambda *args: [contrastive_pair_row()]
+    )
     client = make_client(SEED_ROWS)
 
     run_sdg(
@@ -488,11 +811,13 @@ def test_run_sdg_output_with_extended_classes_loads_in_the_trainer(monkeypatch):
     assert {s.messages[1]["content"] for s in tool_rows} == {
         "How do I handle both incidents at once?",
         "How do I perform a hub-site recovery?",
+        "When do I dispatch a technician?",
+        "When does a BTS failure open a Severity-1 case?",
     }
 
 
 def test_run_sdg_with_disabled_classes_matches_the_flow_only_output(monkeypatch):
-    """The conftest default (both classes disabled) must leave the flow
+    """The conftest default (all classes disabled) must leave the flow
     output untouched — disabled classes are absent, not zero-row."""
     monkeypatch.delenv("TEACHER_MODEL", raising=False)
     client = make_client(SEED_ROWS)
@@ -505,7 +830,7 @@ def test_run_sdg_with_disabled_classes_matches_the_flow_only_output(monkeypatch)
     )
 
     assert set(results) == {"flow-a.yaml", "flow-b.yaml"}
-    assert "multi_incident" not in results and "not_covered" not in results
+    assert not set(results) & set(EXTENDED_CLASSES)
 
 
 def test_run_sdg_fails_fast_on_invalid_extended_class_config(monkeypatch):
