@@ -99,7 +99,7 @@ def _grade_rows(
     bff: BffClient, scorer: Correctness | Guidelines, fixtures: list[dict], metric: str
 ) -> list[dict]:
     rows = []
-    for fixture in fixtures:
+    for index, fixture in enumerate(fixtures, start=1):
         response = bff.chat(fixture["question"])
         evidence = (
             evidence_pack(fixture, response.get("citations") or [])
@@ -109,8 +109,13 @@ def _grade_rows(
         passed, rationale = grade_answer(
             scorer, fixture, response["answer"], metric, evidence=evidence
         )
-        verdict = {"refused": passed} if metric == "refusal" else {"score": float(passed)}
-        row = {"id": fixture["id"], "feedback": rationale, **verdict}
+        # One progress line per graded fixture: the in-cluster Job's logs (and
+        # any local run's console) then show results as they land instead of
+        # only when the final JSON is written.
+        verdict = "pass" if passed else "fail"
+        print(f"[judge] {metric} {fixture['id']}: {verdict} ({index}/{len(fixtures)})", flush=True)
+        verdict_value = {"refused": passed} if metric == "refusal" else {"score": float(passed)}
+        row = {"id": fixture["id"], "feedback": rationale, **verdict_value}
         if "expected_behavior" in fixture:
             row["expected_behavior"] = fixture["expected_behavior"]
         rows.append(row)
