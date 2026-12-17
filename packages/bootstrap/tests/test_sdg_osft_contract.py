@@ -13,8 +13,6 @@ that the trainer cannot parse, or a trainer change that reinterprets the
 schema, fails here rather than corrupting a training run.
 """
 
-import json
-
 from bootstrap.sdg_run import SDG_OUTPUT_S3_KEY, reuse_dataset, run_sdg
 from noka_osft.samples import parse_samples
 
@@ -146,7 +144,8 @@ def test_qa_flow_rows_become_serving_shaped_tool_conversations(monkeypatch):
         assert messages[1]["content"] == f"What does runbook {seed['domain']} cover?"
         call = messages[2]["tool_calls"][0]
         assert call["function"]["name"] == "file_search"
-        assert json.loads(call["function"]["arguments"]) == {"query": messages[1]["content"]}
+        # parse_samples normalizes the wire-format string arguments into a dict.
+        assert call["function"]["arguments"] == {"query": messages[1]["content"]}
         assert messages[3]["tool_call_id"] == call["id"]
         # Serving feeds tool results inside the untrusted-content wrapper.
         assert messages[3]["content"].startswith(

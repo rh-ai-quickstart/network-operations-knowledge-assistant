@@ -266,6 +266,29 @@ def _prepare_dataset(model_path: str, samples_path: Path, data_path: Path, limit
 _TOOL_CALL_START_TOKEN = "<|start|>"
 _TOOL_CALL_END_TOKEN = "<|call|>"
 _TOOL_CALL_TURN_PREFIX = "<|start|>assistant to="
+_HARMONY_MESSAGE_TOKEN = "<|message|>"
+
+
+def _require_json_arguments(decoded_tool_call: str) -> None:
+    """Fail the run unless the rendered tool-call arguments are a JSON object.
+
+    The gpt-oss template renders ``arguments|tojson``; fed the OpenAI
+    wire-format string instead of the parsed dict it double-encodes the
+    arguments, the fine-tuned model learns to emit the double-encoded
+    form, and every tool-calling chat crashes at serving time. Catching
+    it here stops the run before any GPU time is spent.
+    """
+    arguments = decoded_tool_call.rsplit(_HARMONY_MESSAGE_TOKEN, 1)[-1]
+    arguments = arguments.split(_TOOL_CALL_END_TOKEN, 1)[0].strip()
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"rendered tool-call arguments are not JSON: {arguments!r}") from error
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValueError(
+            "rendered tool-call arguments must be a single-encoded JSON object, "
+            f"got {type(parsed).__name__}: {arguments!r}"
+        )
 
 
 def _unmask_tool_call_spans(encoded: dict, tokenizer) -> None:
@@ -276,8 +299,10 @@ def _unmask_tool_call_spans(encoded: dict, tokenizer) -> None:
     rendered harmony span stays fully masked — the model would get zero
     gradient on emitting the call, which the fine-tune must learn as part
     of the serving shape. Unmask every
-    ``<|start|>assistant to=…<|call|>`` span; the final answer and the
-    input turns are untouched.
+    ``<|start|>assistant to=…<|call|>`` span — after
+    ``_require_json_arguments`` has checked the rendered arguments are a
+    single-encoded JSON object; the final answer and the input turns are
+    untouched.
     """
     start_id = tokenizer.convert_tokens_to_ids(_TOOL_CALL_START_TOKEN)
     end_id = tokenizer.convert_tokens_to_ids(_TOOL_CALL_END_TOKEN)
@@ -296,13 +321,14 @@ def _unmask_tool_call_spans(encoded: dict, tokenizer) -> None:
             j = i
             while j < len(input_ids) and input_ids[j] != end_id:
                 j += 1
-            if j < len(input_ids) and tokenizer.decode(input_ids[i : j + 1]).startswith(
-                _TOOL_CALL_TURN_PREFIX
-            ):
-                for k in range(i, j + 1):
-                    labels[k] = input_ids[k]
-                i = j + 1
-                continue
+            if j < len(input_ids):
+                decoded = tokenizer.decode(input_ids[i : j + 1])
+                if decoded.startswith(_TOOL_CALL_TURN_PREFIX):
+                    _require_json_arguments(decoded)
+                    for k in range(i, j + 1):
+                        labels[k] = input_ids[k]
+                    i = j + 1
+                    continue
         i += 1
 
 

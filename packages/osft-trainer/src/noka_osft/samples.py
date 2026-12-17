@@ -147,7 +147,14 @@ def _from_messages(messages: list) -> ChatSample | ToolConversationSample:
 
 
 def _validate_tool_conversation(messages: list[dict]) -> None:
-    """Structural validation of a tool-conversation messages array."""
+    """Structural validation of a tool-conversation messages array.
+
+    Also normalizes the tool-call arguments from the OpenAI wire-format
+    string into the parsed dict: the gpt-oss chat template renders
+    ``arguments|tojson``, which would double-encode the string, and the
+    fine-tuned model would then emit a string where serving parses an
+    object.
+    """
     roles = tuple(message.get("role") for message in messages)
     if roles != TOOL_CONVERSATION_ROLES:
         raise SampleError(
@@ -186,6 +193,7 @@ def _validate_tool_conversation(messages: list[dict]) -> None:
         raise SampleError(f"tool call arguments are not valid JSON: {error}") from error
     if not isinstance(parsed_arguments, dict) or not parsed_arguments:
         raise SampleError("tool call arguments must be a non-empty JSON object")
+    function["arguments"] = parsed_arguments
     if tool_result.get("tool_call_id") != call["id"]:
         raise SampleError("the tool result turn must address the tool call id")
     _non_empty(tool_result, "the tool result turn")

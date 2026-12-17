@@ -199,3 +199,62 @@ def test_chat_sample_rejects_empty_content():
         ChatSample(user="", assistant="A.")
     with pytest.raises(ValueError, match="assistant content"):
         ChatSample(user="Q?", assistant="")
+
+
+def tool_conversation_row(arguments) -> dict:
+    return {
+        "messages": [
+            {"role": "system", "content": "You are a NOC assistant."},
+            {"role": "user", "content": "Which cell reported an outage?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "file_search",
+                            "arguments": arguments,
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call-1", "content": "Cell B12 is down."},
+            {"role": "assistant", "content": "Cell B12 reported the outage."},
+        ]
+    }
+
+
+def test_tool_conversation_arguments_are_normalized_to_dict():
+    # The SDG rows carry the OpenAI wire-format string; the chat template's
+    # |tojson would double-encode it, so the sample must store the parsed dict.
+    sample = sample_from_row(tool_conversation_row('{"query": "cell outage"}'))
+    call = sample.messages[2]["tool_calls"][0]
+    assert call["function"]["arguments"] == {"query": "cell outage"}
+
+
+def test_tool_conversation_string_arguments_are_rejected():
+    # A JSON string of a JSON string (the double-encoded form) must not train.
+    with pytest.raises(SampleError, match="non-empty JSON object"):
+        sample_from_row(tool_conversation_row('"{\\"query\\": \\"cell outage\\"}"'))
+
+
+def test_tool_conversation_list_arguments_are_rejected():
+    with pytest.raises(SampleError, match="non-empty JSON object"):
+        sample_from_row(tool_conversation_row("[]"))
+
+
+def test_tool_conversation_invalid_json_arguments_are_rejected():
+    with pytest.raises(SampleError, match="not valid JSON"):
+        sample_from_row(tool_conversation_row("{query}"))
+
+
+def test_write_samples_writes_normalized_tool_arguments(tmp_path):
+    output_path = tmp_path / "training.jsonl"
+    write_samples(
+        parse_samples(jsonl(tool_conversation_row('{"query": "x"}')).splitlines()), output_path
+    )
+
+    row = json.loads(output_path.read_text())
+    assert row["messages"][2]["tool_calls"][0]["function"]["arguments"] == {"query": "x"}
