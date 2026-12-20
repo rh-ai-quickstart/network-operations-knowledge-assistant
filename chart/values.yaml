@@ -274,13 +274,15 @@ sdg:
   # distractor negatives (sibling runbook in the context, never in the
   # answer), category-boundary contrastive pairs (e.g. opening criteria
   # vs chase triggers), and complete list enumerations. Zero disables a
-  # class.
-  multiIncidentPairs: 15
-  multiIncidentPerPair: 6
-  notCoveredPerRunbook: 12
-  distractorNegativesPerRunbook: 10
-  contrastivePairsPerRunbook: 10
-  listEnumerationPerRunbook: 8
+  # class. Sized so a ~10-runbook corpus lands 500–1000 total rows
+  # after the per-class filters (observed kept/wanted yields: multi 12%,
+  # not-covered 37%, distractor 23%, list-enum 40%).
+  multiIncidentPairs: 45
+  multiIncidentPerPair: 9
+  notCoveredPerRunbook: 40
+  distractorNegativesPerRunbook: 36
+  contrastivePairsPerRunbook: 36
+  listEnumerationPerRunbook: 28
   # -- How long the job waits for the teacher to pass /models (the teacher
   # downloads weights first); matches the teacher's 60-min startupProbe.
   waitSeconds: "3600"

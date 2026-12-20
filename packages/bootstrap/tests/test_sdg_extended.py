@@ -392,26 +392,26 @@ def test_extended_class_counts_default_to_the_documented_values(monkeypatch):
         LIST_ENUMERATION_PER_RUNBOOK_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
-    assert sdg_extended._class_count(MULTI_INCIDENT_PAIRS_ENV, DEFAULT_MULTI_INCIDENT_PAIRS) == 15
+    assert sdg_extended._class_count(MULTI_INCIDENT_PAIRS_ENV, DEFAULT_MULTI_INCIDENT_PAIRS) == 45
     assert (
-        sdg_extended._class_count(MULTI_INCIDENT_PER_PAIR_ENV, DEFAULT_MULTI_INCIDENT_PER_PAIR) == 6
+        sdg_extended._class_count(MULTI_INCIDENT_PER_PAIR_ENV, DEFAULT_MULTI_INCIDENT_PER_PAIR) == 9
     )
     assert (
         sdg_extended._class_count(NOT_COVERED_PER_RUNBOOK_ENV, DEFAULT_NOT_COVERED_PER_RUNBOOK)
-        == 12
+        == 40
     )
     assert (
-        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 10
+        sdg_extended._class_count(DISTRACTOR_PER_RUNBOOK_ENV, DEFAULT_DISTRACTOR_PER_RUNBOOK) == 36
     )
     assert (
         sdg_extended._class_count(CONTRASTIVE_PER_RUNBOOK_ENV, DEFAULT_CONTRASTIVE_PER_RUNBOOK)
-        == 10
+        == 36
     )
     assert (
         sdg_extended._class_count(
             LIST_ENUMERATION_PER_RUNBOOK_ENV, DEFAULT_LIST_ENUMERATION_PER_RUNBOOK
         )
-        == 8
+        == 28
     )
 
 

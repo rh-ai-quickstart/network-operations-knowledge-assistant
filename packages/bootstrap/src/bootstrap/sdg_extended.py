@@ -63,19 +63,22 @@ RUNBOOK_ID_PATTERN = re.compile(r"\bRB-[A-Z0-9]+-[A-Z0-9-]+\b")
 RUNBOOK_HEADER_ID_PATTERN = re.compile(r"\*\*ID:\*\*\s*(RB-[A-Z0-9-]+)")
 # Counts per class. Zero disables the class; defaults match the chart
 # values so the in-cluster job and a bare `python -m bootstrap run-sdg`
-# emit the same classes.
+# emit the same classes. Sized for a ~10-runbook corpus to land
+# 500-1000 total rows after the per-class filters (kept/wanted yields
+# observed on the v2 corpus: multi 12%, not-covered 37%, distractor
+# 23%, list-enum 40%).
 MULTI_INCIDENT_PAIRS_ENV = "SDG_MULTI_INCIDENT_PAIRS"
-DEFAULT_MULTI_INCIDENT_PAIRS = 15
+DEFAULT_MULTI_INCIDENT_PAIRS = 45
 MULTI_INCIDENT_PER_PAIR_ENV = "SDG_MULTI_INCIDENT_PER_PAIR"
-DEFAULT_MULTI_INCIDENT_PER_PAIR = 6
+DEFAULT_MULTI_INCIDENT_PER_PAIR = 9
 NOT_COVERED_PER_RUNBOOK_ENV = "SDG_NOT_COVERED_PER_RUNBOOK"
-DEFAULT_NOT_COVERED_PER_RUNBOOK = 12
+DEFAULT_NOT_COVERED_PER_RUNBOOK = 40
 DISTRACTOR_PER_RUNBOOK_ENV = "SDG_DISTRACTOR_NEGATIVES_PER_RUNBOOK"
-DEFAULT_DISTRACTOR_PER_RUNBOOK = 10
+DEFAULT_DISTRACTOR_PER_RUNBOOK = 36
 CONTRASTIVE_PER_RUNBOOK_ENV = "SDG_CONTRASTIVE_PAIRS_PER_RUNBOOK"
-DEFAULT_CONTRASTIVE_PER_RUNBOOK = 10
+DEFAULT_CONTRASTIVE_PER_RUNBOOK = 36
 LIST_ENUMERATION_PER_RUNBOOK_ENV = "SDG_LIST_ENUMERATION_PER_RUNBOOK"
-DEFAULT_LIST_ENUMERATION_PER_RUNBOOK = 8
+DEFAULT_LIST_ENUMERATION_PER_RUNBOOK = 28
 # Cap examples requested per teacher completion call so verbose full-procedure
 # outputs + reasoning tokens fit cleanly within the completion token limit
 # without mid-JSON length truncation.
