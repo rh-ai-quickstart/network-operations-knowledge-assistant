@@ -393,6 +393,8 @@ UI_ROUTE_TIMEOUT=30m
 BFF_MODEL_TIMEOUT_SECONDS=1200
 BFF_REASONING_EFFORT=low
 BFF_VERBOSITY=high
+BFF_EMPTY_COMPLETION_FALLBACK=
+BFF_CHAT_SYSTEM_PROMPT="Custom NOC prompt."
 BFF_MAX_FILE_SEARCH_RESULTS=20
 BFF_MIN_RELEVANCE=0.7
 SERVING_MAX_MODEL_LEN=16384
@@ -412,6 +414,8 @@ TEACHER_CACHE_SIZE=120Gi
     assert values["bff"]["modelTimeoutSeconds"] == "1200"
     assert values["bff"]["ogxReasoningEffort"] == "low"
     assert values["bff"]["ogxVerbosity"] == "high"
+    assert values["bff"]["emptyCompletionFallback"] == ""
+    assert values["bff"]["chatSystemPrompt"] == "Custom NOC prompt."
     assert values["bff"]["maxFileSearchResults"] == "20"
     assert values["bff"]["minRelevance"] == "0.7"
     assert values["bff"]["ogxTemperature"] == "0.2"
@@ -421,7 +425,11 @@ TEACHER_CACHE_SIZE=120Gi
     assert model_args[model_args.index("--max-model-len") + 1] == "16384"
     assert model_args[model_args.index("--gpu-memory-utilization") + 1] == "0.85"
     override = model_args[model_args.index("--override-generation-config") + 1]
-    assert json.loads(override) == {"temperature": 0.2, "repetition_penalty": 1.03}
+    base_values = yaml.safe_load((ROOT / "chart" / "values.yaml").read_text(encoding="utf-8"))
+    base_args = base_values["llm-service"]["models"]["gpt-oss-20b"]["args"]
+    expected_override = json.loads(base_args[base_args.index("--override-generation-config") + 1])
+    expected_override["temperature"] = 0.2
+    assert json.loads(override) == expected_override
     assert values["aws-compatible-storage"]["storage"]["data"]["size"] == "100Gi"
     assert values["llm-service"]["modelCache"]["size"] == "80Gi"
     teacher = values["sdg"]["teacher"]
@@ -438,6 +446,8 @@ TEACHER_CACHE_SIZE=120Gi
         resolve_env(tmp_path, "BFF_REASONING_EFFORT=extreme\n")
     with pytest.raises(ValueError, match="BFF_VERBOSITY"):
         resolve_env(tmp_path, "BFF_VERBOSITY=extreme\n")
+    with pytest.raises(ValueError, match="BFF_EMPTY_COMPLETION_FALLBACK"):
+        resolve_env(tmp_path, "BFF_EMPTY_COMPLETION_FALLBACK=invalid\n")
     with pytest.raises(ValueError, match="BFF_MAX_FILE_SEARCH_RESULTS"):
         resolve_env(tmp_path, "BFF_MAX_FILE_SEARCH_RESULTS=many\n")
     with pytest.raises(ValueError, match="BFF_MAX_FILE_SEARCH_RESULTS"):

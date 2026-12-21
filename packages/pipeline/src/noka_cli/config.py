@@ -1035,6 +1035,14 @@ def prepare_values(
             env["BFF_VERBOSITY"],
             ("", "low", "medium", "high"),
         )
+    if "BFF_EMPTY_COMPLETION_FALLBACK" in env:
+        values["bff"]["emptyCompletionFallback"] = choice(
+            "BFF_EMPTY_COMPLETION_FALLBACK",
+            env["BFF_EMPTY_COMPLETION_FALLBACK"],
+            ("", "tools_disabled"),
+        )
+    if "BFF_CHAT_SYSTEM_PROMPT" in env:
+        values["bff"]["chatSystemPrompt"] = env["BFF_CHAT_SYSTEM_PROMPT"]
     if env.get("BFF_MAX_FILE_SEARCH_RESULTS"):
         values["bff"]["maxFileSearchResults"] = str(
             integer(

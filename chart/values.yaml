@@ -144,6 +144,9 @@ bff:
   ogxVerbosity: "high"
   # -- Optional sampling temperature forwarded to OGX /v1/responses ("" omits the field).
   ogxTemperature: ""
+  # -- Optional override for the BFF's default system prompt (CHAT_SYSTEM_PROMPT);
+  # "" uses DEFAULT_SYSTEM_PROMPT from noka-common.
+  chatSystemPrompt: ""
   # -- Completion cap for promoted checkpoints, leaving room for RAG input.
   promotedMaxOutputTokens: 16384
   resources:

@@ -137,12 +137,16 @@ User-facing settings live in `.env` (copy from [`.env.example`](../.env.example)
 | `SERVING_MAX_MODEL_LEN` | `32768` (`8192` on CPU) | Context window kept in sync across vLLM `--max-model-len`, `promotedMaxModelLen`, and OGX `maxTokens` |
 | `SERVING_GPU_MEMORY_UTILIZATION` | `0.9` | vLLM `--gpu-memory-utilization` fraction in `(0, 1]` |
 | `SERVING_TEMPERATURE` | `0` | vLLM default sampling temperature in `[0, 2]` |
+| `SERVING_REPETITION_PENALTY` | `1.03` | vLLM default `repetition_penalty` in `(0, 2]` (merged into `--override-generation-config`) |
 | `SERVING_CHECKPOINT_URI` | *(empty)* | Exact S3 URI of a promoted GPU checkpoint (`s3://<bucket>/models/openai/gpt-oss-20b/osft/<checkpoint>`) |
 | `ENABLE_GUARDRAILS` | `true` | Enable NeMo Guardrails input moderation and BFF output redaction |
 | `AUTH_ENABLED` | `true` | Enable OpenShift `oauth-proxy` per-user authentication (`AUTH_CLIENT_ID`, `AUTH_SECRET_NAME`, `UI_ROUTE_HOST`, `UI_ROUTE_TIMEOUT`) |
-| `BFF_REASONING_EFFORT` | *(empty)* | Optional OpenAI Responses `reasoning.effort` (`low`, `medium`, `high`) forwarded by BFF |
+| `BFF_REASONING_EFFORT` | `low` | OpenAI Responses `reasoning.effort` (`""`, `low`, `medium`, `high`) forwarded by BFF |
+| `BFF_VERBOSITY` | `high` | OpenAI Responses `text.verbosity` (`""`, `low`, `medium`, `high`) forwarded by BFF |
+| `BFF_EMPTY_COMPLETION_FALLBACK` | `tools_disabled` | Retry mode when a completion ends without visible text (`""` or `tools_disabled`) |
+| `BFF_CHAT_SYSTEM_PROMPT` | *(built-in)* | Optional override for the BFF system prompt (`CHAT_SYSTEM_PROMPT`); empty keeps `DEFAULT_SYSTEM_PROMPT` |
 | `BFF_MAX_FILE_SEARCH_CALLS` | `1` | Per-request cap on built-in `file_search` calls (OGX `max_tool_calls`) |
-| `BFF_MAX_FILE_SEARCH_RESULTS` | *(empty)* | Per-call cap on `file_search` results (OGX `max_num_results`, 1–50); unset keeps OGX's default result window |
+| `BFF_MAX_FILE_SEARCH_RESULTS` | `12` | Per-call cap on `file_search` results (OGX `max_num_results`, 1–50); empty keeps OGX's default result window |
 | `BFF_MIN_RELEVANCE` | *(empty)* | Pre-generation retrieval gate: below this normalized relevance (0–1) the chat answers "not documented" without calling the model; unset disables the gate |
 | `MODEL_CACHE_SIZE` / `S4_STORAGE_SIZE` | `60Gi` / `60Gi` | PVC sizes for `model-cache` and `s4-data` |
 | `HF_TOKEN` | *(empty)* | Optional HuggingFace token applied as the `hf-token` Secret via stdin (only needed for gated models or `GSMA/ot-lite` eval pulls) |

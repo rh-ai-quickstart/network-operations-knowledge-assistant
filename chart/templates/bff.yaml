@@ -115,6 +115,10 @@ spec:
             - name: OGX_TEMPERATURE
               value: {{ .Values.bff.ogxTemperature | quote }}
             {{- end }}
+            {{- if ne (toString .Values.bff.chatSystemPrompt) "" }}
+            - name: CHAT_SYSTEM_PROMPT
+              value: {{ .Values.bff.chatSystemPrompt | quote }}
+            {{- end }}
             - name: S4_HEALTH_URL
               value: http://s4:7480
             {{- if .Values.mlflow.enabled }}
