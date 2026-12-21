@@ -84,7 +84,7 @@ When `RUN_FINETUNE_PIPELINE=true`, you must supply synthetic training data in on
 
 3. Choose the gate mode in `.env`:
 
-   - **Quickstart demo (`PIPELINE_GATE_MODE=report`):** Scores the OSFT candidate on 5 randomly sampled TeleQnA questions. Prints the score, whether it met `PIPELINE_DEMO_MIN_CORRECT` (default `2`, range `0`–`5`), and the checkpoint URI. To activate the reported candidate manually, set `RUN_FINETUNE_PIPELINE=false` and `SERVING_CHECKPOINT_URI=<reported-uri>` in `.env`, then re-run `make up`.
+   - **Quickstart demo (`PIPELINE_GATE_MODE=report`):** Scores the OSFT candidate on 5 randomly sampled TeleQnA questions. Prints the score, whether it met `PIPELINE_DEMO_MIN_CORRECT` (default `2`, range `0`–`5`), then serves the reported checkpoint in the same `make up` run — the score is informational and never blocks serving.
    - **Gated retraining (`PIPELINE_GATE_MODE=enforce`, default):** Runs the three-way comparison on the same seeded 5-question TeleQnA sample: pinned base model (no RAG), OSFT candidate (no RAG), and OSFT candidate + isolated RAG. The RAG leg must answer at least 4/5 correctly (meeting the 70% floor), and both candidate legs must match or exceed the base score. Passing runs write `gate.json`, stage and verify the checkpoint in S4, register it in MLflow, and write `promotion.json`. Base scores are cached and reused when base revision and benchmark configuration match.
 
 4. Validate and execute:

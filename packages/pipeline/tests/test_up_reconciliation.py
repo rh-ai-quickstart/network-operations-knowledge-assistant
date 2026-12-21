@@ -8,6 +8,7 @@ from http.client import RemoteDisconnected
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.error import HTTPError, URLError
 
 import pytest
 from noka_cli import checks, cluster, deploy
@@ -448,7 +449,7 @@ def test_hotel_wifi_requires_a_served_troubleshooting_answer(monkeypatch, reply,
             checks._check_hotel_wifi(Mock(), values, "https://chat.test")
     else:
         checks._check_hotel_wifi(Mock(), values, "https://chat.test")
-    assert request.call_args.args[1] == {"message": checks.HOTEL_WIFI_QUESTION}
+    assert request.call_args.kwargs["body"] == {"message": checks.HOTEL_WIFI_QUESTION}
 
 
 def test_split_pipeline_retries_gate_without_retraining(tmp_path):
@@ -495,10 +496,9 @@ def test_split_submission_only_gate_disables_native_mlflow(tmp_path, monkeypatch
     assert pipeline.submit.call_args.kwargs == {"disable_native_mlflow": gate}
 
 
-@pytest.mark.parametrize("retained", ["", URI])
-def test_training_report_restores_drained_serving(tmp_path, monkeypatch, retained):
+def test_training_report_serves_the_candidate_without_restoring(tmp_path, monkeypatch):
     controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
-    state = _state(verified_revision=3, training_serving_checkpoint=retained)
+    state = _state(verified_revision=3)
     activation = deploy.Activation(URI, report_score=0.8)
     controller._training_phase = Mock(return_value={})
     controller._seed = Mock()
@@ -509,11 +509,112 @@ def test_training_report_restores_drained_serving(tmp_path, monkeypatch, retaine
 
     assert controller._train(state, URI, "seed", "training-config") == activation
 
-    if retained:
-        controller._restore.assert_not_called()
-    else:
-        controller._restore.assert_called_once_with(3, URI)
+    controller._restore.assert_not_called()
     assert state.values["report_accuracy"] == 0.8
+    assert state.values["report_checkpoint"] == URI
+    assert state.values["attempt"] == ""
+
+
+def test_report_mode_activates_the_scored_candidate(tmp_path, monkeypatch, capsys):
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    controller.compiled = SimpleNamespace(digest="training-version")
+    controller.compiled_gate = SimpleNamespace(digest="gate-version")
+    state = _state()
+    controller.release.status = Mock(
+        return_value={"version": 3, "info": {"status": "deployed", "first_deployed": "x"}}
+    )
+    monkeypatch.setattr(deploy, "prepare_secrets", lambda *args, **kwargs: {})
+    controller._seed_identity = Mock(return_value="seed")
+    activation = deploy.Activation(URI, report_score=0.6)
+    controller._reconcile_training = Mock(return_value=activation)
+    controller._activate = Mock(return_value="https://chat")
+
+    assert controller.reconcile(state) == "https://chat"
+
+    controller._activate.assert_called_once()
+    assert controller._activate.call_args.args[1] is activation
+    assert "Telecom QA accuracy 60.00%" in capsys.readouterr().out
+
+
+def test_rollback_verification_waits_on_the_rolled_back_checkpoint(tmp_path, monkeypatch):
+    controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
+    controller.release.rollback = Mock()
+    controller.release.values = Mock(
+        return_value={
+            "serving": {"promotedCheckpointUri": URI, "promotedManifestSha256": "sha"}
+        }
+    )
+    waited = {}
+    monkeypatch.setattr(
+        deploy,
+        "wait_predictor",
+        lambda cluster, values, checkpoint, release: waited.update(checkpoint=checkpoint),
+    )
+    monkeypatch.setattr(deploy, "wait_moderation", Mock())
+    monkeypatch.setattr(deploy, "verify_chat", Mock())
+
+    controller._rollback_and_verify(3, "")
+    assert waited["checkpoint"] == URI
+
+    controller._rollback_and_verify(3, "s3://other")
+    assert waited["checkpoint"] == "s3://other"
+
+    controller.release.values = Mock(return_value={"serving": {}})
+    waited.clear()
+    controller._rollback_and_verify(3, "")
+    assert "checkpoint" not in waited
+
+
+def test_route_request_rides_out_transient_503s(monkeypatch):
+    calls = []
+
+    def flaky(url, body=None, timeout=None):
+        calls.append(url)
+        if len(calls) < 3:
+            raise HTTPError(url, 503, "Service Unavailable", None, None)
+        return b"ok"
+
+    _freeze_route_time(monkeypatch)
+    monkeypatch.setattr(checks, "request", flaky)
+
+    assert checks._route_request("https://chat/") == b"ok"
+    assert len(calls) == 3
+
+    calls.clear()
+    monkeypatch.setattr(checks, "ROUTE_UNREADY_SECONDS", 0)
+    with pytest.raises(HTTPError):
+        checks._route_request("https://chat/")
+    assert len(calls) == 1
+
+
+def test_route_request_rides_out_connection_errors(monkeypatch):
+    calls = []
+
+    def flaky(url, body=None, timeout=None):
+        calls.append(url)
+        if len(calls) < 3:
+            raise URLError("connection refused")
+        return b"ok"
+
+    _freeze_route_time(monkeypatch)
+    monkeypatch.setattr(checks, "request", flaky)
+
+    assert checks._route_request("https://chat/") == b"ok"
+    assert len(calls) == 3
+
+    calls.clear()
+    monkeypatch.setattr(checks, "ROUTE_UNREADY_SECONDS", 0)
+    with pytest.raises(URLError):
+        checks._route_request("https://chat/")
+    assert len(calls) == 1
+
+
+def _freeze_route_time(monkeypatch):
+    """A local fake time module, so the shared stdlib clock keeps ticking
+    for the rest of the process."""
+    monkeypatch.setattr(
+        checks, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None)
+    )
 
 
 def test_read_candidate_rejects_missing_raw_uri(tmp_path):

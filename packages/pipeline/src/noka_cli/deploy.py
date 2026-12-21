@@ -318,14 +318,22 @@ class Orchestrator:
                 )
         self.legacy_secrets = prepare_secrets(self.cluster, self.config, installed=bool(status))
         selected = self._reconcile_training(state, chosen, identity, training_config)
+        # Report mode scores the candidate and serves it regardless; only a
+        # failed run keeps the previous serving.
+        url = self._activate(state, selected, previous)
+        # Printed only once activation held, so stdout never claims a
+        # serving checkpoint that a rollback has already displaced.
         if selected.report_score is not None:
             gate = self.config.values["pipelines"]["gate"]
-            return report_message(
-                selected.checkpoint,
-                selected.report_score,
-                gate.get("demoMinCorrect", DEFAULT_DEMO_MIN_CORRECT),
+            print(
+                report_message(
+                    selected.checkpoint,
+                    selected.report_score,
+                    gate.get("demoMinCorrect", DEFAULT_DEMO_MIN_CORRECT),
+                ),
+                flush=True,
             )
-        return self._activate(state, selected, previous)
+        return url
 
     def _reconcile_training(
         self, state: ReleaseState, chosen: str, identity: str, training_config: str
@@ -525,8 +533,6 @@ class Orchestrator:
                 self._restore(previous, chosen or state.values.get("report_checkpoint", ""))
             raise
         if activation.report_score is not None:
-            if previous and not state.values.get("training_serving_checkpoint"):
-                self._restore(previous, chosen or state.values.get("report_checkpoint", ""))
             state.save(
                 verified_training_digest=activation.training_digest,
                 report_checkpoint=activation.checkpoint,
@@ -1038,7 +1044,14 @@ class Orchestrator:
     def _rollback_and_verify(self, previous: int, checkpoint: str) -> None:
         self.release.rollback(previous)
         values = self.release.values()
-        wait_predictor(self.cluster, values, checkpoint, self.config.release)
+        # The caller's checkpoint can be empty when verified state was lost
+        # mid-run; wait on what the rolled-back revision actually serves.
+        serving = values.get("serving", {})
+        rollback_checkpoint = checkpoint or serving.get("promotedCheckpointUri", "")
+        # With no checkpoint anywhere there is no predictor to wait on in a
+        # raw-checkpoint deployment; moderation and chat checks still run.
+        if rollback_checkpoint:
+            wait_predictor(self.cluster, values, rollback_checkpoint, self.config.release)
         wait_moderation(self.cluster, values, self.config.release)
         verify_chat(self.cluster, values, self.config.release)
 
@@ -1261,8 +1274,7 @@ def report_message(uri: str, accuracy: float, minimum: int) -> str:
     outcome = "met" if accuracy >= minimum / SAMPLE_COUNT else "missed"
     return (
         f"Telecom QA accuracy {accuracy:.2%}. Demo target of {minimum}/{SAMPLE_COUNT} {outcome}. "
-        f"For manual activation, set "
-        f"SERVING_CHECKPOINT_URI={uri} and RUN_FINETUNE_PIPELINE=false in .env, then run make up."
+        f"Serving checkpoint {uri}."
     )
 
 

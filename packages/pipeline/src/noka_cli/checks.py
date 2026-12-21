@@ -5,13 +5,24 @@ import time
 from collections import Counter
 from urllib.error import HTTPError, URLError
 
-from .cluster import Cluster, UpError, healthy, request, wait_for
+from .cluster import (
+    API_TIMEOUT,
+    POLL_SECONDS,
+    Cluster,
+    UpError,
+    healthy,
+    request,
+    wait_for,
+)
 from .config import Config, apply_gpu_taint, model_dns_name
 from .release import service_name
 
 PREDICTOR_TIMEOUT = 30 * 60
 INFRA_TIMEOUT = 15 * 60
 CHAT_TIMEOUT = 300
+ROUTE_UNREADY_SECONDS = 120
+PROBE_RETRY_SECONDS = 30
+ROUTER_RETRY_CODES = frozenset((502, 503, 504))
 OAUTH_CALLBACK_PATH = "/oauth2/callback"
 # Streams one chat answer from the BFF's own pod: the loopback hop is the
 # interface the oauth-proxy vouches from, so the request carries a trusted
@@ -464,32 +475,36 @@ def _route_host(cluster: Cluster, name: str) -> str:
     return ""
 
 
-def _probe_until_serving(url: str, path: str, seconds: int = 120) -> None:
-    """Route probes can 503 or time out for seconds after the pods report
-    ready — the router, nginx and oauth-proxy chain warms up behind pod
-    readiness. Retry 5xx and socket errors briefly instead of failing the
-    deploy into its hold path."""
-    deadline = time.monotonic() + seconds
+def _route_request(
+    url: str,
+    body: dict | None = None,
+    timeout: int = API_TIMEOUT,
+    retry_seconds: float | None = None,
+) -> bytes:
+    """Request through the public route, riding out the router's brief
+    error window while a rollout's endpoints propagate."""
+    if retry_seconds is None:
+        retry_seconds = ROUTE_UNREADY_SECONDS
+    deadline = time.monotonic() + retry_seconds
     while True:
         try:
-            request(url + path)
-            return
+            return request(url, body=body, timeout=timeout)
         except HTTPError as error:
-            if 500 <= error.code < 600 and time.monotonic() < deadline:
-                time.sleep(5)
-                continue
-            raise
+            if error.code not in ROUTER_RETRY_CODES or time.monotonic() >= deadline:
+                raise
+            time.sleep(POLL_SECONDS)
         except URLError:
-            if time.monotonic() < deadline:
-                time.sleep(5)
-                continue
-            raise
+            # A rollout can refuse or reset connections before the router
+            # settles into clean 503s.
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(POLL_SECONDS)
 
 
 def _test_chat(cluster: Cluster, url: str, values: dict) -> None:
-    _probe_until_serving(url, "/")
-    _probe_until_serving(url, "/health")
-    _probe_until_serving(url, "/ready")
+    # Cheap probes retry briefly so a genuinely broken route surfaces fast.
+    for path in ("/", "/health", "/ready"):
+        _route_request(url + path, retry_seconds=PROBE_RETRY_SECONDS)
     message = "A cell site reports SITE_DOWN. What is the first triage step?"
     if values.get("auth", {}).get("enabled"):
         _require_rejected_chat(url)
@@ -503,12 +518,12 @@ def _ask_chat(cluster: Cluster, values: dict, url: str, message: str) -> bytes:
     is up — straight to the BFF from its own pod."""
     if values.get("auth", {}).get("enabled"):
         return _chat_from_bff(cluster, message)
-    return request(url + "/api/chat", {"message": message}, timeout=CHAT_TIMEOUT)
+    return _route_request(url + "/api/chat", {"message": message}, timeout=CHAT_TIMEOUT)
 
 
 def _require_rejected_chat(url: str) -> None:
     try:
-        request(url + "/api/chat", {"message": "authentication probe"})
+        _route_request(url + "/api/chat", {"message": "authentication probe"})
     except HTTPError as error:
         if error.code in (401, 403):
             return

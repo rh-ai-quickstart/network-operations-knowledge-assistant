@@ -360,7 +360,8 @@ guardrails:
 pipelines:
   enabled: false
   gate:
-    # report runs candidate-only scoring. enforce requires all three legs.
+    # report scores the candidate only and serves it regardless. enforce
+    # requires all three legs and gates serving on them.
     mode: enforce
     # Correct answers needed to meet the report-mode target.
     demoMinCorrect: 2
