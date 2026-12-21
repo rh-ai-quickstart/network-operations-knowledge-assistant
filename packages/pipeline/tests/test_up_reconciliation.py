@@ -540,9 +540,7 @@ def test_rollback_verification_waits_on_the_rolled_back_checkpoint(tmp_path, mon
     controller = deploy.Orchestrator(_gpu_config(tmp_path), Mock(), Mock(), retry_failed=False)
     controller.release.rollback = Mock()
     controller.release.values = Mock(
-        return_value={
-            "serving": {"promotedCheckpointUri": URI, "promotedManifestSha256": "sha"}
-        }
+        return_value={"serving": {"promotedCheckpointUri": URI, "promotedManifestSha256": "sha"}}
     )
     waited = {}
     monkeypatch.setattr(
@@ -612,9 +610,7 @@ def test_route_request_rides_out_connection_errors(monkeypatch):
 def _freeze_route_time(monkeypatch):
     """A local fake time module, so the shared stdlib clock keeps ticking
     for the rest of the process."""
-    monkeypatch.setattr(
-        checks, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None)
-    )
+    monkeypatch.setattr(checks, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
 
 
 def test_read_candidate_rejects_missing_raw_uri(tmp_path):
