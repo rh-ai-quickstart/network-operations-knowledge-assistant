@@ -672,7 +672,7 @@ spec:
             - --serving-runtime
             - '{"image": "vllm/vllm-openai:v0.35.0", "args": ["--tool-call-parser",
               "openai", "--enable-auto-tool-choice", "--max-model-len", "8192", "--override-generation-config",
-              "{\"temperature\": 0}"]}'
+              "{\"temperature\": 0, \"repetition_penalty\": 1.03}"]}'
             - --key-output
             - '{{$.outputs.parameters[''cached_key''].output_file}}'
             - --score-output
@@ -898,7 +898,8 @@ spec:
             - --kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE
             - --vllm-args-json
             - '["--tool-call-parser", "openai", "--enable-auto-tool-choice", "--max-model-len",
-              "8192", "--override-generation-config", "{\"temperature\": 0}"]'
+              "8192", "--override-generation-config", "{\"temperature\": 0, \"repetition_penalty\":
+              1.03}"]'
             - --resources-json
             - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
               "memory": "12Gi"}}'
@@ -966,7 +967,8 @@ spec:
             - --kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE
             - --vllm-args-json
             - '["--tool-call-parser", "openai", "--enable-auto-tool-choice", "--max-model-len",
-              "8192", "--override-generation-config", "{\"temperature\": 0}"]'
+              "8192", "--override-generation-config", "{\"temperature\": 0, \"repetition_penalty\":
+              1.03}"]'
             - --resources-json
             - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
               "memory": "12Gi"}}'
@@ -1134,7 +1136,8 @@ spec:
             - --kserve-deployment-mode=NOKA_KSERVE_DEPLOYMENT_MODE
             - --vllm-args-json
             - '["--tool-call-parser", "openai", "--enable-auto-tool-choice", "--max-model-len",
-              "8192", "--override-generation-config", "{\"temperature\": 0}"]'
+              "8192", "--override-generation-config", "{\"temperature\": 0, \"repetition_penalty\":
+              1.03}"]'
             - --resources-json
             - '{"limits": {"cpu": "8", "memory": "24Gi"}, "requests": {"cpu": "4",
               "memory": "12Gi"}}'
