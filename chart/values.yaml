@@ -940,10 +940,12 @@ llm-service:
         # so vLLM would sample at temperature=1.0/top_p=1.0 — at that
         # temperature the fine-tune intermittently emits its base-model
         # refusal ("I'm sorry, I can't help with that.") on on-topic
-        # questions. Pin greedy decoding as the server-side
-        # default (merged over the model's generation_config.json).
+        # questions. Pin greedy decoding and a mild repetition penalty as the
+        # server-side default (merged over the model's generation_config.json)
+        # to suppress runaway token/citation loops without over-penalizing
+        # Harmony channel delimiters.
         - --override-generation-config
-        - '{"temperature": 0}'
+        - '{"temperature": 0, "repetition_penalty": 1.03}'
       resources:
         limits:
           cpu: "8"

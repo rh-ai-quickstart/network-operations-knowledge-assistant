@@ -421,7 +421,7 @@ TEACHER_CACHE_SIZE=120Gi
     assert model_args[model_args.index("--max-model-len") + 1] == "16384"
     assert model_args[model_args.index("--gpu-memory-utilization") + 1] == "0.85"
     override = model_args[model_args.index("--override-generation-config") + 1]
-    assert json.loads(override) == {"temperature": 0.2}
+    assert json.loads(override) == {"temperature": 0.2, "repetition_penalty": 1.03}
     assert values["aws-compatible-storage"]["storage"]["data"]["size"] == "100Gi"
     assert values["llm-service"]["modelCache"]["size"] == "80Gi"
     teacher = values["sdg"]["teacher"]

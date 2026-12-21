@@ -20,6 +20,7 @@ import yaml
 CHART = Path(__file__).resolve().parents[3] / "chart"
 HELM = shutil.which("helm")
 GREEDY_TEMPERATURE = 0
+DEFAULT_REPETITION_PENALTY = 1.03
 
 
 def render(*flags):
@@ -38,22 +39,25 @@ def render(*flags):
     }
 
 
-def override_temperature(args):
+def override_generation_config(args):
     index = args.index("--override-generation-config")
-    config = json.loads(args[index + 1])
-    return config["temperature"]
+    return json.loads(args[index + 1])
 
 
 def test_base_serving_pins_greedy_decoding():
     resources = render()
     args = resources[("InferenceService", "gpt-oss-20b")]["spec"]["predictor"]["model"]["args"]
-    assert override_temperature(args) == GREEDY_TEMPERATURE
+    config = override_generation_config(args)
+    assert config["temperature"] == GREEDY_TEMPERATURE
+    assert config["repetition_penalty"] == DEFAULT_REPETITION_PENALTY
 
 
 def test_gpu_overlay_serving_pins_greedy_decoding():
     resources = render("-f", str(CHART / "values-gpu.yaml"))
     args = resources[("InferenceService", "gpt-oss-20b")]["spec"]["predictor"]["model"]["args"]
-    assert override_temperature(args) == GREEDY_TEMPERATURE
+    config = override_generation_config(args)
+    assert config["temperature"] == GREEDY_TEMPERATURE
+    assert config["repetition_penalty"] == DEFAULT_REPETITION_PENALTY
 
 
 def test_promoted_predictor_pins_greedy_decoding():
@@ -73,4 +77,6 @@ def test_promoted_predictor_pins_greedy_decoding():
         "containers"
     ]
     (predictor,) = [c for c in containers if c["name"] == "kserve-container"]
-    assert override_temperature(predictor["args"]) == GREEDY_TEMPERATURE
+    config = override_generation_config(predictor["args"])
+    assert config["temperature"] == GREEDY_TEMPERATURE
+    assert config["repetition_penalty"] == DEFAULT_REPETITION_PENALTY
