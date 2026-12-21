@@ -31,20 +31,32 @@ const CHATBOT_DISPLAY_MODE = ChatbotDisplayMode.embedded
 
 const SUGGESTED_PROMPTS = [
   {
-    title: "Alarm triage",
-    message: "A BGP session on a peering router keeps flapping. How do I triage it?",
+    title: "Multi-incident triage",
+    message:
+      "AMF registration storm + MPLS LSP congestion during outage recovery — give the combined handling.",
+    query:
+      "During recovery from a regional outage, an AMF registration storm is running while MPLS LSPs on the backhaul show congestion. Give the combined handling: the AMF registration cap and the backoff toward RAN, the rule about restarting the AMF and the cap step-up schedule once the queue drains; and for the congested LSPs, the baseline to compare the offered rate against, how rebalancing changes must be applied, and the parallel-path condition for raising a capacity request.",
   },
   {
-    title: "Runbook lookup",
-    message: "What does the runbook say about 5G AMF registration failures?",
+    title: "Site outage + BGP flap",
+    message:
+      "A hospital cell site reports SITE_DOWN while backhaul BGP is flapping. What is the combined procedure?",
+    query:
+      "A cell site reports SITE_DOWN with no OAM reachability, and the BGP session over its backhaul is flapping. Give the combined procedure: how the incident must be classified if the site covers a hospital, the rule on controlled resets of the affected unit and what a repeat failure means, where the transport loss must be escalated, and what must be checked on the transport path before any BGP route dampening is applied.",
   },
   {
-    title: "Escalation policy",
-    message: "When should I escalate a transport outage to the vendor?",
+    title: "Escalation & TAC policy",
+    message:
+      "Repeat BTS vendor fault affecting 1,500 subscribers — TAC deadline, evidence, severity, and override rules.",
+    query:
+      "A BTS has failed and field inspection suspects a vendor equipment fault: the same unit has already failed twice in the last 30 days. Give the deadline for escalating to vendor TAC, the evidence the NOC must collect before opening the TAC case, the TAC severity for a service-affecting fault with no workaround affecting 1500 subscribers, and who may change that severity and in which direction.",
   },
   {
-    title: "Procedure summary",
-    message: "Summarize the steps for an EPC S1-U connectivity check.",
+    title: "O-RU firmware mismatch",
+    message:
+      "How do I classify minor vs. major O-RU firmware mismatches, and what promotes a case to urgent?",
+    query:
+      "How does the runbook distinguish a minor O-RU firmware mismatch from a major one, what is the remediation urgency for each class, and what cell availability threshold promotes the case to urgent regardless of delta class?",
   },
 ]
 
@@ -193,7 +205,7 @@ export function ChatView() {
                     prompts={SUGGESTED_PROMPTS.map((prompt) => ({
                       title: prompt.title,
                       message: prompt.message,
-                      onClick: () => void send(prompt.message),
+                      onClick: () => void send(prompt.query),
                     }))}
                   />
                 </div>

@@ -78,8 +78,8 @@ describe("ChatView", () => {
     vi.stubGlobal("fetch", stubFetch([]))
     renderChatView()
 
-    await screen.findByText("Alarm triage")
-    expect(screen.getByText("Runbook lookup")).toBeInTheDocument()
+    await screen.findByText("Multi-incident triage")
+    expect(screen.getByText("Site outage + BGP flap")).toBeInTheDocument()
   })
 
   it("streams an answer with its citation", async () => {
@@ -268,7 +268,7 @@ describe("ChatView", () => {
     expect(String(deleteCalls[0][0])).toBe("/api/sessions/s1")
     // Removing the active session starts a new chat: the welcome prompts
     // return and the stored messages are gone.
-    await screen.findByText("Alarm triage")
+    await screen.findByText("Multi-incident triage")
     expect(screen.queryByText("stored answer")).not.toBeInTheDocument()
   })
 })
