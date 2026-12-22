@@ -15,6 +15,7 @@ from common.evaluation_policy import DEMO_RUBRIC, RAGAS_METRICS
 
 from evals.collect import LEG_PHASES
 from evals.composite import as_finite_score
+from evals.fixtures import rag_questions
 from evals.pairs import DEFAULT_REQUEST_TIMEOUT_SECONDS
 from evals.pipeline_inputs import (
     DEFAULT_EVAL_DIR,
@@ -276,9 +277,8 @@ def _score_rag(fixtures: list[dict], answers: dict, judge: dict, embedding: dict
     # the gate accepts evidence for exactly these metrics.
     active = configured_ragas_metrics()
     scores, records, evaluation_ids = {}, [], []
-    for fixture in fixtures:
-        if fixture["unanswerable"]:
-            continue
+    grounded_fixtures = rag_questions(fixtures)
+    for fixture in grounded_fixtures:
         fixture_id = fixture["id"]
         response = answers[("noc", fixture_id)]
         contexts = response["retrieved_contexts"]
@@ -320,7 +320,7 @@ def _score_rag(fixtures: list[dict], answers: dict, judge: dict, embedding: dict
         "scored_counts": {
             metric: sum(metric in row for row in scores.values()) for metric in active
         },
-        "expected_counts": dict.fromkeys(active, sum(not row["unanswerable"] for row in fixtures)),
+        "expected_counts": dict.fromkeys(active, len(grounded_fixtures)),
         "details": [{"id": fixture_id, "values": values} for fixture_id, values in scores.items()],
     }
 

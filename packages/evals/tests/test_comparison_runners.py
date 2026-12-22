@@ -443,8 +443,9 @@ def test_ragas_preserves_empty_contexts_in_denominator(monkeypatch):
     )
     fixtures = [
         {"id": fixture_id, "question": "Q", "ground_truth": "A", "unanswerable": False}
-        for fixture_id in ("answered", "missed")
+        for fixture_id in ("answered", "missed", "correctness-only")
     ]
+    fixtures[-1]["requires_retrieval"] = False
     answers = {
         ("noc", "answered"): {"answer": "A", "status": "ok", "retrieved_contexts": ["C"]},
         ("noc", "missed"): {"answer": "Nothing found", "status": "ok", "retrieved_contexts": []},
@@ -452,6 +453,7 @@ def test_ragas_preserves_empty_contexts_in_denominator(monkeypatch):
     evidence = _score_rag(fixtures, answers, {}, {})
     assert evidence["means"] == dict.fromkeys(RAGAS_METRICS, 0.5)
     assert evidence["scored_counts"] == dict.fromkeys(RAGAS_METRICS, 2)
+    assert evidence["expected_counts"] == dict.fromkeys(RAGAS_METRICS, 2)
 
 
 def test_score_rag_records_sparse_metrics_honestly(monkeypatch):

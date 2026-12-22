@@ -56,7 +56,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    questions = load_questions(args.questions)
+    questions = [
+        question
+        for question in load_questions(args.questions)
+        if question.get("requires_retrieval", True)
+    ]
     bff = BffClient(args.bff_url)
     records = build_eval_pairs(questions, bff)
 

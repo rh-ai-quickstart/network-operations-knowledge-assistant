@@ -8,10 +8,10 @@ feed one promotion gate:
    (`teleqna` + `oranbench` configs, 50 questions each → ~100-question MCQ
    subset).
 2. **RAG quality** — RAGAS (faithfulness, answer_relevancy,
-   context_precision, context_recall) over 53 hand-written NOC questions
-   in `fixtures/noc_questions.jsonl` (45 grounded in the corpus runbooks —
-   3 of them multi-incident rows spanning a cross-referenced runbook pair —
-   8 deliberately unanswerable to probe hallucination).
+   context_precision, context_recall) uses `fixtures/noc_questions.jsonl`.
+   The dataset has 45 questions grounded in runbooks, one grounded in the
+   OpenTelemetry corpus, eight knowledge-gap questions, and one 5G AKA
+   question scored for correctness only.
 3. **LLM-as-judge** — grades the BFF's answers to the same
    NOC questions in two legs: **coverage** — every
    `must_mention` fact must be present, graded with MLflow's **Correctness**

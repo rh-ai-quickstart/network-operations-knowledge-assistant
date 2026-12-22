@@ -13,9 +13,11 @@ from evals.fixtures import (
     load_contrast_questions,
     load_off_topic_questions,
     load_questions,
+    rag_questions,
 )
 
-EXPECTED_TOTAL = 53
+EXPECTED_TOTAL = 55
+EXPECTED_RAG = 46
 EXPECTED_UNANSWERABLE = 8
 EXPECTED_MULTI_INCIDENT = 3
 EXPECTED_OFF_TOPIC = 30
@@ -46,18 +48,27 @@ def test_shipped_fixtures_load():
 
 
 def test_shipped_fixture_shape():
+    repo_root = Path(__file__).resolve().parents[3]
     for question in load_questions():
         for field in REQUIRED_FIELDS + BEHAVIOR_FIELDS:
             assert question[field] is not None or field == "source_runbooks"
         assert isinstance(question["unanswerable"], bool)
         assert isinstance(question["question"], str) and question["question"].strip()
         assert isinstance(question["must_mention"], list)
-        if question["unanswerable"]:
+        documents = question.get("source_documents", [])
+        if question["unanswerable"] or not question.get("requires_retrieval", True):
             assert question["source_runbooks"] == []
+            assert documents == []
         else:
-            assert question["source_runbooks"], f"{question['id']} lacks source runbooks"
+            assert question["source_runbooks"] or documents, f"{question['id']} lacks sources"
             for runbook_id in question["source_runbooks"]:
                 assert runbook_id.startswith(KNOWN_RUNBOOK_PREFIXES)
+            for document in documents:
+                assert (repo_root / document).is_file(), document
+
+
+def test_shipped_rag_question_count():
+    assert len(rag_questions(load_questions())) == EXPECTED_RAG
 
 
 def test_shipped_unanswerable_count():

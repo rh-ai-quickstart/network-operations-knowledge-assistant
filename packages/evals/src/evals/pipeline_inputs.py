@@ -21,7 +21,12 @@ from common.evaluation_policy import (
 )
 from common.k8s import RUN_LOCAL_EMBEDDING, evaluation_ogx_url
 
-from evals.fixtures import load_contrast_questions, load_off_topic_questions, load_questions
+from evals.fixtures import (
+    load_contrast_questions,
+    load_off_topic_questions,
+    load_questions,
+    rag_questions,
+)
 
 SCHEMA_VERSION = 1
 RUBRIC_VERSION = STRICT_RUBRIC
@@ -113,9 +118,7 @@ def _load_fixture_bundle(directory: Path) -> tuple[dict, dict]:
             "sha256": sha256_file(path),
             "ids": [row["id"] for row in rows],
         }
-    metadata["noc"]["answerable_ids"] = [
-        row["id"] for row in fixtures["noc"] if not row["unanswerable"]
-    ]
+    metadata["noc"]["answerable_ids"] = [row["id"] for row in rag_questions(fixtures["noc"])]
     if not metadata["noc"]["answerable_ids"]:
         raise ValueError("no answerable NOC fixtures")
     return metadata, fixtures

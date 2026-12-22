@@ -12,6 +12,8 @@ Schema (base + extension): ``id``, ``question``, ``ground_truth``,
 ``domain``, ``unanswerable``, ``source_runbooks`` plus ``expected_behavior``
 (``answer`` | ``refuse`` | ``no_info``), ``category``, ``difficulty``,
 ``must_mention`` and ``grading_notes``.
+
+Set ``requires_retrieval`` to false for correctness questions without corpus evidence.
 """
 
 import json
@@ -58,7 +60,18 @@ def load_questions(path: str | Path | None = None) -> list[dict]:
                 f"expected_behavior={question['expected_behavior']!r} "
                 "(unanswerable rows must be 'no_info' and vice versa)"
             )
+        if not isinstance(question.get("requires_retrieval", True), bool):
+            raise ValueError(f"{question['id']}: requires_retrieval must be a boolean")
     return questions
+
+
+def rag_questions(questions: list[dict]) -> list[dict]:
+    """Select answerable questions that expect corpus evidence."""
+    return [
+        question
+        for question in questions
+        if not question["unanswerable"] and question.get("requires_retrieval", True)
+    ]
 
 
 def load_off_topic_questions(path: str | Path | None = None) -> list[dict]:
