@@ -65,6 +65,13 @@ through the pinned parser, the other formats through the Docling
 converter (`INGESTED_EXTENSIONS` in `packages/bootstrap`). Files with
 any other extension are skipped with a warning.
 
+## OpenTelemetry documentation
+
+`documents/observability/` contains snapshots of official OpenTelemetry
+Markdown pages with source and license attribution. The [NOKA note](documents/observability/opentelemetry-and-open-telco-ai.md)
+explains the separate Open Telco AI model used for retrieval. Upload the
+tree with `python -m bootstrap upload-documents corpus/documents`.
+
 ## GSMA subsets in-cluster
 
 The bootstrap job fetches GSMA subsets when `corpus.gsma.enabled=true`
