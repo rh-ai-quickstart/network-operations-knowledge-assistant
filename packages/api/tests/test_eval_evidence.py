@@ -61,6 +61,26 @@ def _ogx_incomplete(reason: str = "max_output_tokens") -> str:
     return "\n".join(f"data: {json.dumps(event)}" for event in events)
 
 
+def _ogx_response_failed() -> str:
+    """The stream OGX emits when its tool executor crashes on an
+    empty-argument tool call (APPENG-7375): a JSON decode error surfaces as
+    response.failed."""
+    events = [
+        {"type": "response.created"},
+        {
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "error": {
+                    "code": "server_error",
+                    "message": "Expecting value: line 1 column 1 (char 0)",
+                },
+            },
+        },
+    ]
+    return "\n".join(f"data: {json.dumps(event)}" for event in events)
+
+
 def _ogx_cited_completion() -> str:
     """A completed stream that answers with an inline cited passage."""
     events = [
@@ -513,6 +533,42 @@ async def test_tools_disabled_fallback_answers_from_injected_passages(caplog):
     assert FALLBACK_REPLY not in reply.text
     assert "degraded retry #1" in caplog.text
     assert "mode=tools_disabled" in caplog.text
+
+
+@mock
+async def test_tools_disabled_fallback_recovers_from_response_failed(caplog):
+    """A mid-stream generation failure — the served checkpoint's
+    empty-argument tool calls crash OGX's tool executor (APPENG-7375) —
+    goes through the same tools_disabled degraded retry instead of an
+    identical re-roll that would crash again; the user gets a cited
+    answer, never FALLBACK_REPLY."""
+    ChatService.degraded_retries_fired = 0
+    upstream = mock.post(f"{OGX_URL}/v1/responses").mock(
+        side_effect=[
+            Response(200, text=_ogx_response_failed()),
+            Response(200, text=_degraded_cited_completion()),
+        ]
+    )
+    mock.post(SEARCH_URL).mock(return_value=Response(200, json=_fallback_search_body()))
+    app = _guarded_app(empty_completion_fallback="tools_disabled")
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            reply = await client.post("/api/chat", json={"message": "BGP"})
+
+    events = parse_sse(reply.text)
+    assert upstream.call_count == 2
+    bodies = [json.loads(call.request.content) for call in upstream.calls]
+    assert bodies[0]["tool_choice"] == {"type": "file_search"}
+    degraded = bodies[1]
+    assert "tools" not in degraded
+    assert "tool_choice" not in degraded
+    deltas = [e for e in events if e["type"] == "delta"]
+    assert "".join(d["text"] for d in deltas) == "Check the BGP peer [1]."
+    assert events[-1]["type"] == "done"
+    assert events[-1]["deps"] == {"status": "ok"}
+    assert FALLBACK_REPLY not in reply.text
+    assert "degraded retry #1" in caplog.text
+    assert "generation failed" in caplog.text
 
 
 @mock

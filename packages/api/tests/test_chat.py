@@ -385,22 +385,21 @@ def test_chat_request_includes_file_search_results(client):
 
 
 @respx.mock
-def test_chat_system_prompt_carries_off_topic_refusal_instruction(client):
+def test_chat_system_prompt_carries_runbook_scoping_and_knowledge_instructions(client):
     route = respx.post(RESPONSES_URL).mock(return_value=Response(200, text=OGX_SSE_BODY))
     client.post("/api/chat", json={"message": "What is the best hotel in NYC?"})
     sent_body = json.loads(route.calls.last.request.content)
     system_message = sent_body["input"][0]
     assert system_message["role"] == "system"
     content = system_message["content"]
-    # Refusal: one clause, scoped to clearly off-topic questions, judged by
-    # topic rather than vocabulary.
-    assert (
-        "Politely decline a question only when it is clearly about something "
-        "other than network operations" in content
-    )
-    assert "judge what the question is about, not which words it contains" in content
-    # In-scope corpus gaps keep the grounded refusal, not a guess.
-    assert "not in the retrieved context, say so plainly" in content
+    # Runbook grounding applies only when the runbooks cover what is asked.
+    assert "When the retrieved runbooks cover what is asked" in content
+    # Everything else is answered from the model's own knowledge, without
+    # refusing or disclaiming missing runbook coverage.
+    assert "answer helpfully from your own standard knowledge without refusing" in content
+    # This-network specifics missing from the runbooks still get the plain
+    # absence statement, not a guess.
+    assert "say so plainly instead of guessing" in content
 
 
 @respx.mock

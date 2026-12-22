@@ -99,9 +99,9 @@ DEGRADED_RETRY_TEMPERATURE = 0.3
 DEGRADED_GROUNDING = (
     "Passages retrieved from the NOC runbooks for the user's question:\n\n"
     "{passages}\n\n"
-    "Answer the user's question now using only these passages. Cite each "
-    "passage you use by writing its <|file_id|> marker, and do not call any "
-    "tools."
+    "Answer the user's question now, using these passages where they apply. "
+    "Cite each passage you use by writing its <|file_id|> marker, and do "
+    "not call any tools."
 )
 
 # Keep output matching aligned with chart/files/guardrails/actions.py.
@@ -334,22 +334,26 @@ class ChatService:
 
         try:
             answer, citations, contexts = await self._collect_output(messages, eval_request_id)
-        except OgxGenerationError:
-            logger.info("Retrying failed OGX generation before publishing any reply")
-            return await self._collect_output(messages, eval_request_id)
+        except OgxGenerationError as error:
+            logger.info("Retrying failed OGX generation before publishing any reply: %s", error)
+            return await self._fallback_retry(messages, eval_request_id, reason="generation failed")
         if not answer.strip():
-            return await self._empty_completion_retry(messages, eval_request_id)
+            return await self._fallback_retry(messages, eval_request_id, reason="empty completion")
         return answer, citations, contexts
 
-    async def _empty_completion_retry(
-        self, messages: list[dict], eval_request_id: str | None
+    async def _fallback_retry(
+        self, messages: list[dict], eval_request_id: str | None, *, reason: str
     ) -> tuple[str, list[dict], list[str] | None]:
-        """Second attempt after a refusal-shaped completion.
+        """Second attempt after a failed or refusal-shaped first attempt.
 
-        Retrying the identical request is pointless against the deterministic
-        mode (tool-budget exhaustion rambling to the output cap — 4/4 empty
-        on the reproducing fixture): when the fallback knob arms a mode, the
-        retry carries knobs that break the loop instead. "" keeps the
+        An identical retry is pointless against a deterministic loop
+        (tool-budget exhaustion rambling to the output cap — 4/4 empty on
+        the reproducing fixture) and re-rolls the same dice against the
+        served checkpoint's intermittent empty-argument tool calls, which
+        crash OGX's tool executor (APPENG-7375). When the fallback knob
+        arms a mode, the retry carries knobs that break the loop instead:
+        tools_disabled answers from pre-retrieved passages with no tools in
+        the request, so the tool executor never runs. "" keeps the
         historical identical retry."""
         mode = getattr(self._settings, "empty_completion_fallback", "")
         if mode != FALLBACK_MODE_TOOLS_DISABLED:
@@ -359,14 +363,12 @@ class ChatService:
             # request — ~2 min per analysis-channel ramble to the token cap
             # — acceptable for a single-user deployment; revisit if that
             # changes.
-            logger.warning(
-                "OGX completed without a visible answer on the first attempt; retrying once"
-            )
+            logger.warning("OGX %s on the first attempt; retrying once identically", reason)
             return await self._collect_output(messages, eval_request_id)
-        return await self._tools_disabled_retry(messages, eval_request_id)
+        return await self._tools_disabled_retry(messages, eval_request_id, reason=reason)
 
     async def _tools_disabled_retry(
-        self, messages: list[dict], eval_request_id: str | None
+        self, messages: list[dict], eval_request_id: str | None, *, reason: str
     ) -> tuple[str, list[dict], list[str] | None]:
         """Degraded second chance: answer from retrieved context, no tools.
 
@@ -384,13 +386,14 @@ class ChatService:
             passages = await self._ogx.search_passages(query=query, top_k=DEGRADED_SEARCH_TOP_K)
         except OgxUnavailableError:
             logger.warning(
-                "empty-completion fallback disarmed: retrieval unavailable; retrying identically"
+                "%s fallback disarmed: retrieval unavailable; retrying identically", reason
             )
             return await self._collect_output(messages, eval_request_id)
         ChatService.degraded_retries_fired += 1
         logger.warning(
-            "OGX completed without a visible answer; degraded retry #%d "
+            "OGX %s on the first attempt; degraded retry #%d "
             "(mode=tools_disabled, passages=%d, request=%s)",
+            reason,
             ChatService.degraded_retries_fired,
             len(passages),
             eval_request_id,

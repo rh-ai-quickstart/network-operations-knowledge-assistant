@@ -103,13 +103,16 @@ class Settings(BaseSettings):
             raise ValueError("must be a fraction in (0, 1)")
         return value
 
-    # Degraded second chance for refusal-shaped completions: when a
-    # generation completes without visible answer text (the tuned model can
-    # exhaust its file_search budget, ramble to the output-token cap, and
-    # end with no answer), "tools_disabled" retries once with the tools
-    # omitted and the top retrieved passages injected into the prompt.
+    # Degraded second chance for failed or refusal-shaped attempts: when a
+    # generation fails mid-stream (the served checkpoint intermittently
+    # emits tool calls with empty arguments, crashing OGX's tool executor)
+    # or completes without visible answer text (the tuned model can exhaust
+    # its file_search budget, ramble to the output-token cap, and end with
+    # no answer), "tools_disabled" retries once with the tools omitted and
+    # the top retrieved passages injected into the prompt — no tools in the
+    # request means the tool executor cannot crash again.
     # "" retries the identical request (pre-fallback behavior) — pointless
-    # against the deterministic mode, kept as the explicit opt-out.
+    # against both modes, kept as the explicit opt-out.
     empty_completion_fallback: str = ""
 
     @field_validator("empty_completion_fallback")
