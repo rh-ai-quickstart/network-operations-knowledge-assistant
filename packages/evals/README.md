@@ -9,7 +9,7 @@ feed one promotion gate:
    subset).
 2. **RAG quality** — RAGAS (faithfulness, answer_relevancy,
    context_precision, context_recall) uses `fixtures/noc_questions.jsonl`.
-   The dataset has 45 questions grounded in runbooks, one grounded in the
+   The dataset has 45 questions grounded in runbooks, six grounded in the
    OpenTelemetry corpus, eight knowledge-gap questions, and one 5G AKA
    question scored for correctness only.
 3. **LLM-as-judge** — grades the BFF's answers to the same
