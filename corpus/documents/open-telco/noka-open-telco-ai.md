@@ -2,7 +2,7 @@
 
 ## Is NOKA using OTel 2.0?
 
-NOKA's default retrieval model is `farbodtavakkoli/OTel-Embedding-109M`, an Open Telco AI embedding model. `farbodtavakkoli/OTel-2.0-LLM-31B-IT` belongs to the separately published OTel 2.0 language-model series. NOKA's default answer-generation model is a fine-tuned gpt-oss-20b. Check the deployment's embedding and serving configuration to verify its active model IDs.
+No. NOKA's default configuration does not use an Open Telco AI OTel 2.0 model. NOKA's default retrieval model is `farbodtavakkoli/OTel-Embedding-109M`, an Open Telco AI embedding model. `farbodtavakkoli/OTel-2.0-LLM-31B-IT` belongs to the separately published OTel 2.0 language-model series. NOKA's default answer-generation model is a fine-tuned gpt-oss-20b. Check the deployment's embedding and serving configuration to verify its active model IDs.
 
 ## What is Open Telco AI?
 
