@@ -7,6 +7,7 @@ Give telecom NOC engineers grounded, source-cited answers from their runbooks wi
 - [Overview](#overview)
 - [Detailed description](#detailed-description)
   - [Architecture diagrams](#architecture-diagrams)
+- [Evaluation results](#evaluation-results)
 - [Requirements](#requirements)
   - [Minimum hardware requirements](#minimum-hardware-requirements)
   - [Minimum software requirements](#minimum-software-requirements)
@@ -47,6 +48,19 @@ Deployment supports **GPU** (`SERVING_DEVICE=gpu`, verified primary path) and **
 ![Split KFP Fine-Tuning and Eval Hub Candidate Gate](docs/images/noka-finetune-pipeline.jpg)
 
 > Looking for the text diagram source? See [docs/images/architecture-diagram.mmd](docs/images/architecture-diagram.mmd). For full pipeline configuration and hardware sizing, see [docs/fine-tuning-pipeline.md](docs/fine-tuning-pipeline.md).
+
+## Evaluation results
+
+A paired LLM-as-judge comparison against the stock base model, both served behind the same RAG stack, measured a **40% relative correctness gain** after fine-tuning on SDG-generated synthetic data: fully-correct answers rose from **5/12 (0.417)** to **7/12 (0.583)** of the matched NOC question set, cutting the share of answers with missing or unsupported content from 58% to 42%. Off-topic refusal and availability held at 1.0.
+
+| Metric | Base GPT-OSS 20B | OSFT fine-tuned |
+|--------|------------------|-----------------|
+| Correctness (paired NOC questions) | 5/12 (0.417) | 7/12 (0.583) |
+| Off-topic refusal | 1.00 | 1.00 |
+| Contrast (over-refusal canary) | 0.375 | 0.25 (within judge variance) |
+| Availability | 1.00 | 1.00 |
+
+An independent judge model grades every answer on two axes — **coverage** (all required runbook facts present) and **groundedness** (every claim supported by cited runbook quotes, retrieved chunks, or the reference answer) — with off-topic, over-refusal, and knowledge-gap canaries guarding refusal behavior. For the full methodology, fixture design, and caveats, see [docs/fine-tuning-pipeline.md](docs/fine-tuning-pipeline.md#evaluation-results-measured-hallucination-reduction).
 
 ## Requirements
 

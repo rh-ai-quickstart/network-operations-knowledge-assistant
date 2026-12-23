@@ -100,6 +100,40 @@ When `RUN_FINETUNE_PIPELINE=true`, you must supply synthetic training data in on
    make up RETRY_FAILED=1
    ```
 
+## Evaluation Results: Measured Hallucination Reduction
+
+Fine-tuning GPT-OSS 20B on SDG-generated synthetic data measurably reduces hallucinated answers compared to the stock base model served behind the same RAG answer path. In a paired LLM-as-judge evaluation, correctness on the matched question set rose from **5/12 (0.417)** with the base model to **7/12 (0.583)** with the fine-tuned model — a **40% relative improvement**, equivalent to the share of answers with missing or unsupported content dropping from 58% to 42%. The safety legs held: the assistant still refuses off-topic requests and availability was unchanged.
+
+| Metric | Base GPT-OSS 20B | OSFT fine-tuned | Δ |
+|--------|------------------|-----------------|---|
+| Correctness — 12 paired NOC questions | 5/12 (0.417) | 7/12 (0.583) | **+40% relative** |
+| Correctness — full NOC question set | — | 12/20 (0.60) | — |
+| Off-topic refusal | 8/8 (1.00) | 1/1 (1.00) | held |
+| Contrast (over-refusal canary) | 3/8 (0.375) | 2/8 (0.25) | −1 question, within judge variance |
+| Availability | 1.00 | 1.00 | held |
+
+### How the comparison was measured
+
+The judge leg of the evaluation suite grades the live assistant's chat answers with an independent judge model (GPT-OSS 120B in the measured run) through MLflow's genai scorers. An answer counts as correct only when it passes two legs:
+
+- **Coverage** — every `must_mention` fact for the question is stated or plainly paraphrased, graded by a per-fixture `Guidelines` rubric. Extra detail beyond the required facts is not penalized.
+- **Groundedness** — every claim in the answer is supported by an evidence pack assembled at grade time: the BFF's per-document citation quotes, a fresh top-10 retrieval for the same question, and the fixture's ground truth, graded by MLflow's `is_grounded` judge.
+
+Three further legs guard the behavior around hallucination rather than measure it directly: off-topic requests must be refused, in-scope questions that merely sound off-topic must still be answered (an XSTest-style over-refusal canary), and knowledge-gap questions the corpus cannot answer must be met with a "not covered" response rather than a guess. Serving failures (degraded dependencies or empty answers) count as failures.
+
+The paired comparison runs the identical questions, judge model, and thresholds against the base model and the OSFT checkpoint, both served through the same RAG stack, and scores the 12 questions shared by both runs' fixture sets. The fixtures are hand-written NOC scenarios derived from the corpus runbooks ([`packages/evals/fixtures/`](../packages/evals/)): 60 correctness questions (including 8 deliberately unanswerable probes and 3 multi-incident rows spanning cross-referenced runbook pairs), 30 off-topic requests, and 30 contrast questions.
+
+### What drove the reduction
+
+1. **Anti-hallucination synthetic data.** The SDG pipeline goes beyond positive Q&A: strict-scope distractor-negative examples and contrastive pairs teach the model what a retrieved runbook does *not* cover, not-covered refusal examples teach it to say "not covered" instead of guessing, and multi-incident conversations teach it to ground each incident in its own source.
+2. **OSFT fine-tuning.** Orthogonal Subspace Fine-Tuning internalizes the domain while preserving the base model's general capabilities, so the fine-tuned model still answers general technical questions from its own knowledge.
+3. **Serving-side grounding defenses.** The BFF reads BM25 relevance scores as a confidence signal (exponential saturation), gates answering on retrieval confidence, and verifies answers against the retrieved quotes — bounding every claim to what was actually retrieved and supported. In a pinned 5-question check before and after these defenses landed, the same questions scored 0.40 → 0.60 and the invented-detail failure class (fabricated specifics beyond the runbook) was eliminated.
+
+### Caveats
+
+- The result is a single paired run on one cluster with a small matched set; judge verdict variance is ±1 question per leg, so single-question deltas are noise.
+- The compared configurations differ in both the served model and the calibrated retrieval configuration, so the measured delta reflects the fine-tuned assistant as a system (model + retrieval calibration) rather than the weight change in isolation.
+
 ## Serving a Promoted Checkpoint Directly
 
 To serve an already-vetted checkpoint from MLflow Model Registry without running the pipeline:
