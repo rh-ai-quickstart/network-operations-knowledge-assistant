@@ -1,9 +1,12 @@
-"""Create the project's Eval Hub instance and register the benchmark provider.
+"""Resolve the project's Eval Hub instance and register the benchmark provider.
 
 `EVAL_HUB_CREATE=true` lets a fresh cluster reach the split gate without
-manual Eval Hub setup: `make up` applies the EvalHub custom resource (the
-TrustyAI operator reconciles it), waits for the route, and registers the
-digest-pinned noka-evals image as the `telecom-qa` benchmark provider.
+manual Eval Hub setup: the chart renders the EvalHub custom resource (the
+TrustyAI operator reconciles it), `make up` pre-applies that rendered
+manifest so the route is known before the split-gate compile, adopts it
+into the release, and registers the digest-pinned noka-evals image as the
+`telecom-qa` benchmark provider. Pre-applying the chart-rendered manifest
+keeps helm the owner, so uninstall removes the instance with the release.
 """
 
 import time
@@ -12,20 +15,13 @@ from pathlib import Path
 from common.telecom_gate import PROVIDER_NAME, provider_definition
 
 from .cluster import API_TIMEOUT, Cluster, UpError
+from .release import Release, adopt_orphans
 
 EVALHUB_NAME = "noka-evalhub"
+EVALHUB_TEMPLATE = "evalhub"
 PROVIDERS_PATH = "/api/v1/evaluations/providers"
 READY_TIMEOUT_SECONDS = 600
 POLL_SECONDS = 10
-
-
-def _evalhub_manifest(namespace: str) -> dict:
-    return {
-        "apiVersion": "trustyai.opendatahub.io/v1",
-        "kind": "EvalHub",
-        "metadata": {"name": EVALHUB_NAME, "namespace": namespace},
-        "spec": {"tenancy": "single", "database": {"type": "sqlite"}},
-    }
 
 
 def _route_url(cluster: Cluster) -> str:
@@ -108,13 +104,24 @@ def _register_provider(
     raise UpError(f"Eval Hub registration did not succeed: {last_error}")
 
 
-def ensure_evalhub_url(cluster: Cluster, gate: dict, namespace: str) -> None:
-    """Resolve the gate URL in place, creating the instance when missing."""
+def ensure_evalhub_url(release: Release, values: dict) -> None:
+    """Resolve the gate URL in place, bootstrapping the chart-rendered instance."""
+    gate = values["pipelines"]["gate"]
     if gate.get("url"):
         return
+    manifests = release.render(values, EVALHUB_TEMPLATE)
+    if not manifests:
+        raise UpError(
+            "gate.create is set but the chart rendered no EvalHub instance; "
+            "check pipelines.enabled and pipelines.gate.create."
+        )
+    cluster = release.cluster
     if not cluster.get("evalhub", EVALHUB_NAME):
-        cluster.apply(_evalhub_manifest(namespace))
+        cluster.apply(manifests[0])
         print("Created the EvalHub instance; waiting for the operator.", flush=True)
+    # A pre-created or freshly applied instance carries no helm release
+    # annotation yet; adopt it so install and uninstall both manage it.
+    adopt_orphans(cluster, release.name, manifests)
     gate["url"] = _wait_for_ready(cluster)
     print(f"Using EVAL_HUB_URL={gate['url']}", flush=True)
 

@@ -370,8 +370,9 @@ pipelines:
     url: ""
     namespace: ""
     providerId: ""
-    # Set by the operator (EVAL_HUB_CREATE=true) when `make up` creates
-    # the project's own EvalHub instance and registers the provider.
+    # Set by the operator (EVAL_HUB_CREATE=true) when `make up` boots the
+    # project's own EvalHub instance: the chart renders the CR, up
+    # pre-applies it, and helm adopts it so uninstall removes it.
     create: false
   # -- Separate from the teacher: tuned checkpoints need the newer
   # Transformers tokenizer serialization.

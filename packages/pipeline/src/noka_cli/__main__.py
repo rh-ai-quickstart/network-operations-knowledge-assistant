@@ -187,26 +187,28 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         _compose(root, args.env_file, args.action == "up")
         return 0
     cluster = Cluster(config.namespace, config.context)
-    if args.action == "up" and config.run_finetune and gate.get("create"):
-        # Resolve the URL before the pins so the split-gate branch runs;
-        # the provider registration follows once the image is pinned.
-        ensure_evalhub_url(cluster, gate, config.namespace)
-    if config.run_finetune and args.action == "up":
-        _resolve_pins(config)
-        if gate.get("create"):
-            register_evalhub_provider(
-                cluster,
-                gate,
-                _pin_image("EVAL_RUNNER_IMAGE", config_from_values(config.values).images.evals),
-                gate.get("namespace") or config.namespace,
-                ca_file=config.kfp_ca_file,
-            )
     if args.action == "preflight":
         return _preflight(config, cluster, root)
     with TemporaryDirectory(prefix="noka-up-") as workdir:
         release = Release(
             cluster, config.release, root, Path(workdir), extra_args=config.helm_extra_args
         )
+        if config.run_finetune and args.action == "up":
+            if gate.get("create"):
+                # Resolve the URL before the pins so the split-gate branch
+                # runs; the provider registration follows once the image is
+                # pinned. Pre-applying the chart-rendered EvalHub instance
+                # makes helm its owner, so undeploy removes it too.
+                ensure_evalhub_url(release, config.values)
+            _resolve_pins(config)
+            if gate.get("create"):
+                register_evalhub_provider(
+                    cluster,
+                    gate,
+                    _pin_image("EVAL_RUNNER_IMAGE", config_from_values(config.values).images.evals),
+                    gate.get("namespace") or config.namespace,
+                    ca_file=config.kfp_ca_file,
+                )
         orchestrator = Orchestrator(
             config, cluster, release, retry_failed=getattr(args, "retry_failed", False)
         )

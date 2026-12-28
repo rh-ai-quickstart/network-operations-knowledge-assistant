@@ -3,11 +3,11 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 from common.telecom_gate import PROVIDER_NAME, provider_definition
+from noka_cli import evalhub_discovery
 from noka_cli.cluster import UpError
 from noka_cli.config import resolve
 from noka_cli.evalhub_discovery import (
     EVALHUB_NAME,
-    _evalhub_manifest,
     _register_provider,
     ensure_evalhub_url,
     register_evalhub_provider,
@@ -75,7 +75,28 @@ def test_create_mode_rejects_a_url_without_a_provider(tmp_path):
         resolve(ROOT, env_file)
 
 
-def test_ensure_evalhub_url_applies_the_manifest_and_reads_the_route():
+def _evalhub_manifest() -> dict:
+    return {
+        "apiVersion": "trustyai.opendatahub.io/v1",
+        "kind": "EvalHub",
+        "metadata": {
+            "name": EVALHUB_NAME,
+            "namespace": "noka-dev",
+            "labels": {"helm.sh/chart": "network-operations-knowledge-assistant-0.1.0"},
+        },
+        "spec": {"tenancy": "single", "database": {"type": "sqlite"}},
+    }
+
+
+def _release(cluster: Mock, manifest: dict | None) -> Mock:
+    release = Mock()
+    release.name = "noka"
+    release.cluster = cluster
+    release.render.return_value = [manifest] if manifest else []
+    return release
+
+
+def test_ensure_evalhub_url_applies_the_rendered_instance_and_reads_the_route(monkeypatch):
     cluster = _cluster()
     cluster.get.side_effect = [
         {},  # no EvalHub yet
@@ -86,19 +107,53 @@ def test_ensure_evalhub_url_applies_the_manifest_and_reads_the_route():
         },
         {"spec": {"host": URL.removeprefix("https://")}},  # route
     ]
-    gate = {"url": "", "providerId": ""}
-    ensure_evalhub_url(cluster, gate, "noka-dev")
-    assert gate["url"] == URL
-    applied = cluster.apply.call_args.args[0]
-    assert applied == _evalhub_manifest("noka-dev")
-    assert applied["metadata"]["name"] == EVALHUB_NAME
+    adopted = {}
+    monkeypatch.setattr(
+        evalhub_discovery,
+        "adopt_orphans",
+        lambda cl, name, manifests: adopted.update(release=name, manifests=manifests),
+    )
+    manifest = _evalhub_manifest()
+    values = {"pipelines": {"gate": {"url": "", "providerId": ""}}}
+    ensure_evalhub_url(_release(cluster, manifest), values)
+    assert values["pipelines"]["gate"]["url"] == URL
+    assert cluster.apply.call_args.args[0] == manifest
+    assert adopted == {"release": "noka", "manifests": [manifest]}
+
+
+def test_ensure_evalhub_url_adopts_an_existing_instance_without_reapplying(monkeypatch):
+    cluster = _cluster()
+    cluster.get.side_effect = [
+        {"metadata": {"name": EVALHUB_NAME}},  # instance already exists
+        {"status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+        {"spec": {"host": URL.removeprefix("https://")}},
+    ]
+    adopted = {}
+    monkeypatch.setattr(
+        evalhub_discovery,
+        "adopt_orphans",
+        lambda cl, name, manifests: adopted.update(release=name),
+    )
+    values = {"pipelines": {"gate": {"url": "", "providerId": ""}}}
+    ensure_evalhub_url(_release(cluster, _evalhub_manifest()), values)
+    assert values["pipelines"]["gate"]["url"] == URL
+    cluster.apply.assert_not_called()
+    assert adopted == {"release": "noka"}
+
+
+def test_ensure_evalhub_url_fails_when_the_chart_renders_no_instance():
+    values = {"pipelines": {"gate": {"url": "", "providerId": ""}}}
+    with pytest.raises(UpError, match="rendered no EvalHub"):
+        ensure_evalhub_url(_release(_cluster(), None), values)
 
 
 def test_ensure_evalhub_url_is_idempotent_when_already_resolved():
-    cluster = _cluster()
-    gate = {"url": URL, "providerId": "provider-id"}
-    ensure_evalhub_url(cluster, gate, "noka-dev")
-    cluster.apply.assert_not_called()
+    release = Mock()
+    release.render.return_value = []
+    values = {"pipelines": {"gate": {"url": URL, "providerId": "provider-id"}}}
+    ensure_evalhub_url(release, values)
+    release.render.assert_not_called()
+    release.cluster.apply.assert_not_called()
 
 
 def test_register_provider_upserts_by_name():

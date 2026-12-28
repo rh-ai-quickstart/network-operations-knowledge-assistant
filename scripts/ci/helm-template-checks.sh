@@ -25,6 +25,14 @@ sh scripts/helm-reject.sh "guarded chat requires ogx-ai.route.enabled=false" \
 	template "$HELM_RELEASE" chart/ -n "$NAMESPACE" --set guardrails.enabled=true --set ogx-ai.route.enabled=true
 
 helm template "$HELM_RELEASE" chart/ -n "$NAMESPACE" --set pipelines.enabled=true >/dev/null
+# EvalHub renders only when the own-instance gate asks for it, and helm
+# owns it from then on: uninstall removes it with the release.
+if helm template "$HELM_RELEASE" chart/ -n "$NAMESPACE" -s templates/evalhub.yaml \
+	| grep -qx 'kind: EvalHub'; then exit 1; fi
+EVALHUB="$(helm template "$HELM_RELEASE" chart/ -n "$NAMESPACE" \
+	--set pipelines.enabled=true --set pipelines.gate.create=true --show-only templates/evalhub.yaml)"
+printf '%s\n' "$EVALHUB" | grep -qx 'kind: EvalHub'
+printf '%s\n' "$EVALHUB" | grep -q 'helm.sh/chart'
 helm template "$HELM_RELEASE" chart/ -n "$NAMESPACE" --set corpus.gsma.enabled=true >/dev/null
 helm template "$HELM_RELEASE" chart/ -n "$NAMESPACE" --set osft.enabled=true >/dev/null
 helm template "$HELM_RELEASE" chart/ -n "$NAMESPACE" --set embedding.provider=vllm >/dev/null

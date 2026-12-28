@@ -1,0 +1,17 @@
+{{- if and .Values.pipelines.enabled .Values.pipelines.gate.create }}
+# The chart owns the instance so uninstall removes it with the release;
+# `make up` pre-applies the rendered manifest (see evalhub_discovery)
+# and lets helm adopt it on install.
+apiVersion: trustyai.opendatahub.io/v1
+kind: EvalHub
+metadata:
+  name: noka-evalhub
+  namespace: {{ .Release.Namespace }}
+  labels:
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  tenancy: single
+  database:
+    type: sqlite
+{{- end }}
