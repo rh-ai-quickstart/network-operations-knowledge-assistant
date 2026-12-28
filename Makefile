@@ -85,7 +85,7 @@ undeploy:
 	helm uninstall $(HELM_RELEASE) --namespace $(NAMESPACE) --ignore-not-found
 	oc delete evalhub noka-evalhub -n $(NAMESPACE) --ignore-not-found
 	oc delete jobs -n $(NAMESPACE) --all
-	oc delete pods -n $(NAMESPACE) --field-selector=status==Succeeded
+	oc delete pods -n $(NAMESPACE) --field-selector=status.phase==Succeeded
 	oc delete role,rolebinding mlflow-client-registry-read -n $(NAMESPACE) --ignore-not-found
 
 ## verify-deploy: post-install smoke test (routes + health + chat + helm test + guardrails)
