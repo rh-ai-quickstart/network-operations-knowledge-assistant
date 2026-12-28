@@ -80,10 +80,12 @@ preflight:
 chat-smoke:
 	uv run --package noka-pipeline python -m noka_cli chat-smoke
 
-## undeploy: remove the Helm release, EvalHub instance, and stray RBAC (preserves durable PVCs)
+## undeploy: remove the Helm release, EvalHub instance, stale jobs, and stray RBAC (preserves durable PVCs)
 undeploy:
-	helm uninstall $(HELM_RELEASE) --namespace $(NAMESPACE)
+	helm uninstall $(HELM_RELEASE) --namespace $(NAMESPACE) --ignore-not-found
 	oc delete evalhub noka-evalhub -n $(NAMESPACE) --ignore-not-found
+	oc delete jobs -n $(NAMESPACE) --all
+	oc delete pods -n $(NAMESPACE) --field-selector=status==Succeeded
 	oc delete role,rolebinding mlflow-client-registry-read -n $(NAMESPACE) --ignore-not-found
 
 ## verify-deploy: post-install smoke test (routes + health + chat + helm test + guardrails)
